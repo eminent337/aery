@@ -36,59 +36,14 @@ import { formatToolWorkingDirectory, replaceTabs } from "./render-utils";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { CRITICAL_BASH_PATTERNS, PolicyGuardian } from "./policy-guardian";
+
+export { CRITICAL_BASH_PATTERNS, PolicyGuardian };
 
 export const BASH_DEFAULT_PREVIEW_LINES = 10;
 
 const BASH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS = 60_000;
-
-/**
- * Bash patterns flagged as safety critical for approval policy.
- *
- * Kept intentionally tight — the cost of a false negative is data loss or a compromised host,
- * while false positives remain actionable through user policy control.
- * New patterns should target shapes that are virtually never legitimate in automation.
- */
-export const CRITICAL_BASH_PATTERNS = [
-	// Recursive destruction.
-	/\brm\s+-[a-z]*[rRfF][a-z]*\s+\//i, // rm -rf /, rm -fr /, rm -r /, rm -f /…
-	/\bsudo\s+rm\b/i, // any `sudo rm`.
-	/\bchmod\s+-R\s+[0-7]+\s+\//i, // `chmod -R 777 /`.
-	/\bchmod\s+-R\s+[ugoa+\-=rwxXst,]+\s+\//, // `chmod -R u+x /`, `chmod -R u+rwx,o+w /etc` (symbolic mode, root target).
-	/\bchown\s+-R\s+\S+\s+\//i, // `chown -R user /`.
-
-	// Fork bomb (a few common spacings).
-	/:\(\)\s*\{\s*:\s*\|\s*:/i,
-
-	// Disk / filesystem destruction.
-	/>\s*\/dev\/sd[a-z]/i, // write to disk device.
-	/\bmkfs(\.|\b)/i, // format filesystem.
-	/\bdd\s+if=.+of=\/dev\//i, // dd to a device.
-	/\bshred\s+\/dev\//i,
-	/\bcryptsetup\b/i,
-
-	// System-config destruction.
-	/>\s*\/etc\/(?:passwd|shadow|sudoers)\b/i,
-	/\btee\s+(?:-a\s+)?\/etc\/(?:passwd|shadow|sudoers)\b/i, // `tee /etc/passwd`, `tee -a /etc/sudoers`.
-
-	// Remote-fetch-then-execute (curl/wget piped to a shell or process-subbed).
-	/\b(?:curl|wget|fetch)\b[^|]*\|\s*(?:bash|sh|zsh|fish)\b/i,
-	// Process-sub variants — `bash <(curl …)`, `source <(curl …)`, `. <(curl …)`. `.` and `source` are
-	// anchored to a command boundary so `find . -name` and similar don't false-positive.
-	/(?:^|[\s;&|(])(?:bash|sh|zsh|source|\.)\s+<\(\s*(?:curl|wget|fetch)\b/i,
-	// `eval "$(curl …)"` / `eval $(curl …)` / `eval \`curl …\``.
-	/\beval\s+["'`]?\$\(\s*(?:curl|wget|fetch)\b|\beval\s+`\s*(?:curl|wget|fetch)\b/i,
-
-	// Process/host control.
-	/\bkill\s+-9\s+1\b/, // kill PID 1.
-	// Process/host control — must sit at command position so `npm run reboot-tests`
-	// or `echo 'shutdown the queue'` don't false-positive.
-	/(?:^|[\s;&|(])(?:shutdown|poweroff|reboot|halt)(?:\s|$|[;|&])/i,
-	/(?:^|[\s;&|(])init\s+0\b/i,
-
-	// Network-shell exfil.
-	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
-] as const;
 
 async function saveBashOriginalArtifact(session: ToolSession, originalText: string): Promise<string | undefined> {
 	try {
@@ -323,13 +278,14 @@ function stripExitCodeNotice(text: string, exitCode: number | undefined): string
  */
 export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly name = "bash";
+	static vetApproval(command: string): ToolApprovalDecision {
+		return PolicyGuardian.toApprovalDecision(command);
+	}
+
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawCommand = (args as Partial<BashToolInput>).command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
-		if (command !== "" && CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command))) {
-			return { tier: "exec", override: true, reason: "Critical pattern detected" };
-		}
-		return "exec";
+		return PolicyGuardian.toApprovalDecision(command);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const rawCommand = (args as Partial<BashToolInput>).command;
@@ -695,6 +651,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (asyncRequested && !this.#asyncEnabled) {
 			throw new ToolError("Async bash execution is disabled. Enable async.enabled to use async mode.");
+		}
+
+		// Enforce Policy Guardian safety check against catastrophic operations.
+		if (this.session.settings.get("security.policyGuardian") ?? true) {
+			const commandsToCheck = rawCommand === command ? [command] : [rawCommand, command];
+			for (const commandToCheck of commandsToCheck) {
+				PolicyGuardian.assertAllowed(commandToCheck);
+			}
 		}
 
 		// Check both the original command and the cwd-normalized command so

@@ -56,6 +56,7 @@ export interface Args {
 	remoteControl?: boolean;
 	dangerouslySkipPermissions?: boolean;
 	worktree?: string | true;
+	tmux?: boolean;
 	allowedTools?: string[];
 	disallowedTools?: string[];
 	bare?: boolean;
@@ -224,6 +225,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			} else {
 				result.worktree = true;
 			}
+		} else if (arg === "--tmux") {
+			result.tmux = true;
 		} else if ((arg === "--allowed-tools" || arg === "--allowedTools") && i + 1 < args.length) {
 			result.allowedTools = args[++i].split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
 		} else if ((arg === "--disallowed-tools" || arg === "--disallowedTools") && i + 1 < args.length) {

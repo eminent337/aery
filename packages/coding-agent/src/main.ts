@@ -807,6 +807,22 @@ export async function runRootCommand(
 		}
 	}
 
+	if (parsedArgs.tmux && process.env.AERY_TMUX_ACTIVE !== "1") {
+		const { isTmuxAvailable, launchTmuxSession } = await import("./cli/tmux-launcher");
+		if (isTmuxAvailable()) {
+			console.log(chalk.cyan("Launching multiplexed tmux session with worktree shell split..."));
+			const launched = launchTmuxSession({
+				cwd: parsedArgs.cwd ?? process.cwd(),
+				argv: process.argv,
+			});
+			if (launched) {
+				process.exit(0);
+			}
+		} else {
+			console.warn(chalk.yellow("tmux is not installed or available in PATH. Proceeding in current terminal."));
+		}
+	}
+
 	if (parsedArgs.listModels !== undefined) {
 		const settingsInstance = await logger.time("settings:init:list-models", Settings.init, {
 			cwd: getProjectDir(),

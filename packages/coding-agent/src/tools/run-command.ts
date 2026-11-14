@@ -9,7 +9,7 @@
  */
 
 import * as z from "zod/v4";
-import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aery-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, ToolApprovalDecision } from "@aryee337/aery-core";
 import { BashTool, type BashToolDetails } from "./bash";
 import type { ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
@@ -24,7 +24,7 @@ const runCommandSchema = z.object({
 		.boolean()
 		.optional()
 		.describe("Set to true for long-running support processes that should keep running in background."),
-	toolSummary: z.string().optional().describe("Brief 2–5 word noun phrase describing the command task."),
+	toolSummary: z.string().optional().describe("Brief 2-5 word noun phrase describing the command task."),
 	commandLine: z.string().optional().describe("Command line (lowercase alias)."),
 	waitMsBeforeAsync: z.number().optional().describe("Wait ms (lowercase alias)."),
 	isDaemon: z.boolean().optional().describe("Daemon flag (lowercase alias)."),
@@ -34,7 +34,11 @@ export type RunCommandParams = z.infer<typeof runCommandSchema>;
 
 export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashToolDetails> {
 	readonly name = "run_command";
-	readonly approval = "exec" as const;
+	readonly approval = (args: unknown): ToolApprovalDecision => {
+		const raw = args as Partial<RunCommandParams>;
+		const command = raw?.CommandLine ?? raw?.commandLine ?? "";
+		return BashTool.vetApproval(command);
+	};
 	readonly label = "Run Command";
 	readonly description =
 		"Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session. Commands that do not finish within the specified wait time continue running in the background as tasks.";

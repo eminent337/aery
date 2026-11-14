@@ -2362,6 +2362,18 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"security.policyGuardian": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "editing",
+			group: "Security",
+			label: "Policy Guardian",
+			description:
+				"Intercept and block catastrophic or irreversible commands (root wipes, device formats, credential leaks, fork bombs).",
+		},
+	},
+
 	// Shell output minimizer
 	"shellMinimizer.enabled": {
 		type: "boolean",
