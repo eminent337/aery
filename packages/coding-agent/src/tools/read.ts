@@ -669,6 +669,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	readonly approval = "read" as const;
 	readonly label = "Read";
 	readonly loadMode = "essential";
+	readonly summary = "Read file contents or list directory contents";
 	readonly description: string;
 	readonly parameters = readSchema;
 	readonly nonAbortable = true;

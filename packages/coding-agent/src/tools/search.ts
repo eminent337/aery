@@ -605,7 +605,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 	readonly name = "search";
 	readonly approval = "read" as const;
 	readonly label = "Search";
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly summary = "Search file contents using ripgrep (fast text search)";
 	readonly description: string;
 	readonly parameters = searchSchema;

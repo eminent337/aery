@@ -627,7 +627,36 @@ export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool |
 export type BuiltinToolLoadMode = "essential" | "discoverable";
 
 /** Default essential tool names when tools.essentialOverride is empty. */
-export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "edit_file"] as const;
+export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = [
+	"read",
+	"read_file",
+	"write",
+	"write_file",
+	"edit",
+	"edit_file",
+	"bash",
+	"run_command",
+	"search",
+	"find",
+	"ast_grep",
+	"ast_edit",
+	"task",
+	"invoke_subagent",
+	"define_subagent",
+	"manage_subagents",
+	"send_message",
+	"manage_task",
+	"schedule",
+	"run_workflow",
+	"ask_question",
+	"ask",
+	"enter_plan_mode",
+	"exit_plan_mode",
+	"enter_worktree",
+	"exit_worktree",
+	"search_web",
+	"send_input",
+] as const;
 
 /**
  * Resolve the active essential built-in tool names from settings.

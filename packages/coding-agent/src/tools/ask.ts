@@ -413,7 +413,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	readonly description: string;
 	readonly parameters = askSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(askDescription);

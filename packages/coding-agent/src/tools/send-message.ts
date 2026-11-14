@@ -54,7 +54,7 @@ export class SendMessageTool implements AgentTool<typeof sendMessageSchema> {
 		"Send a message to another agent, such as a subagent or a peer. Not a channel to the user. Use the conversationId returned by invoke_subagent as the Recipient.";
 	readonly parameters = sendMessageSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable" as const;
+	readonly loadMode = "essential" as const;
 	readonly summary = "Inter-agent message routing matching agy send_message schema";
 
 	constructor(private readonly session?: ToolSession) {}

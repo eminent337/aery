@@ -18,7 +18,7 @@ export interface EnterPlanModeDetails {
 }
 
 export class EnterPlanModeTool implements AgentTool<typeof enterPlanModeSchema, EnterPlanModeDetails> {
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly name = "enter_plan_mode";
 	readonly approval = "read";
 	readonly label = "Enter Plan Mode";
@@ -69,7 +69,7 @@ export interface ExitPlanModeDetails {
 }
 
 export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, ExitPlanModeDetails> {
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly name = "exit_plan_mode";
 	readonly approval = "read";
 	readonly label = "Exit Plan Mode";

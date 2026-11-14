@@ -2150,15 +2150,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const toolsDiscoveryModeSetting = settings.get("tools.discoveryMode");
 		let effectiveDiscoveryMode: "off" | "mcp-only" | "all";
 		if (toolsDiscoveryModeSetting === "off") {
+			effectiveDiscoveryMode = "off";
+		} else if (toolsDiscoveryModeSetting === "mcp-only") {
+			effectiveDiscoveryMode = "mcp-only";
+		} else if (toolsDiscoveryModeSetting === "all") {
+			effectiveDiscoveryMode = "all";
+		} else {
+			// "auto" (default): protect context only on small models (<= 64k tokens).
+			// On modern flagship models (> 64k tokens), keep all built-in engineering tools
+			// eagerly loaded and active, discovering only heavy dynamic MCP tools.
 			if (model?.contextWindow && model.contextWindow <= 64_000) {
 				effectiveDiscoveryMode = "all";
 			} else {
 				effectiveDiscoveryMode = settings.get("mcp.discoveryMode") ? "mcp-only" : "off";
 			}
-		} else if (toolsDiscoveryModeSetting === "mcp-only") {
-			effectiveDiscoveryMode = "mcp-only";
-		} else {
-			effectiveDiscoveryMode = "all";
 		}
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off"; // back-compat: true when any discovery active
 		const defaultInactiveToolNames = new Set(

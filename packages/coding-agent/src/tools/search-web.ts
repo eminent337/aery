@@ -27,7 +27,7 @@ export class SearchWebTool implements AgentTool<typeof searchWebSchema> {
 		"Performs a web search for a given query. Returns a summary of relevant information along with URL citations.";
 	readonly parameters = searchWebSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable" as const;
+	readonly loadMode = "essential" as const;
 	readonly summary = "Web search tool matching agy search_web schema";
 
 	constructor(private readonly session: ToolSession) {}

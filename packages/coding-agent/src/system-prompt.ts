@@ -325,6 +325,7 @@ export async function loadSystemPromptFiles(options: LoadContextFilesOptions = {
 export interface SystemPromptToolMetadata {
 	label: string;
 	description: string;
+	summary?: string;
 	/** Tool name the model sees on the provider wire. Defaults to the internal tool name. */
 	wireName?: string;
 }
@@ -335,7 +336,7 @@ export function buildSystemPromptToolMetadata(
 ): Map<string, SystemPromptToolMetadata> {
 	return new Map(
 		Array.from(tools.entries(), ([name, tool]) => {
-			const toolRecord = tool as AgentTool & { label?: string; description?: string };
+			const toolRecord = tool as AgentTool & { label?: string; description?: string; summary?: string };
 			const override = overrides[name];
 			const wireName =
 				override?.wireName ??
@@ -346,6 +347,7 @@ export function buildSystemPromptToolMetadata(
 					label: override?.label ?? (typeof toolRecord.label === "string" ? toolRecord.label : ""),
 					description:
 						override?.description ?? (typeof toolRecord.description === "string" ? toolRecord.description : ""),
+					summary: override?.summary ?? (typeof toolRecord.summary === "string" ? toolRecord.summary : undefined),
 					wireName,
 				},
 			] as const;
@@ -555,12 +557,16 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// Build tool descriptions for system prompt rendering.
 	const toolPromptNames = new Map<string, string>(toolNames.map(name => [name, tools?.get(name)?.wireName ?? name]));
 	const toolRefs = Object.fromEntries(toolPromptNames.entries());
-	const toolInfo = toolNames.map(name => ({
-		name: toolPromptNames.get(name) ?? name,
-		internalName: name,
-		label: tools?.get(name)?.label ?? "",
-		description: tools?.get(name)?.description ?? "",
-	}));
+	const toolInfo = toolNames.map(name => {
+		const tool = tools?.get(name);
+		return {
+			name: toolPromptNames.get(name) ?? name,
+			internalName: name,
+			label: tool?.label ?? "",
+			description: tool?.description ?? "",
+			summary: tool?.summary ?? "",
+		};
+	});
 
 	// Filter skills for the rendered system prompt:
 	// - require the `read` tool so the model can actually fetch skill content;

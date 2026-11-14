@@ -203,7 +203,8 @@ Use tools whenever they materially improve correctness, completeness, or groundi
 - You SHOULD parallelize calls when possible.
 
 {{#if toolInfo.length}}
-## Inventory
+## Inventory of Available Tools
+You have eager, direct access to the following native tools in every turn:
 {{#if repeatToolDescriptions}}
 {{#each toolInfo}}
 <tool id={{name}}>
@@ -212,7 +213,7 @@ Use tools whenever they materially improve correctness, completeness, or groundi
 {{/each}}
 {{else}}
 {{#each toolInfo}}
-- {{#if label}}{{label}}: `{{name}}`{{else}}`{{name}}`{{/if}}
+- `{{name}}`{{#if summary}}: {{summary}}{{else}}{{#if description}}: {{description}}{{/if}}{{/if}}
 {{/each}}
 {{/if}}
 {{/if}}

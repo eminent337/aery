@@ -106,6 +106,8 @@ async def trajectory(last=None, types=None, tools=None, min_index=None, max_inde
 export class RunWorkflowTool implements AgentTool<typeof RunWorkflowParams, RunWorkflowDetails> {
 	readonly name = "run_workflow";
 	readonly label = "Run Workflow";
+	readonly loadMode = "essential" as const;
+	readonly summary = "Run Python workflow scripts orchestrating agents and parallel tools";
 	readonly description =
 		"Run a Python workflow script that orchestrates many agents and tool calls with agent, parallel, pipeline, phase, and log.";
 	readonly parameters = RunWorkflowParams;

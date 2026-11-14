@@ -194,7 +194,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 	readonly parameters = astEditSchema;
 	readonly strict = true;
 	readonly deferrable = true;
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(astEditDescription);
 	}

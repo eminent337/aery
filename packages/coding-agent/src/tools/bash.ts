@@ -294,6 +294,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	};
 	readonly label = "Bash";
 	readonly loadMode = "essential";
+	readonly summary = "Execute shell commands with streaming output";
 	readonly description: string;
 	readonly parameters: BashToolSchema;
 	readonly concurrency = "exclusive";

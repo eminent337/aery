@@ -22,7 +22,7 @@ describe("InvokeSubagentTool", () => {
 		const tool = new InvokeSubagentTool();
 		expect(tool.name).toBe("invoke_subagent");
 		expect(tool.approval).toBe("exec");
-		expect(tool.loadMode).toBe("discoverable");
+		expect(tool.loadMode).toBe("essential");
 	});
 
 	it("returns a conversationId starting with 'sub-' and log/workspace URIs for a built-in type", async () => {
@@ -195,7 +195,7 @@ describe("SendMessageTool", () => {
 		const tool = new SendMessageTool();
 		expect(tool.name).toBe("send_message");
 		expect(tool.approval).toBe("read");
-		expect(tool.loadMode).toBe("discoverable");
+		expect(tool.loadMode).toBe("essential");
 	});
 
 	it("queues message when recipient is not registered", async () => {

@@ -50,7 +50,7 @@ export class DefineSubagentTool implements AgentTool<typeof defineSubagentSchema
 		"Define a new subagent type that can then be invoked repeatedly. Subagents always have tools to research the codebase and to communicate with other agents.";
 	readonly parameters = defineSubagentSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable" as const;
+	readonly loadMode = "essential" as const;
 	readonly summary = "Define a reusable custom subagent type matching agy schema";
 
 	constructor(private readonly session?: ToolSession) {}

@@ -33,7 +33,7 @@ export class AskQuestionTool implements AgentTool<typeof askQuestionSchema> {
 		"Ask the user one or more multiple-choice questions, e.g. to clarify requirements, and wait for the answers. Don't use it for trivial yes/no questions; ask those in plain text.";
 	readonly parameters = askQuestionSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly summary = "Multiple-choice interactive questionnaire tool ported from agy";
 
 	constructor(readonly _session?: ToolSession) {}

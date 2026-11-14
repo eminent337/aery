@@ -46,7 +46,7 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 		"Launch a subagent. It runs in the background and sends you a message when it completes. Returns a conversationId you can pass to send_message to communicate with it. Built-in types: 'self' (full parent capabilities), 'research' (read-only codebase explorer), 'image-generator' (visual asset creator).";
 	readonly parameters = invokeSubagentSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable" as const;
+	readonly loadMode = "essential" as const;
 	readonly summary = "Subagent launcher matching agy invoke_subagent schema";
 
 	private readonly runner: SubagentRunner;
