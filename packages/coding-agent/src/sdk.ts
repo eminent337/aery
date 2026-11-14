@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type CredentialDisabledEvent,
+	isKnownVisionModel,
 	isUsageLimitError,
 	type Message,
 	type Model,
@@ -1366,7 +1367,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getSessionSpawns: () => options.spawns ?? "*",
 			getModelString: () => (hasExplicitModel && model ? formatModelString(model) : undefined),
 			getActiveModelString,
-			supportsVision: () => (session?.model?.input ?? []).includes("image"),
+			supportsVision: () => {
+				const currentModel = session?.model;
+				if (!currentModel) return false;
+				if ((currentModel.input ?? []).includes("image")) return true;
+				return isKnownVisionModel(currentModel.id, currentModel.name);
+			},
 			getPlanModeState: () => session?.getPlanModeState(),
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,

@@ -40,9 +40,9 @@ export class TakeScreenshotTool implements AgentTool<typeof takeScreenshotSchema
 	readonly name = "take_screenshot";
 	readonly approval = "read" as const;
 	readonly label = "Take Screenshot";
-	readonly summary = "Capture a desktop or window screenshot with normalized frame geometry and base64 image data";
+	readonly summary = "Capture desktop or window screenshot (AGY wrapper for desktop_control action 'take_screenshot')";
 	readonly description =
-		"Capture a screenshot of the active window or entire display (AGY Computer Use format). Returns inline image data and coordinate frame dimensions for subsequent interaction.";
+		"Capture a screenshot of the active window or entire display (AGY Computer Use compatibility wrapper for desktop_control action 'take_screenshot'). Returns inline image data and coordinate frame dimensions for subsequent interaction.";
 	readonly parameters = takeScreenshotSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -111,9 +111,9 @@ export class ClickAtTool implements AgentTool<typeof clickAtSchema> {
 	readonly name = "click_at";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Click At";
-	readonly summary = "Click at specific coordinates on the desktop or focused window";
+	readonly summary = "Click at specific coordinates (AGY wrapper for desktop_control action 'click_at')";
 	readonly description =
-		"Move mouse cursor to (x, y) and perform a mouse click (AGY Computer Use format). Supports 0..1000 normalized coordinates.";
+		"Move mouse cursor to (x, y) and perform a mouse click (AGY Computer Use compatibility wrapper for desktop_control action 'click_at'). Supports 0..1000 normalized coordinates. Prefer desktop_control for multi-action workflows.";
 	readonly parameters = clickAtSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -173,9 +173,9 @@ export class MoveCursorTool implements AgentTool<typeof moveCursorSchema> {
 	readonly name = "move_cursor";
 	readonly approval = "read" as const;
 	readonly label = "Move Cursor";
-	readonly summary = "Move mouse cursor to coordinates without clicking";
+	readonly summary = "Move mouse cursor to coordinates (AGY wrapper for desktop_control action 'move_cursor')";
 	readonly description =
-		"Glide mouse cursor to (x, y) coordinates on the screen (AGY Computer Use format). Safe, read-tier observation tool.";
+		"Glide mouse cursor to (x, y) coordinates on the screen (AGY Computer Use compatibility wrapper for desktop_control action 'move_cursor'). Safe, read-tier observation tool.";
 	readonly parameters = moveCursorSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -248,9 +248,9 @@ export class TypeTextTool implements AgentTool<typeof typeTextSchema> {
 	readonly name = "type_text";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Type Text";
-	readonly summary = "Type text into the focused window or input field";
+	readonly summary = "Type text into focused window (AGY wrapper for desktop_control action 'type_text')";
 	readonly description =
-		"Inject keystrokes for a text string into the active focused window (AGY Computer Use format). Optional press_enter submits.";
+		"Inject keystrokes for a text string into the active focused window (AGY Computer Use compatibility wrapper for desktop_control action 'type_text'). Optional press_enter submits.";
 	readonly parameters = typeTextSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -305,9 +305,9 @@ export class PressKeyTool implements AgentTool<typeof pressKeySchema> {
 	readonly name = "press_key";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Press Key";
-	readonly summary = "Press a special key or shortcut combination";
+	readonly summary = "Press a special key or shortcut combination (AGY wrapper for desktop_control action 'press_key')";
 	readonly description =
-		"Send key events (single keys or chords like ctrl+c, Return, BackSpace) into the active window (AGY Computer Use format).";
+		"Send key events (single keys or chords like ctrl+c, Return, BackSpace) into the active window (AGY Computer Use compatibility wrapper for desktop_control action 'press_key').";
 	readonly parameters = pressKeySchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -369,9 +369,9 @@ export class DragAndDropAtTool implements AgentTool<typeof dragAndDropAtSchema> 
 	readonly name = "drag_and_drop_at";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Drag and Drop";
-	readonly summary = "Click and drag from start coordinates to end coordinates";
+	readonly summary = "Click and drag coordinates (AGY wrapper for desktop_control action 'drag_and_drop_at')";
 	readonly description =
-		"Drag mouse cursor with button held from (from_x, from_y) to (to_x, to_y) (AGY Computer Use format). Supports 0..1000 normalized grid.";
+		"Drag mouse cursor with button held from (from_x, from_y) to (to_x, to_y) (AGY Computer Use compatibility wrapper for desktop_control action 'drag_and_drop_at'). Supports 0..1000 normalized grid.";
 	readonly parameters = dragAndDropAtSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -452,9 +452,9 @@ export class ScrollAtTool implements AgentTool<typeof scrollAtSchema> {
 	readonly name = "scroll_at";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Scroll At";
-	readonly summary = "Scroll the viewport at specific coordinates";
+	readonly summary = "Scroll viewport at coordinates (AGY wrapper for desktop_control action 'scroll_at')";
 	readonly description =
-		"Scroll up, down, left, or right at the specified coordinates (AGY Computer Use format).";
+		"Scroll up, down, left, or right at the specified coordinates (AGY Computer Use compatibility wrapper for desktop_control action 'scroll_at').";
 	readonly parameters = scrollAtSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -505,9 +505,9 @@ export class ClipboardGetTool implements AgentTool<typeof clipboardGetSchema> {
 	readonly name = "clipboard_get";
 	readonly approval = "read" as const;
 	readonly label = "Get Clipboard";
-	readonly summary = "Read current text content from the desktop system clipboard";
+	readonly summary = "Read text from system clipboard (AGY wrapper for desktop_control action 'clipboard_get')";
 	readonly description =
-		"Retrieve plain text currently stored in the system clipboard (Wayland/X11). Safe, read-tier utility.";
+		"Retrieve plain text currently stored in the system clipboard (AGY Computer Use compatibility wrapper for desktop_control action 'clipboard_get'). Safe, read-tier utility.";
 	readonly parameters = clipboardGetSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -553,9 +553,9 @@ export class ClipboardSetTool implements AgentTool<typeof clipboardSetSchema> {
 	readonly name = "clipboard_set";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Set Clipboard";
-	readonly summary = "Write text content to the desktop system clipboard";
+	readonly summary = "Write text to system clipboard (AGY wrapper for desktop_control action 'clipboard_set')";
 	readonly description =
-		"Copy text to the desktop clipboard for subsequent pasting with Ctrl+V into applications.";
+		"Copy text to the desktop clipboard for subsequent pasting with Ctrl+V into applications (AGY Computer Use compatibility wrapper for desktop_control action 'clipboard_set').";
 	readonly parameters = clipboardSetSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -600,9 +600,9 @@ export class DisplayInfoTool implements AgentTool<typeof displayInfoSchema> {
 	readonly name = "display_info";
 	readonly approval = "read" as const;
 	readonly label = "Display Info";
-	readonly summary = "Inspect monitors, resolutions, display scaling, and active window geometry";
+	readonly summary = "Inspect monitors, resolutions, and display scaling (AGY wrapper for desktop_control action 'display_info')";
 	readonly description =
-		"Retrieve active display monitors, scale factors, resolution, cursor position, and focused window info.";
+		"Retrieve active display monitors, scale factors, resolution, cursor position, and focused window info (AGY Computer Use compatibility wrapper for desktop_control action 'display_info').";
 	readonly parameters = displayInfoSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -646,9 +646,9 @@ export class ListAppsTool implements AgentTool<typeof listAppsSchema> {
 	readonly name = "list_apps";
 	readonly approval = "read" as const;
 	readonly label = "List Applications";
-	readonly summary = "List running GUI applications, open windows, and what each is actively doing";
+	readonly summary = "List running GUI applications and open windows (AGY wrapper for desktop_control action 'list_apps')";
 	readonly description =
-		"Discovers all open applications and windows across workspaces, showing their active web pages, chats, open documents, or running terminal commands with memory usage.";
+		"Discovers all open applications and windows across workspaces (AGY Computer Use compatibility wrapper for desktop_control action 'list_apps'). Prefer desktop_control for combined listing and window management.";
 	readonly parameters = listAppsSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;
@@ -700,9 +700,9 @@ export class CloseAppTool implements AgentTool<typeof closeAppSchema> {
 	readonly name = "close_app";
 	readonly approval: ToolApprovalDecision = "write";
 	readonly label = "Close Application";
-	readonly summary = "Gracefully close an application by name, window title, or PID";
+	readonly summary = "Gracefully close an application (AGY wrapper for desktop_control action 'close_app')";
 	readonly description =
-		"Closes an open application and its windows via the desktop compositor, terminating lingering background processes.";
+		"Closes an open application and its windows via the desktop compositor (AGY Computer Use compatibility wrapper for desktop_control action 'close_app').";
 	readonly parameters = closeAppSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable" as const;

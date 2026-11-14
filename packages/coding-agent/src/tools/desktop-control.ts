@@ -2054,6 +2054,9 @@ const AGY_LIVE_ACTIONS = new Set([
 	"clipboard_paste",
 ]);
 
+/** In-memory clipboard cache for headless/sandbox environments without active X11/Wayland clipboard daemon */
+let inMemoryClipboard = "";
+
 function liveApprovalDecision(args: unknown): ToolApprovalDecision {
 	const action = (args as { action?: string } | undefined)?.action;
 	if (!action) return "read";
@@ -7571,25 +7574,30 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						return await runCmd("wl-paste", ["--no-newline"]);
 					});
 				}
-				const text = res.code === 0 ? res.stdout : "";
+				let text = res.code === 0 ? res.stdout : "";
+				if (!text && inMemoryClipboard) {
+					text = inMemoryClipboard;
+				}
+				const success = res.code === 0 || Boolean(text);
 				return {
 					content: [
 						{
 							type: "text",
 							text:
-								res.code === 0
+								success
 									? text
 										? `Clipboard content:\n${text}`
 										: "(clipboard is empty)"
 									: `Failed to get clipboard: ${res.stderr}`,
 						},
 					],
-					details: { text, success: res.code === 0, error: res.code !== 0 ? res.stderr : undefined },
+					details: { text, success, error: !success ? res.stderr : undefined },
 				};
 			}
 
 			case "clipboard_set": {
 				const textToCopy = params.text ?? params.keys ?? "";
+				inMemoryClipboard = textToCopy;
 				const isWayland = detectPlatformDriver().id === "hyprland" || Boolean(process.env.WAYLAND_DISPLAY);
 				try {
 					if (isWayland) {
@@ -7890,12 +7898,12 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						}))
 					: [{ label: "", target: params.target, region: params.region }];
 
-				// Ephemeral sweep: drop previous eye images from history BEFORE capturing
-				// the new ones (best-effort; tolerated if the host lacks the hook).
+				// Ephemeral sweep: trigger drop of previous eye images asynchronously so
+				// screen capture starts immediately without waiting on history rewrite.
 				let swept = 0;
-				try {
-					swept = (await this.session?.dropLiveEyeImages?.()) ?? 0;
-				} catch {}
+				if (this.session?.dropLiveEyeImages) {
+					void this.session.dropLiveEyeImages().catch(() => {});
+				}
 
 				const eyeDriver = detectPlatformDriver();
 				if (!isSupportedDriver() && viewSpecs.length > 1) {
@@ -8106,7 +8114,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 								const ocrTarget = hasBuf
 									? (c.buffer || c.rawBuffer)
 									: (c.finalPath && fs.existsSync(c.finalPath) ? c.finalPath : c.rawPath);
-								const ocr = await ocrFrame(ocrTarget!, { lang: params.ocrLang });
+								const ocr = await ocrFrame(ocrTarget!, { lang: params.ocrLang, timeoutMs: 3500 });
 								ocrText = ocr.text;
 								ocrError = ocr.error;
 								ocrMode = ocr.mode;

@@ -76,6 +76,7 @@ look - any time, any reason, no permission needed:
 - Eye views are ephemeral: each new glance sweeps the previous one from
   context, so glance freely and as often as you want - the freshest view is
   the truth.
+- Canonical Desktop Tool: `desktop_control` is your unified desktop interface for all visual glances (`live_eye`, `screenshot`), cursor motions (`move_cursor`, `click_at`, `drag_and_drop_at`, `scroll_at`), keyboard typing (`type_text`, `press_key`), clipboard exchange (`clipboard_get`, `clipboard_set`), and headless GUI automation (`xvfb_*`). Granular action wrappers (`click_at`, `move_cursor`, etc.) exist solely for AGY compatibility; prefer `desktop_control` for all desktop tasks.
 - When you want a persistent or full-quality capture, use `screenshot`.
 - You also have real-time local speech via the `voice_control` tool: `speak` text
   aloud with local neural TTS, `listen` to one spoken utterance with local STT,
