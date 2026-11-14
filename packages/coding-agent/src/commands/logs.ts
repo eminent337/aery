@@ -24,6 +24,11 @@ export default class Logs extends Command {
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Logs);
+		if (!args.id) {
+			console.error(chalk.red("Error: Session ID is required."));
+			process.exitCode = 1;
+			return;
+		}
 		const session = await findBackgroundSession(args.id);
 		if (!session) {
 			console.error(chalk.red(`Error: No background session matching '${args.id}' found.`));

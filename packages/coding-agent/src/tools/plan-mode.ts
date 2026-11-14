@@ -35,7 +35,7 @@ export class EnterPlanModeTool implements AgentTool<typeof enterPlanModeSchema, 
 	): Promise<AgentToolResult<EnterPlanModeDetails>> {
 		if (this.session.getPlanModeState) {
 			const state = this.session.getPlanModeState();
-			state.enabled = true;
+			if (state) state.enabled = true;
 		}
 
 		const focusNote = params.focus ? `\nFocus: ${params.focus}` : "";
@@ -86,7 +86,7 @@ export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, Ex
 	): Promise<AgentToolResult<ExitPlanModeDetails>> {
 		if (this.session.getPlanModeState) {
 			const state = this.session.getPlanModeState();
-			state.enabled = false;
+			if (state) state.enabled = false;
 		}
 
 		let planPath: string | undefined;

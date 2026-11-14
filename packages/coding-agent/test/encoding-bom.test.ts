@@ -83,7 +83,8 @@ describe("Encoding and BOM Preservation (AGY 1.5.3 Parity)", () => {
 			Path: utf16File,
 		});
 
-		expect(result.content[0].text).toContain("First Line");
-		expect(result.content[0].text).toContain("Second Line");
+		const text = result.content[0].type === "text" ? result.content[0].text : "";
+		expect(text).toContain("First Line");
+		expect(text).toContain("Second Line");
 	});
 });

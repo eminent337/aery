@@ -17,7 +17,7 @@ const RunWorkflowParams = z
 			.describe("Absolute path of a Python workflow script file. Set exactly one of Script and ScriptPath."),
 		Description: z.string().describe("Brief summary of the workflow goal."),
 		Args: z
-			.record(z.any())
+			.record(z.string(), z.any())
 			.optional()
 			.describe("Optional arguments for the script, which reads them from the args dict."),
 		Cwd: z.string().optional().describe("Optional working directory for the script, as an absolute path."),

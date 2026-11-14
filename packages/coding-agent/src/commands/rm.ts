@@ -16,6 +16,11 @@ export default class Rm extends Command {
 
 	async run(): Promise<void> {
 		const { args } = await this.parse(Rm);
+		if (!args.id) {
+			console.error(chalk.red("Error: Session ID is required."));
+			process.exitCode = 1;
+			return;
+		}
 		const session = await findBackgroundSession(args.id);
 		if (!session) {
 			console.error(chalk.red(`Error: No background session matching '${args.id}' found.`));

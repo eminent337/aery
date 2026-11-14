@@ -790,6 +790,9 @@ export async function runRootCommand(
 		const currentCwd = process.cwd();
 		try {
 			const repo = await git.resolveRepository(currentCwd);
+			if (!repo) {
+				throw new Error(`Current directory is not a git repository: ${currentCwd}`);
+			}
 			const wtName = typeof parsedArgs.worktree === "string" ? parsedArgs.worktree : `aery-wt-${Date.now()}`;
 			const wtDir = getWorktreesDir();
 			const targetPath = path.join(wtDir, `${path.basename(repo.repoRoot)}-${wtName}`);

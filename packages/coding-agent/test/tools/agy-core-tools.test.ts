@@ -167,7 +167,7 @@ describe("RunCommandTool (agy run_command)", () => {
 	it("has the correct name and approval tier", () => {
 		const tool = new RunCommandTool(makeSession(process.cwd()) as any);
 		expect(tool.name).toBe("run_command");
-		expect(tool.approval).toBe("exec");
+		expect(typeof tool.approval === "function" ? tool.approval({}) : tool.approval).toBe("exec");
 		expect(tool.loadMode).toBe("discoverable");
 	});
 

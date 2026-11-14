@@ -21,7 +21,7 @@ export interface EnterWorktreeDetails {
 export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, EnterWorktreeDetails> {
 	readonly loadMode = "discoverable";
 	readonly name = "enter_worktree";
-	readonly approval = "execute";
+	readonly approval = "exec";
 	readonly label = "Enter Worktree";
 	readonly description =
 		"Creates and switches into an isolated git worktree before making modifications to protect the user's primary working tree.";
@@ -116,7 +116,7 @@ export interface ExitWorktreeDetails {
 export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, ExitWorktreeDetails> {
 	readonly loadMode = "discoverable";
 	readonly name = "exit_worktree";
-	readonly approval = "execute";
+	readonly approval = "exec";
 	readonly label = "Exit Worktree";
 	readonly description =
 		"Exits the current isolated worktree and returns the working directory to the primary repository root.";

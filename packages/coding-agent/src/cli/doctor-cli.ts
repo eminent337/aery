@@ -152,12 +152,12 @@ export async function runDiagnostics(): Promise<DoctorReport> {
 		const authStorage = await discoverAuthStorage(agentDir);
 		const modelRegistry = new ModelRegistry(authStorage);
 		const providers = modelRegistry.getDiscoverableProviders();
-		const withKeys = providers.filter(p => authStorage.has(p.id) || authStorage.has(p.name));
+		const withKeys = providers.filter(p => authStorage.has(p));
 		if (withKeys.length === 0) {
 			authStatus = "warn";
 			authMessage = "no API keys detected in auth storage or environment";
 		} else {
-			authMessage = `${withKeys.length} provider(s) authenticated (${withKeys.map(p => p.name).join(", ")})`;
+			authMessage = `${withKeys.length} provider(s) authenticated (${withKeys.join(", ")})`;
 		}
 	} catch (error) {
 		authStatus = "warn";

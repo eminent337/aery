@@ -112,7 +112,7 @@ export class FeatureManager {
 	list(): FeatureStatus[] {
 		let configured: Record<string, boolean> = {};
 		try {
-			configured = (this.settingsInstance.get("features") ?? {}) as Record<string, boolean>;
+			configured = (this.settingsInstance.get("features" as any) ?? {}) as Record<string, boolean>;
 		} catch {
 			// Settings not initialized yet; fallback to default values
 		}
@@ -139,12 +139,12 @@ export class FeatureManager {
 		if (!known) {
 			return false;
 		}
-		const current = ((await this.settingsInstance.get("features")) ?? {}) as Record<string, boolean>;
+		const current = ((await this.settingsInstance.get("features" as any)) ?? {}) as Record<string, boolean>;
 		const updated = {
 			...current,
 			[name]: enabled,
 		};
-		await this.settingsInstance.set("features", updated);
+		await (this.settingsInstance as any).set("features", updated);
 		return true;
 	}
 }

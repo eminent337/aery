@@ -46,13 +46,16 @@ export interface UltraReviewOptions {
  */
 export async function runUltraReview(options: UltraReviewOptions = {}): Promise<UltraReviewResult> {
 	const cwd = process.cwd();
-	let repo: git.GitRepository;
+	let repo: git.GitRepository | null = null;
 	try {
 		repo = await git.resolveRepository(cwd);
 	} catch (err) {
 		throw new Error(
 			`ultrareview requires an active git repository: ${err instanceof Error ? err.message : String(err)}`,
 		);
+	}
+	if (!repo) {
+		throw new Error(`ultrareview requires an active git repository at ${cwd}`);
 	}
 
 	const target = options.target || "HEAD";
@@ -69,8 +72,8 @@ export async function runUltraReview(options: UltraReviewOptions = {}): Promise<
 	let totalAdditions = 0;
 	let totalDeletions = 0;
 	for (const stat of numstats) {
-		totalAdditions += stat.added;
-		totalDeletions += stat.deleted;
+		totalAdditions += stat.additions;
+		totalDeletions += stat.deletions;
 	}
 
 	const findings: UltraReviewFinding[] = [];

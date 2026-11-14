@@ -12,11 +12,11 @@ describe("Plan Mode V2 Protocol", () => {
 		const result = await enterTool.execute("call-1", { focus: "Refactor database layer" });
 
 		expect(state.enabled).toBe(true);
-		expect(result.details.active).toBe(true);
-		expect(result.details.focus).toBe("Refactor database layer");
-		expect(result.content[0].type).toBe("text");
-		expect(result.content[0].text).toContain("Refactor database layer");
-		expect(result.content[0].text).toContain("read-only exploration");
+		const text = result.content[0].type === "text" ? result.content[0].text : "";
+		expect(result.details?.active).toBe(true);
+		expect(result.details?.focus).toBe("Refactor database layer");
+		expect(text).toContain("Refactor database layer");
+		expect(text).toContain("read-only exploration");
 	});
 
 	it("should exit plan mode and submit plan with DO_NOT_COMPACT_THIS tag", async () => {
@@ -31,11 +31,12 @@ describe("Plan Mode V2 Protocol", () => {
 			plan: "1. Create table\n2. Add indexes\n3. Run migration",
 		});
 
+		const text = result.content[0].type === "text" ? result.content[0].text : "";
 		expect(state.enabled).toBe(false);
-		expect(result.details.approved).toBe(true);
-		expect(result.details.plan).toContain("Create table");
+		expect(result.details?.approved).toBe(true);
+		expect(result.details?.plan).toContain("Create table");
 		expect(result.content[0].type).toBe("text");
-		expect(result.content[0].text).toContain("<DO_NOT_COMPACT_THIS>");
-		expect(result.content[0].text).toContain("Create table");
+		expect(text).toContain("<DO_NOT_COMPACT_THIS>");
+		expect(text).toContain("Create table");
 	});
 });

@@ -65,12 +65,12 @@ print("Workflow tasks finished successfully")
 			Description: "Parallel and pipeline workflow",
 		});
 
-		expect(res.details.success).toBe(true);
+		expect(res.details?.success).toBe(true);
 		expect(
-			res.details.logs.some(l => l.includes("Parallel results: ['done-alpha', 'done-beta', 'done-gamma']")),
+			res.details?.logs.some((l: string) => l.includes("Parallel results: ['done-alpha', 'done-beta', 'done-gamma']")),
 		).toBe(true);
-		expect(res.details.logs.some(l => l.includes("Pipeline results: ['done-step1', 'done-step2']"))).toBe(true);
-		expect(res.details.output).toContain("Workflow tasks finished successfully");
+		expect(res.details?.logs.some((l: string) => l.includes("Pipeline results: ['done-step1', 'done-step2']"))).toBe(true);
+		expect(res.details?.output).toContain("Workflow tasks finished successfully");
 	});
 
 	it("handles script exceptions cleanly", async () => {
