@@ -87,8 +87,15 @@ const modeShape = {
 		),
 };
 
-export const taskItemSchema = z.object({ ...taskItemShape, ...modeShape });
-const taskItemSchemaIsolated = z.object({ ...taskItemShape, ...isolatedShape, ...modeShape });
+const asyncShape = {
+	async: z
+		.boolean()
+		.optional()
+		.describe("run asynchronously in background without blocking; results wake parent on completion"),
+};
+
+export const taskItemSchema = z.object({ ...taskItemShape, ...modeShape, ...asyncShape });
+const taskItemSchemaIsolated = z.object({ ...taskItemShape, ...isolatedShape, ...modeShape, ...asyncShape });
 
 /** Single task item. Fields are optional defensively: args stream in token by token. */
 export interface TaskItem {
@@ -104,20 +111,24 @@ export interface TaskItem {
 	isolated?: boolean;
 	/** Execution mode: 'isolated' (fast dispatch) or 'team' (collaborative swarm). */
 	mode?: "isolated" | "team";
+	/** Run asynchronously in background. */
+	async?: boolean;
 }
 
-export const taskSchema = z.object({ ...agentShape, ...taskItemShape, ...isolatedShape, ...modeShape });
-const taskSchemaNoIsolation = z.object({ ...agentShape, ...taskItemShape, ...modeShape });
+export const taskSchema = z.object({ ...agentShape, ...taskItemShape, ...isolatedShape, ...modeShape, ...asyncShape });
+const taskSchemaNoIsolation = z.object({ ...agentShape, ...taskItemShape, ...modeShape, ...asyncShape });
 const taskSchemaBatch = z.object({
 	...agentShape,
 	...contextShape,
 	...modeShape,
+	...asyncShape,
 	tasks: z.array(taskItemSchemaIsolated, undefined).describe("tasks to spawn; one subagent per item"),
 });
 const taskSchemaBatchNoIsolation = z.object({
 	...agentShape,
 	...contextShape,
 	...modeShape,
+	...asyncShape,
 	tasks: z.array(taskItemSchema, undefined).describe("tasks to spawn; one subagent per item"),
 });
 const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
@@ -155,6 +166,8 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/** Run asynchronously in background without blocking parent turn. */
+	async?: boolean;
 }
 
 export interface ReviewFinding {
@@ -217,7 +230,7 @@ export interface AgentProgress {
 	tokens: number;
 	/**
 	 * Current per-turn context size: latest assistant message's `usage.totalTokens`.
-	 * This is the number to compare against `contextWindow` — what compaction
+	 * This is the number to compare against `contextWindow` - what compaction
 	 * decides on, what the user typically reads as "how full is the context".
 	 * Distinct from `tokens`, which is a lifetime billing-volume counter.
 	 */
@@ -260,7 +273,7 @@ export interface AgentProgress {
 	 * Snapshot of the most recent `task` tool call's in-flight `TaskToolDetails`,
 	 * captured from `tool_execution_update`. Lets the parent UI surface live
 	 * nested-subagent progress while this agent is still inside its own `task`
-	 * call. Cleared when the call ends — finalized data lives in
+	 * call. Cleared when the call ends - finalized data lives in
 	 * `extractedToolData.task` after that.
 	 */
 	inflightTaskDetails?: TaskToolDetails;

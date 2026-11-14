@@ -5,9 +5,9 @@
  * `task` tool call, so a `context`/`assignment` that should read
  *
  *     # Role
- *     You are a judge … "describe this" … return —
+ *     You are a judge … "describe this" … return -
  *
- * arrives — after the one JSON decode the provider already applied — as the
+ * arrives - after the one JSON decode the provider already applied - as the
  * literal text
  *
  *     # Role\nYou are a judge … \"describe this\" … return \u2014
@@ -19,7 +19,7 @@
  * The *whole-arguments* form of this quirk (the entire `arguments` blob is a
  * JSON string) is already auto-corrected by the validator's JSON-string
  * coercion. This module handles the *per-field* form, where the object parses
- * fine but an individual string value is double-encoded — the validator never
+ * fine but an individual string value is double-encoded - the validator never
  * fires there because a double-encoded string is still a structurally valid
  * string.
  *
@@ -30,7 +30,7 @@
  */
 import type { TaskItem, TaskParams } from "./types";
 
-/** A backslash that escapes a structural char — `\"`, `\\`, `\/`, or `\uXXXX`. */
+/** A backslash that escapes a structural char - `\"`, `\\`, `\/`, or `\uXXXX`. */
 const STRUCTURAL_ESCAPE = /\\(?:["\\/]|u[0-9a-fA-F]{4})/;
 
 /**
@@ -60,7 +60,7 @@ function hasDoubleEncodeSignature(value: string): boolean {
  *
  * The `JSON.parse(\`"${value}"\`)` round-trip is the safety net: it only
  * succeeds when *every* backslash begins a valid JSON escape and no bare
- * double-quote exists — exactly the signature of double-encoding. Genuine
+ * double-quote exists - exactly the signature of double-encoding. Genuine
  * prose with a Windows path (`C:\Users`), a regex (`\d+`), an embedded quote,
  * or a real (already-decoded) newline makes the parse throw, so the value is
  * returned untouched.

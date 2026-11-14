@@ -93,7 +93,7 @@ function renderIrcPeerRoster(selfId: string): string {
 		.list()
 		.filter(ref => ref.id !== selfId && (ref.status === "running" || ref.status === "idle"));
 	if (peers.length === 0) return "- (no other live agents)";
-	return peers.map(peer => `- \`${peer.id}\` — ${peer.displayName} (${peer.kind}, ${peer.status})`).join("\n");
+	return peers.map(peer => `- \`${peer.id}\` - ${peer.displayName} (${peer.kind}, ${peer.status})`).join("\n");
 }
 
 function withAbortTimeout<T>(promise: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
@@ -315,7 +315,7 @@ export const SUBAGENT_WARNING_NULL_YIELD = "SYSTEM WARNING: Subagent called yiel
 export const SUBAGENT_WARNING_MISSING_YIELD =
 	"SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
 
-/** Build a schema_violation outcome — surfaced as a non-zero exit so callers treat it as a failure. */
+/** Build a schema_violation outcome - surfaced as a non-zero exit so callers treat it as a failure. */
 function buildSchemaViolationOutcome(
 	failure: { message: string; missingRequired: string[] },
 	data: unknown,
@@ -480,7 +480,7 @@ function firstNumberField(record: Record<string, unknown>, keys: string[]): numb
  *
  * Deliberately excludes cacheRead. With prompt caching, cacheRead in each turn
  * equals the full cached context (potentially hundreds of KB), so summing it
- * across all turns produces a cumulative total that is N×context_size — far
+ * across all turns produces a cumulative total that is N×context_size - far
  * larger than the context window and misleading as a "work done" metric.
  * cacheWrite is kept because each byte is written once, not repeated per turn.
  * The cost segment handles billing; dedicated cache_read/cache_write segments
@@ -565,7 +565,7 @@ export function createSubagentSettings(baseSettings: Settings): Settings {
 			"async.enabled": false,
 			"bash.autoBackground.enabled": false,
 
-			// Subagents run headless — there is no UI to confirm prompts against, so
+			// Subagents run headless - there is no UI to confirm prompts against, so
 			// the parent task approval is the authorization boundary. Use yolo mode
 			// to preserve unattended subagent execution. User `tools.approval` policies still apply.
 			"tools.approvalMode": "yolo",
@@ -581,7 +581,7 @@ export function createSubagentSettings(baseSettings: Settings): Settings {
  * `bunx` install prompt or long `cargo check` cannot wedge the parent.
  *
  * If the compiler cannot be spawned at all (missing toolchain, bad cwd), the
- * check is treated as "unable to verify" and returns `undefined` — we never
+ * check is treated as "unable to verify" and returns `undefined` - we never
  * mask a successful agent run with a checker that couldn't even start.
  */
 async function runCompileCheck(
@@ -624,7 +624,7 @@ async function runCompileCheck(
 		const label = kind === "tsc" ? "TypeScript compilation check failed:" : "Cargo check failed:";
 		return `${label}\n${stdoutText}\n${stderrText}`.trim();
 	} catch (err) {
-		// Spawn failed (command not found, bad cwd, aborted, timed out) — the
+		// Spawn failed (command not found, bad cwd, aborted, timed out) - the
 		// checker itself couldn't run, so do not fail the agent on its account.
 		logger.warn(`Subagent ${kind} compile check could not run`, { error: String(err) });
 		return undefined;
@@ -926,7 +926,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		const filtered = lines.filter(line => line.trim());
 		progress.recentOutput = filtered.slice(-8).reverse();
 		// The tail's last raw segment (after its final newline) is "represented"
-		// in recentOutput only when it trims non-empty — an empty/whitespace-only
+		// in recentOutput only when it trims non-empty - an empty/whitespace-only
 		// trailing segment is filtered out, so recentOutput[0] is then the line
 		// before it, not the tail's true last line.
 		tailLastLineRepresentable = lines[lines.length - 1].trim().length > 0;
@@ -943,7 +943,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		// This runs on every text_delta token (hundreds/thousands per second while
 		// streaming), so skip re-splitting the whole (up to 8KB) tail unless the line
 		// structure actually changed. Requires no truncation AND the tail's last line
-		// already represented (trims non-empty) — otherwise boundaries shift and a
+		// already represented (trims non-empty) - otherwise boundaries shift and a
 		// full recompute is required. Appending to a non-empty line keeps it non-empty,
 		// so the flag stays valid across consecutive fast-path tokens.
 		if (truncated || text.includes("\n") || !tailLastLineRepresentable || progress.recentOutput.length === 0) {
@@ -1245,7 +1245,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		let reviveSession: (() => Promise<AgentSession>) | null = null;
 		try {
 			checkAbort();
-			// Pin authStorage to modelRegistry.authStorage — mirrors the createAgentSession invariant.
+			// Pin authStorage to modelRegistry.authStorage - mirrors the createAgentSession invariant.
 			const registryFromParent = options.modelRegistry !== undefined;
 			const modelRegistry =
 				options.modelRegistry ??
@@ -1648,7 +1648,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 					await awaitAbortable(session.waitForIdle());
 				} catch (err) {
 					if (abortSignal.aborted || err instanceof ToolAbortError) {
-						// Benign control-flow exit — user cancel (^C) or compaction aborting
+						// Benign control-flow exit - user cancel (^C) or compaction aborting
 						// pending operations both surface here as ToolAbortError. The outer
 						// catch and finally already mark the run aborted; logging at ERROR
 						// would spam operator dashboards with non-failures.
@@ -1795,7 +1795,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		diagnosticLines.push(`Total Tools Executed Before Cancel: ${progress.toolCount}`);
 		if (progress.toolCount === 0 && !progress.currentTool) {
 			diagnosticLines.push(
-				"Agent made no tool calls — it likely hung during LLM generation or was cancelled before its first action.",
+				"Agent made no tool calls - it likely hung during LLM generation or was cancelled before its first action.",
 			);
 		}
 		const diagnosticTrace = `[Subagent Diagnostic Trace]\n${diagnosticLines.join("\n")}`;

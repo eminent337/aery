@@ -60,13 +60,40 @@ describe("artifact:// protocol", () => {
 		});
 	});
 
-	it("throws an error when ID is not numeric", async () => {
-		await expect(InternalUrlRouter.instance().resolve("artifact://abc")).rejects.toThrow(
-			"artifact:// ID must be numeric, got: abc",
-		);
+	it("resolves UUID and alphanumeric artifact IDs without requiring numeric only", async () => {
+		await withTempDir(async tempDir => {
+			const artifactsDir = path.join(tempDir, "artifacts");
+			await fs.mkdir(artifactsDir, { recursive: true });
+			await fs.writeFile(path.join(artifactsDir, "c3a949fb.md"), "uuid report content");
+			await fs.writeFile(path.join(artifactsDir, "explore-worker.log"), "worker log content");
+
+			AgentRegistry.global().register({
+				id: "MainAgent",
+				displayName: "task",
+				kind: "main",
+				session: fakeSessionWithArtifacts(artifactsDir) as unknown as AgentSession,
+				status: "idle",
+			});
+
+			// Direct UUID
+			const uuidRes = await InternalUrlRouter.instance().resolve("artifact://c3a949fb");
+			expect(uuidRes.content).toBe("uuid report content");
+
+			// Bracketed UUID like artifact://<c3a949fb>
+			const bracketRes = await InternalUrlRouter.instance().resolve("artifact://<c3a949fb>");
+			expect(bracketRes.content).toBe("uuid report content");
+
+			// Alphanumeric slug
+			const slugRes = await InternalUrlRouter.instance().resolve("artifact://explore-worker");
+			expect(slugRes.content).toBe("worker log content");
+		});
+	});
+
+	it("throws an error when ID is empty or invalid traversal", async () => {
 		await expect(InternalUrlRouter.instance().resolve("artifact://")).rejects.toThrow(
-			"artifact:// URL requires a numeric ID",
+			"artifact:// URL requires an ID",
 		);
+		await expect(InternalUrlRouter.instance().resolve("artifact://../secret")).rejects.toThrow("Invalid artifact ID");
 	});
 
 	it("lists available IDs in the error message when not found", async () => {

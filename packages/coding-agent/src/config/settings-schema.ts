@@ -248,7 +248,7 @@ export interface ModelTagsSettings {
 	[key: string]: ModelTagDef;
 }
 
-// Typed defaults for array/record settings — named constants avoid `as` casts
+// Typed defaults for array/record settings - named constants avoid `as` casts
 // under `as const` while still letting SettingValue infer the correct element type.
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
@@ -300,7 +300,7 @@ export const SETTINGS_SCHEMA = {
 	lastChangelogVersion: { type: "string", default: undefined },
 	setupVersion: { type: "number", default: 0 },
 
-	// Auth broker — credentials proxied through a remote `aery auth-broker serve`
+	// Auth broker - credentials proxied through a remote `aery auth-broker serve`
 	// host. Hidden from the UI; populate via env vars or hand-edited config.yml.
 	// Env (`AERY_AUTH_BROKER_URL` / `AERY_AUTH_BROKER_TOKEN`) takes precedence so
 	// per-machine overrides remain trivial.
@@ -638,7 +638,7 @@ export const SETTINGS_SCHEMA = {
 			group: "Output Limits",
 			label: "Artifact head size (KB)",
 			description:
-				"Amount of head content kept inline alongside the tail when output spills to artifact (middle elision). 0 disables — keep tail only.",
+				"Amount of head content kept inline alongside the tail when output spills to artifact (middle elision). 0 disables - keep tail only.",
 			options: [
 				{ value: "0", label: "0 KB", description: "Disabled; tail-only truncation" },
 				{ value: "1", label: "1 KB", description: "~250 tokens" },
@@ -1568,7 +1568,7 @@ export const SETTINGS_SCHEMA = {
 
 	// Memories
 	// Legacy local-memory enable flag kept only for back-compat migration.
-	// Hidden from UI — users should use `memory.backend` instead.
+	// Hidden from UI - users should use `memory.backend` instead.
 	"memories.enabled": {
 		type: "boolean",
 		default: false,
@@ -1604,7 +1604,7 @@ export const SETTINGS_SCHEMA = {
 
 	"memories.summaryInjectionTokenLimit": { type: "number", default: 5000 },
 
-	// Memory backend selector — picks between local memories pipeline,
+	// Memory backend selector - picks between local memories pipeline,
 	// Mnemopi local SQLite, Hindsight remote memory, or off. Legacy
 	// `memories.enabled` keeps gating the local backend; see config/settings.ts
 	// migration for details.
@@ -1899,12 +1899,12 @@ export const SETTINGS_SCHEMA = {
 				{
 					value: "global",
 					label: "Global",
-					description: "One shared bank — every project sees the same memories",
+					description: "One shared bank - every project sees the same memories",
 				},
 				{
 					value: "per-project",
 					label: "Per project",
-					description: "Isolated bank per cwd basename — projects cannot see each other's memories",
+					description: "Isolated bank per cwd basename - projects cannot see each other's memories",
 				},
 				{
 					value: "per-project-tagged",
@@ -1984,7 +1984,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "memory",
 			label: "Hindsight Mental Models",
 			description:
-				"Read curated reflect summaries (mental models) into developer instructions at boot. Loads existing models on the bank — does not write. Pair with hindsight.mentalModelAutoSeed to also auto-create the built-in seed set.",
+				"Read curated reflect summaries (mental models) into developer instructions at boot. Loads existing models on the bank - does not write. Pair with hindsight.mentalModelAutoSeed to also auto-create the built-in seed set.",
 			condition: "hindsightActive",
 		},
 	},
@@ -2438,9 +2438,9 @@ export const SETTINGS_SCHEMA = {
 	},
 
 	// Default tool approval mode (interaction tab, but governs the tool wrapper).
-	//   "always-ask" — auto-approves read-tier tools only; prompts for write/exec.
-	//   "write"      — auto-approves read and write-tier tools; prompts for exec.
-	//   "yolo"       — auto-approves every tier.
+	//   "always-ask" - auto-approves read-tier tools only; prompts for write/exec.
+	//   "write"      - auto-approves read and write-tier tools; prompts for exec.
+	//   "yolo"       - auto-approves every tier.
 	"tools.approvalMode": {
 		type: "enum",
 		values: ["always-ask", "write", "yolo", "proceed-in-sandbox"] as const,
@@ -2814,7 +2814,7 @@ export const SETTINGS_SCHEMA = {
 	// Async jobs
 	"async.enabled": {
 		type: "boolean",
-		default: false,
+		default: true,
 		ui: {
 			tab: "tools",
 			group: "Execution",
@@ -3610,7 +3610,7 @@ export const SETTINGS_SCHEMA = {
 
 	"dev.autoqaPush.endpoint": {
 		type: "string",
-		// Bundled QA collector — runs `/work/aery-www/autoqa` behind qa.aery.sh.
+		// Bundled QA collector - runs `/work/aery-www/autoqa` behind qa.aery.sh.
 		// Override via `PI_AUTO_QA_PUSH_URL` or `dev.autoqaPush.endpoint`
 		// in `config.yml` to point at a self-hosted instance.
 		default: "https://qa.aery.sh/v1/grievances" as const,
@@ -3630,10 +3630,10 @@ export const SETTINGS_SCHEMA = {
 	/**
 	 * User decision on sharing automatic `report_tool_issue` grievances.
 	 *
-	 *   - `"unset"`  — never asked; the first `report_tool_issue` invocation
+	 *   - `"unset"`  - never asked; the first `report_tool_issue` invocation
 	 *                  pops a consent dialog and persists the answer here.
-	 *   - `"granted"` — record and (when push is configured) ship grievances.
-	 *   - `"denied"`  — silently no-op every `report_tool_issue` call.
+	 *   - `"granted"` - record and (when push is configured) ship grievances.
+	 *   - `"denied"`  - silently no-op every `report_tool_issue` call.
 	 *
 	 * Owned by `packages/coding-agent/src/tools/report-tool-issue.ts` via the
 	 * process-global consent handler registered by `InteractiveMode`.

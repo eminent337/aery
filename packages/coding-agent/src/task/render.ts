@@ -71,7 +71,7 @@ function appendAgentStats(
 	if (opts.toolCount) {
 		line += `${theme.sep.dot}${theme.fg("dim", `${formatNumber(opts.toolCount)} ${theme.icon.extensionTool}`)}`;
 	}
-	// Current per-turn context — match the status line's `<pct>%/<window>` gauge (e.g. `5.1%/1M`).
+	// Current per-turn context - match the status line's `<pct>%/<window>` gauge (e.g. `5.1%/1M`).
 	if (opts.contextTokens && opts.contextTokens > 0) {
 		const ctx =
 			opts.contextWindow && opts.contextWindow > 0
@@ -484,7 +484,7 @@ function formatOutputInline(data: unknown, theme: Theme, maxWidth = 80): string 
 /**
  * Render the per-task list (`id` + ui `description`) for the streaming call
  * preview. The args stream in token by token, so the array grows over time and
- * trailing entries may be partially parsed — every field access is defensive.
+ * trailing entries may be partially parsed - every field access is defensive.
  */
 function renderTaskItemLines(
 	tasks: TaskItem[] | undefined,
@@ -696,7 +696,7 @@ function renderAgentProgress(
 			}
 
 			// Nested `task` data has its own dedicated tree renderer below that
-			// also merges in the in-flight snapshot — skip the generic inline
+			// also merges in the in-flight snapshot - skip the generic inline
 			// path so we don't render twice.
 			if (toolName === "task") continue;
 
@@ -1136,8 +1136,8 @@ function renderNestedTaskResults(detailsList: TaskToolDetails[], expanded: boole
 }
 
 /**
- * Render a list of `TaskToolDetails` snapshots — completed (`results[]`) or
- * in-flight (`progress[]`) — as an interleaved tree. Used by the live progress
+ * Render a list of `TaskToolDetails` snapshots - completed (`results[]`) or
+ * in-flight (`progress[]`) - as an interleaved tree. Used by the live progress
  * view to surface nested subagent activity while this agent is still running.
  */
 function renderNestedTaskTree(

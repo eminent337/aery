@@ -69,7 +69,7 @@ async function discoverNestedRepos(repoRoot: string): Promise<string[]> {
 			} catch {}
 			if (hasGit && !submodulePaths.has(rel)) {
 				result.push(rel);
-				// Don't recurse into nested repos — they manage their own tree
+				// Don't recurse into nested repos - they manage their own tree
 				continue;
 			}
 			await walk(full);
@@ -225,7 +225,7 @@ export async function applyNestedPatches(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Unified isolation lifecycle — picks the best backend via the PAL and
+// Unified isolation lifecycle - picks the best backend via the PAL and
 // returns the merged-view path together with the resolved kind.
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -254,7 +254,7 @@ export type TaskIsolationMode =
 /**
  * Translate a {@link TaskIsolationMode} string to an [`IsoBackendKind`]
  * the PAL can act on. `"none"` returns `null` (caller skips isolation
- * entirely); `"auto"` returns `undefined` (no hint — let the resolver
+ * entirely); `"auto"` returns `undefined` (no hint - let the resolver
  * pick). Anything else returns the matching kind.
  */
 export function parseIsolationMode(mode: TaskIsolationMode): IsoBackendKind | undefined {
@@ -296,7 +296,7 @@ export interface IsolationHandle {
 }
 
 /**
- * Materialise `merged` for a single task. `preferred` is a hint — when
+ * Materialise `merged` for a single task. `preferred` is a hint - when
  * its prerequisites are missing the PAL silently falls back, and the
  * caller learns about that through `IsolationHandle.fellBack` +
  * `fallbackReason`.
@@ -440,7 +440,7 @@ async function applyDeltaOverBaselineWip(
 	if (wipOnly.length === 0) return;
 
 	// Any wipOnly file baselined as untracked cannot be in HEAD.
-	// Everything else may or may not — verify against HEAD's tree.
+	// Everything else may or may not - verify against HEAD's tree.
 	const untrackedSet = new Set(baselineWip.untracked);
 	const candidates = wipOnly.filter(f => !untrackedSet.has(f));
 	const inHead = candidates.length > 0 ? new Set(await git.ls.tree(tmpDir, "HEAD", candidates)) : new Set<string>();

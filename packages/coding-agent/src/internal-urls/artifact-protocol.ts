@@ -20,12 +20,22 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 	readonly immutable = true;
 
 	async resolve(url: InternalUrl): Promise<InternalResource> {
-		const id = url.rawHost || url.hostname;
-		if (!id) {
-			throw new Error("artifact:// URL requires a numeric ID: artifact://0");
+		const rawId = url.rawHost || url.hostname;
+		if (!rawId) {
+			throw new Error("artifact:// URL requires an ID: artifact://0");
 		}
-		if (!/^\d+$/.test(id)) {
-			throw new Error(`artifact:// ID must be numeric, got: ${id}`);
+
+		// Strip optional surrounding angle brackets or quotes
+		const id = decodeURIComponent(rawId)
+			.replace(/^[<"']+|[>"']+$/g, "")
+			.trim();
+		if (!id) {
+			throw new Error("artifact:// URL requires an ID: artifact://0");
+		}
+
+		// Security: prevent directory traversal
+		if (id.includes("..") || id.includes("/") || id.includes("\\")) {
+			throw new Error(`Invalid artifact ID: ${id}`);
 		}
 
 		const dirs = artifactsDirsFromRegistry();
@@ -47,14 +57,30 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 				if (isEnoent(err)) continue;
 				throw err;
 			}
-			const match = files.find(f => f.startsWith(`${id}.`));
+			const lowerId = id.toLowerCase();
+			const match = files.find(f => {
+				if (f === id) return true;
+				if (f.startsWith(`${id}.`)) return true;
+				if (f.startsWith(`${id}-`)) return true;
+				if (f.replace(/\.(log|md|txt|json)$/, "") === id) return true;
+				const lowerF = f.toLowerCase();
+				return (
+					lowerF === lowerId ||
+					lowerF.startsWith(`${lowerId}.`) ||
+					lowerF.replace(/\.(log|md|txt|json)$/, "") === lowerId
+				);
+			});
 			if (match) {
 				foundPath = path.join(dir, match);
 				break;
 			}
 			for (const f of files) {
 				const m = f.match(/^(\d+)\./);
-				if (m) availableIds.add(m[1]);
+				if (m) {
+					availableIds.add(m[1]);
+				} else {
+					availableIds.add(f.replace(/\.(log|md|txt|json)$/, ""));
+				}
 			}
 		}
 
@@ -63,7 +89,12 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		}
 
 		if (!foundPath) {
-			const sorted = [...availableIds].sort((a, b) => Number(a) - Number(b));
+			const sorted = [...availableIds].sort((a, b) => {
+				const numA = Number(a);
+				const numB = Number(b);
+				if (!Number.isNaN(numA) && !Number.isNaN(numB)) return numA - numB;
+				return a.localeCompare(b);
+			});
 			const availableStr = sorted.length > 0 ? sorted.join(", ") : "none";
 			throw new Error(`Artifact ${id} not found. Available: ${availableStr}`);
 		}
@@ -90,9 +121,20 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			}
 			for (const f of files) {
 				const m = f.match(/^(\d+)\./);
-				if (m) ids.add(m[1]!);
+				if (m) {
+					ids.add(m[1]!);
+				} else {
+					ids.add(f.replace(/\.(log|md|txt|json)$/, ""));
+				}
 			}
 		}
-		return [...ids].sort((a, b) => Number(a) - Number(b)).map(value => ({ value }));
+		return [...ids]
+			.sort((a, b) => {
+				const numA = Number(a);
+				const numB = Number(b);
+				if (!Number.isNaN(numA) && !Number.isNaN(numB)) return numA - numB;
+				return a.localeCompare(b);
+			})
+			.map(value => ({ value }));
 	}
 }

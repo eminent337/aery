@@ -216,7 +216,7 @@ function validateSpawnParams(params: TaskParams, batchEnabled: boolean): string 
 			seen.set(key, id);
 		}
 		if (typeof params.context !== "string" || params.context.trim() === "") {
-			return "Missing `context`. Provide the shared background for this batch — goal, constraints, and any contract the tasks share.";
+			return "Missing `context`. Provide the shared background for this batch - goal, constraints, and any contract the tasks share.";
 		}
 		return undefined;
 	}
@@ -344,12 +344,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const spawnItems = resolveSpawnItems(params);
 		const selectedAgent = this.#discoveredAgents.find(agent => agent.name === params.agent);
 		const asyncEnabled = this.session.settings.get("async.enabled");
-		if (!asyncEnabled || selectedAgent?.blocking === true) {
-			return this.#executeSyncFanout(toolCallId, params, spawnItems, signal, onUpdate);
-		}
+		const isExplicitSync = params.async === false;
+		const isExplicitAsync = params.async === true;
+		const isMultiTask = spawnItems.length > 1;
+
+		// Spawning parallel agents leaves them in the background and attends to the user (matching AGY).
+		// Run async unless explicitly marked sync, agent is blocking, or manager is absent.
+		const shouldRunAsync =
+			!isExplicitSync && selectedAgent?.blocking !== true && (isExplicitAsync || asyncEnabled || isMultiTask);
 
 		const manager = AsyncJobManager.instance();
-		if (!manager) {
+		if (!shouldRunAsync || !manager) {
 			return this.#executeSyncFanout(toolCallId, params, spawnItems, signal, onUpdate);
 		}
 
@@ -568,7 +573,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const id = taskIdByItemId.get(taskId) ?? taskId;
 				const desc = progressByTaskId.get(taskId)?.description;
 				const prefix = `- \`${id}\` (job \`${jobId}\`)`;
-				return desc ? `${prefix} — ${desc}` : prefix;
+				return desc ? `${prefix} - ${desc}` : prefix;
 			})
 			.join("\n");
 		const coordinationHint = ircEnabled
@@ -1198,7 +1203,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								nestedPatches: commitResult?.nestedPatches,
 							};
 						} catch (mergeErr) {
-							// Agent succeeded but branch commit failed — clean up stale branch
+							// Agent succeeded but branch commit failed - clean up stale branch
 							const branchName = `aery/task/${task.id}`;
 							await git.branch.tryDelete(repoRoot, branchName);
 							const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
