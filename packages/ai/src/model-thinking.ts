@@ -129,6 +129,9 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		const thinking = normalizedThinking ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
+	if (isKnownVisionModel(model.id, model.name) && !result.input.includes("image")) {
+		result = { ...result, input: [...result.input, "image"] };
+	}
 	// Stash the enriched copy on a non-enumerable slot so callers that hand us
 	// the same reference twice skip the work. `enumerable: false` is critical:
 	// many call sites build derived models via `{ ...model, ...overrides }`,
@@ -399,7 +402,25 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 	return semverGte(parsedModel.version, "4.7");
 }
 
+/**
+ * Detect whether a model natively supports image / vision input based on
+ * its identifier or display name.
+ */
+export function isKnownVisionModel(modelId: string, modelName?: string): boolean {
+	const s = `${modelId} ${modelName ?? ""}`.toLowerCase();
+	if (/(embedding|embed|rerank|whisper|tts|moderation)/i.test(s)) return false;
+	if (/(claude[-_]3|claude[-_]4|sonnet|opus|haiku)/i.test(s)) return true;
+	if (/(gpt[-_]4o|gpt[-_]4\.5|gpt[-_]4[-_]turbo|chatgpt[-_]4o|o1|o3|o4)/i.test(s)) return true;
+	if (/(gemini[-_]1\.5|gemini[-_]2|gemini[-_]exp|gemini[-_]flash|gemini[-_]pro)/i.test(s)) return true;
+	if (/(qwen.*[-_]vl|pixtral|llava|internvl|florence|cogvlm|minicpm[-_]v)/i.test(s)) return true;
+	if (/(vision|visual|image)/i.test(s)) return true;
+	return false;
+}
+
 function applyGeneratedModelPolicy(model: ApiModel<Api>): void {
+	if (isKnownVisionModel(model.id, model.name) && !model.input.includes("image")) {
+		model.input = [...model.input, "image"];
+	}
 	const copilotLimits = model.provider === "github-copilot" ? COPILOT_GENERATED_LIMITS[model.id] : undefined;
 	if (copilotLimits) {
 		model.contextWindow = copilotLimits.contextWindow;

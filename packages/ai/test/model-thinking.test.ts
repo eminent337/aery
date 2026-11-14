@@ -4,6 +4,7 @@ import {
 	clampThinkingLevelForModel,
 	Effort,
 	enrichModelThinking,
+	isKnownVisionModel,
 	linkOpenAIPromotionTargets,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
@@ -484,5 +485,30 @@ describe("model thinking runtime helpers", () => {
 		} satisfies Model<"openai-responses">);
 
 		expect(model.thinking).toBeUndefined();
+	});
+
+	it("detects known vision models and enriches text-only input to include image", () => {
+		expect(isKnownVisionModel("claude-sonnet-4.5")).toBe(true);
+		expect(isKnownVisionModel("claude-3-7-sonnet")).toBe(true);
+		expect(isKnownVisionModel("gpt-4o-mini")).toBe(true);
+		expect(isKnownVisionModel("gemini-2.0-flash")).toBe(true);
+		expect(isKnownVisionModel("qwen-vl-max")).toBe(true);
+		expect(isKnownVisionModel("deepseek-chat")).toBe(false);
+		expect(isKnownVisionModel("text-embedding-3-large")).toBe(false);
+
+		const sonnet = createModel({
+			id: "claude-sonnet-4.5",
+			api: "anthropic-messages",
+			provider: "kiro",
+		});
+		expect(sonnet.input).toEqual(["text", "image"]);
+
+		const deepseek = createModel({
+			id: "deepseek-chat",
+			api: "openai-completions",
+			provider: "deepseek",
+			reasoning: false,
+		});
+		expect(deepseek.input).toEqual(["text"]);
 	});
 });

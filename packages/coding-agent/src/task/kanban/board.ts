@@ -18,6 +18,13 @@ let nextId = 1;
 const cards: KanbanCard[] = [];
 
 export function addCard(title: string, customId?: string): KanbanCard {
+	if (customId) {
+		const existing = cards.find(c => c.id === customId);
+		if (existing) {
+			existing.title = title;
+			return existing;
+		}
+	}
 	const card: KanbanCard = {
 		id: customId || String(nextId++),
 		title,

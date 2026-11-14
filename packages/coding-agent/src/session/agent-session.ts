@@ -42,6 +42,7 @@ import {
 	Effort,
 	getSupportedEfforts,
 	isContextOverflow,
+	isKnownVisionModel,
 	isUsageLimitError,
 	modelsAreEqual,
 	parseRateLimitReason,
@@ -5329,6 +5330,13 @@ export class AgentSession {
 	 */
 	async #ocrAttachedImages(images?: ImageContent[]): Promise<TextContent | null> {
 		if (this.model?.input.includes("image") ?? true) return null;
+		// If the model is a known vision model that was registered with text-only input,
+		// dynamically upgrade its input capability so the raw image reaches the provider directly
+		// rather than falling back to lossy local Tesseract OCR.
+		if (this.model && isKnownVisionModel(this.model.id, this.model.name)) {
+			this.model.input = [...this.model.input, "image"];
+			return null;
+		}
 		if (!images || images.length === 0) return null;
 		const ocrParts: string[] = [];
 		for (const img of images) {

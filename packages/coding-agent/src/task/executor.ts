@@ -1957,6 +1957,25 @@ export async function runSubprocessWithQa(
 		attempts++;
 		const result = await runSubprocess(currentOptions);
 		if (result.exitCode !== 0 || result.aborted) {
+			const verificationGateEnabled = options.settings?.get("task.verificationGate" as any) !== false;
+			if (
+				verificationGateEnabled &&
+				!result.aborted &&
+				attempts < maxAttempts &&
+				result.stderr &&
+				(result.stderr.includes("compilation check failed") ||
+					result.stderr.includes("Cargo check failed") ||
+					result.stderr.includes("TypeScript compilation check failed") ||
+					result.stderr.includes("check failed:"))
+			) {
+				currentAssignment = `${originalAssignment}\n\n[VERIFICATION GATE FAILED (Attempt ${attempts}/${maxAttempts})]\n${result.stderr}\n\nPlease correct the errors and verify that the implementation compiles and passes cleanly.`;
+				currentOptions = {
+					...options,
+					assignment: currentAssignment,
+					task: currentAssignment,
+				};
+				continue;
+			}
 			return result;
 		}
 

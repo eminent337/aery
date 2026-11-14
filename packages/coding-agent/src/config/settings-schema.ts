@@ -3196,6 +3196,18 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"task.verificationGate": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "tasks",
+			group: "Quality",
+			label: "Automatic Verification Gate",
+			description:
+				"Automatically verify compilation and tests after code edits, feeding errors back to the subagent before declaring completion",
+		},
+	},
+
 	"tasks.todoClearDelay": {
 		type: "number",
 		default: 60,

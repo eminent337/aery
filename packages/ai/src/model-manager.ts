@@ -1,5 +1,5 @@
 import { readModelCache, writeModelCache } from "./model-cache";
-import { enrichModelThinking } from "./model-thinking";
+import { enrichModelThinking, isKnownVisionModel } from "./model-thinking";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import type { Api, Model, Provider } from "./types";
 import { isRecord } from "./utils";
@@ -310,7 +310,10 @@ function fingerprintStatic<TApi extends Api>(
 }
 
 function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamicModel: Model<TApi>): Model<TApi> {
-	const supportsImage = existingModel.input.includes("image") || dynamicModel.input.includes("image");
+	const supportsImage =
+		existingModel.input.includes("image") ||
+		dynamicModel.input.includes("image") ||
+		isKnownVisionModel(dynamicModel.id, dynamicModel.name);
 	return enrichModelThinking({
 		...existingModel,
 		...dynamicModel,

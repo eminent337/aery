@@ -1,5 +1,6 @@
 import type { AgentProgress, SubagentLifecyclePayload, SubagentProgressPayload } from "../task";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task";
+import { addCard, moveCard } from "../task/kanban/board.js";
 import type { EventBus } from "../utils/event-bus";
 
 export interface ObservableSession {
@@ -126,6 +127,11 @@ export class SessionObserverRegistry {
 				if (!existing && payload.status !== "started") return;
 				if (payload.status === "started") {
 					this.#staleSubagentIds.delete(payload.id);
+					const title = payload.description || `${payload.agent || "Subagent"} (${payload.id})`;
+					addCard(title, payload.id);
+					moveCard(payload.id, "in_progress");
+				} else if (payload.status === "completed" || payload.status === "failed" || payload.status === "aborted") {
+					moveCard(payload.id, "done");
 				}
 
 				if (existing) {
