@@ -19,7 +19,7 @@ export interface EnterWorktreeDetails {
 }
 
 export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, EnterWorktreeDetails> {
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly name = "enter_worktree";
 	readonly approval = "exec";
 	readonly label = "Enter Worktree";
@@ -114,7 +114,7 @@ export interface ExitWorktreeDetails {
 }
 
 export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, ExitWorktreeDetails> {
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly name = "exit_worktree";
 	readonly approval = "exec";
 	readonly label = "Exit Worktree";

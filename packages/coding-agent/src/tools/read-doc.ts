@@ -251,7 +251,7 @@ export class ReadDocTool implements AgentTool<typeof readDocSchema, ReadDocDetai
 	readonly name = "read_doc";
 	readonly approval = "read" as const;
 	readonly label = "ReadDoc";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Read any file type as text (images/scans via OCR, PDFs, office docs)";
 	readonly description: string;
 	readonly parameters = readDocSchema;

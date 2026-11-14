@@ -68,7 +68,7 @@ export class EditFileTool implements AgentTool<typeof editFileSchema> {
 		"Use this tool to edit an existing file using fast exact string replacement. Follow these rules: 1) Single contiguous block of edits. 2) Target must exactly match existing file text, including whitespace. 3) If Target appears multiple times, every occurrence is replaced.";
 	readonly parameters = editFileSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Fast exact-match string replacement tool ported from agy (sub-millisecond execution)";
 
 	constructor(private readonly session?: ToolSession) {}

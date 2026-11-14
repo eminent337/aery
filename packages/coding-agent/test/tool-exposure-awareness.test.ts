@@ -7,6 +7,7 @@ import { SearchTool } from "../src/tools/search";
 import { FindTool } from "../src/tools/find";
 import { AstGrepTool } from "../src/tools/ast-grep";
 import { AstEditTool } from "../src/tools/ast-edit";
+import { BashTool } from "../src/tools/bash";
 import { RunCommandTool } from "../src/tools/run-command";
 import { InvokeSubagentTool } from "../src/tools/invoke-subagent";
 import { TaskTool } from "../src/task/index";
@@ -15,33 +16,20 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 	it("eagerly declares all core engineering tools in DEFAULT_ESSENTIAL_TOOL_NAMES", () => {
 		const coreTools = [
 			"read",
-			"read_file",
 			"write",
-			"write_file",
 			"edit",
-			"edit_file",
 			"bash",
-			"run_command",
 			"search",
 			"find",
 			"ast_grep",
 			"ast_edit",
 			"task",
 			"invoke_subagent",
-			"define_subagent",
-			"manage_subagents",
-			"send_message",
-			"manage_task",
-			"schedule",
 			"run_workflow",
 			"ask_question",
-			"ask",
 			"enter_plan_mode",
 			"exit_plan_mode",
-			"enter_worktree",
-			"exit_worktree",
 			"search_web",
-			"send_input",
 		];
 
 		for (const tool of coreTools) {
@@ -49,7 +37,7 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		}
 	});
 
-	it("marks core development and execution tools with loadMode essential", async () => {
+	it("marks core development and execution tools with loadMode essential and aliases as discoverable", async () => {
 		const mockSession: any = {
 			cwd: process.cwd(),
 			settings: Settings.isolated({}),
@@ -61,10 +49,13 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		expect(new FindTool(mockSession).loadMode).toBe("essential");
 		expect(new AstGrepTool(mockSession).loadMode).toBe("essential");
 		expect(new AstEditTool(mockSession).loadMode).toBe("essential");
-		expect(new RunCommandTool(mockSession).loadMode).toBe("essential");
+		expect(new BashTool(mockSession).loadMode).toBe("essential");
 		expect(new InvokeSubagentTool(mockSession).loadMode).toBe("essential");
 		const taskTool = await TaskTool.create(mockSession);
 		expect(taskTool.loadMode).toBe("essential");
+
+		// Redundant alias tools should be discoverable to avoid context bloat
+		expect(new RunCommandTool(mockSession).loadMode).toBe("discoverable");
 	});
 
 	it("renders active tool inventory and capability guidelines in the system prompt", async () => {

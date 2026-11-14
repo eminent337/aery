@@ -39,7 +39,7 @@ export class ManageSubagentsTool implements AgentTool<typeof manageSubagentsSche
 		"Manage the direct subagents of this conversation. 'list' reports each one's conversationId and live state. Killing a subagent terminates it and cleans up its workspace.";
 	readonly parameters = manageSubagentsSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Subagent supervisor tool ported from agy (list, kill, kill_all)";
 
 	async execute(

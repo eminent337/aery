@@ -33,7 +33,7 @@ export class ManageTaskTool implements AgentTool<typeof manageTaskSchema> {
 		"Manage the background tasks of this conversation: 'list' the running tasks, check a task's 'status' and recent log output, 'send_input' to a running task, or 'kill' one. Refer to tasks by the TaskId that 'list' reports; keep task references human-readable when talking to the user.";
 	readonly parameters = manageTaskSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Background task supervisor ported from agy (list, status, kill, send_input)";
 
 	async execute(

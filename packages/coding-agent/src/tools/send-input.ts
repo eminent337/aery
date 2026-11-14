@@ -30,7 +30,7 @@ export class SendInputTool implements AgentTool<typeof sendInputSchema> {
 		"Send stdin to a running background interactive command (password, sudo, ssh passphrase, y/n prompt). Use when the command output shows it's waiting for input.";
 	readonly parameters = sendInputSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Send stdin to a background PTY command";
 
 	static createIf(_session: ToolSession): SendInputTool | null {

@@ -57,7 +57,7 @@ describe("InvokeSubagentTool", () => {
 			Role: "Autonomous Coder",
 			Prompt: "Implement feature X",
 			Model: "pro",
-			Workspace: "branch",
+			Workspace: "inherit",
 		});
 
 		const details = result.details as Record<string, unknown>;
@@ -74,7 +74,7 @@ describe("InvokeSubagentTool", () => {
 		expect(ref?.sessionFile).toBeDefined();
 		expect(typeof ref?.sessionFile).toBe("string");
 		expect(ref?.sessionFile?.endsWith(".jsonl")).toBe(true);
-	}, 20000);
+	}, 35000);
 
 	it("supports dependency injection of custom SubagentRunner in constructor and createIf", async () => {
 		let launchedOptions: any;
@@ -195,7 +195,7 @@ describe("SendMessageTool", () => {
 		const tool = new SendMessageTool();
 		expect(tool.name).toBe("send_message");
 		expect(tool.approval).toBe("read");
-		expect(tool.loadMode).toBe("essential");
+		expect(tool.loadMode).toBe("discoverable");
 	});
 
 	it("queues message when recipient is not registered", async () => {

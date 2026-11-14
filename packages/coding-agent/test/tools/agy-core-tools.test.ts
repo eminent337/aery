@@ -99,7 +99,7 @@ describe("WriteFileTool (agy write_file)", () => {
 		const tool = new WriteFileTool(makeSession(tmpDir) as any);
 		expect(tool.name).toBe("write_file");
 		expect(tool.approval).toBe("write");
-		expect(tool.loadMode).toBe("essential");
+		expect(tool.loadMode).toBe("discoverable");
 	});
 
 	it("creates a new file using agy Path and Content parameters", async () => {
@@ -168,7 +168,7 @@ describe("RunCommandTool (agy run_command)", () => {
 		const tool = new RunCommandTool(makeSession(process.cwd()) as any);
 		expect(tool.name).toBe("run_command");
 		expect(typeof tool.approval === "function" ? tool.approval({}) : tool.approval).toBe("exec");
-		expect(tool.loadMode).toBe("essential");
+		expect(tool.loadMode).toBe("discoverable");
 	});
 
 	it("executes bash commands with CommandLine parameter", async () => {

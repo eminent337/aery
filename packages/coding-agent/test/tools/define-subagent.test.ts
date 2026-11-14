@@ -34,7 +34,7 @@ describe("DefineSubagentTool", () => {
 		const tool = new DefineSubagentTool();
 		expect(tool.name).toBe("define_subagent");
 		expect(tool.approval).toBe("read");
-		expect(tool.loadMode).toBe("essential");
+		expect(tool.loadMode).toBe("discoverable");
 	});
 
 	it("rejects definition with missing required parameters", async () => {

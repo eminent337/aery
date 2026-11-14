@@ -53,7 +53,7 @@ export class WriteFileTool implements AgentTool<typeof writeFileSchema, WriteToo
 		"Create a new file with the given contents, or append to an existing file when Append is true. Parent directories are created automatically. Fails if the file already exists unless Overwrite or Append is true. When creating an artifact, always provide ArtifactMetadata.";
 	readonly parameters = writeFileSchema;
 	readonly strict = true;
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "File writing and artifact tool matching agy write_file schema";
 
 	constructor(private readonly session: ToolSession) {}

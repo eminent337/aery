@@ -44,7 +44,7 @@ export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashTo
 		"Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session. Commands that do not finish within the specified wait time continue running in the background as tasks.";
 	readonly parameters = runCommandSchema;
 	readonly strict = true;
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Command execution tool matching agy run_command schema";
 
 	constructor(private readonly session: ToolSession) {}
