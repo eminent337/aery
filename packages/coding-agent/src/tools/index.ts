@@ -643,6 +643,7 @@ export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = [
 	"enter_plan_mode",
 	"exit_plan_mode",
 	"search_web",
+	"desktop_control",
 ] as const;
 
 /**

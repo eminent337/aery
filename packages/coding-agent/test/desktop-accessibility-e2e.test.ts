@@ -269,7 +269,7 @@ console.log(JSON.stringify({ ok: true, command: cmd, data: {} }));
 		const res = await tool.execute("t-batch-all", {
 			action: "batch",
 			actions: [
-				{ action: "click", x: 500, y: 500 },
+				{ action: "move", x: 500, y: 500 },
 				{ action: "wait", wait_ms: 10 },
 				{ action: "click", ref: "@s99mock:e3" },
 				{ action: "type", ref: "@s99mock:e2", text: "hello world" },

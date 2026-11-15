@@ -17,7 +17,7 @@ describe("Redesigned DesktopControlTool & Batch Integration", () => {
 			actions: [
 				{ action: "move_cursor", x: 100, y: 100 },
 				{ action: "wait", wait_ms: 10 },
-				{ action: "click_at", x: 200, y: 200 },
+				{ action: "move_cursor", x: 200, y: 200 },
 			],
 		});
 

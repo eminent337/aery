@@ -232,7 +232,7 @@ export const desktopControlSchema = z
 				"find_element",
 			])
 			.describe(
-				"Actions: 'live_eye' is your own eyes, exactly like a human's — look whenever you want to look, any time, any reason, no permission needed. A glance at the environment: active window, fullscreen, a window by name, or a physical-pixel region. When you want a specific app's TEXT rather than a survey of the whole screen, prefer a window target or pass focusFirst:true — a fullscreen read downscales the desktop, which garbles small windows' labels (measured 3/3 phrases in ~0.5s vs 2/3 in ~3.0s). Cost depends on your model: a vision-capable model gets pixels only and returns in about a second, but a visionless model needs OCR and takes a few seconds — pass ocr:false to skip OCR entirely when you only need to see layout. The glance attaches to your context as a hidden reading — OCR text on every visionless model, pixels + OCR on vision-capable models — and never renders in the transcript. Eye views are ephemeral: each glance sweeps the previous one from context, so glance freely and as often as you want. Other actions: 'screenshot' captures display/window and returns the frame inline in the result (visible), 'list_windows' lists open GUI apps, 'focus_window' brings app to front, 'close_window' closes a window, 'switch_workspace' changes workspace, 'launch_app' spawns a VISIBLE app on the desktop, 'cursor_pos' gets mouse coordinates, 'system_control' controls volume/media/brightness/lock/web search. Headless (invisible virtual display): 'xvfb_launch' runs a desktop app invisibly, 'xvfb_screenshot' captures its UI, 'xvfb_list_windows' lists windows on the virtual display, 'xvfb_click'/'xvfb_type'/'xvfb_key' drive the app, 'xvfb_project' streams that headless display onto the real desktop so the USER can watch and TYPE INTO it (use when a step needs them — a password, sudo, a passphrase, 2FA), 'xvfb_close' ends it all. LIVE app-control on the real desktop (opt-in via 'live_mode_on'): 'live_move'/'live_click'/'live_drag'/'live_type'/'live_key'/'live_scroll' inject input into the FOCUSED window. Use 'live_mode_off' to disable. Accessibility actions: 'snapshot' inspects native OS accessibility tree, 'click'/'type'/'set_value'/'toggle'/'select' act deterministically on qualified element refs (@ref:e<N>).",
+				"Desktop action to perform: visual inspection (screenshot, live_eye), accessibility inspection (snapshot, find_element), element interaction (click, type, set_value, toggle, select), window/app management (list_windows, focus_window, launch_app, close_app), live input injection (live_click, live_type, live_key, live_scroll, live_drag), or batched execution (batch).",
 			),
 		actions: z
 			.array(
@@ -269,9 +269,7 @@ export const desktopControlSchema = z
 				h: z.number().int().min(1).describe("Crop height in physical px."),
 			})
 			.optional()
-			.describe(
-				"Physical-pixel rectangle for 'live_eye' — a crop of the ENTIRE desktop, independent of any window. The eye looks anywhere.",
-			),
+			.describe("Physical-pixel rectangle for 'live_eye' crop of desktop."),
 		views: z
 			.array(
 				z
@@ -279,9 +277,7 @@ export const desktopControlSchema = z
 						target: z
 							.string()
 							.optional()
-							.describe(
-								"What to look at: 'fullscreen' (default), 'active_window', or a window title/class/address substring.",
-							),
+							.describe("View target: 'fullscreen' (default), 'active_window', or window query."),
 						region: z
 							.object({
 								x: z.number().int().min(0),
@@ -290,42 +286,34 @@ export const desktopControlSchema = z
 								h: z.number().int().min(1),
 							})
 							.optional()
-							.describe("Physical-pixel crop of the ENTIRE desktop for this view (like top-level region)."),
+							.describe("Physical-pixel crop for this view."),
 						label: z
 							.string()
 							.optional()
-							.describe("Short label for the reading header, e.g. 'fovea', 'tab strip', 'second monitor'."),
+							.describe("Short label for view reading header (e.g. 'fovea', 'nav')."),
 					})
 					.refine(v => v.target || v.region, { message: "each view needs 'target' or 'region'" }),
 			)
 			.max(4)
 			.optional()
-			.describe(
-				"Multi-focus glance: 1-4 views in ONE call, like a human eye saccading between focus points while keeping the whole scene — e.g. [{target:'active_window'},{region:{x:0,y:0,w:600,h:400},label:'fovea'}] returns wide context + zoomed focus together. Each view gets its own anchored frame and clickable words; all readings arrive in one hidden steer. Views capture concurrently, so 2-4 views cost little more than one.",
-			),
+			.describe("Multi-focus glance: array of 1-4 view targets/regions captured concurrently in one call."),
 		command: z
 			.string()
 			.optional()
-			.describe(
-				"Application command or desktop binary to run for 'launch_app' or 'xvfb_launch' (e.g. 'brave', 'code', 'pavucontrol'). For 'xvfb_launch' you may append args and a URL (e.g. 'flatpak run com.brave.Browser https://example.com').",
-			),
-		url: z.string().optional().describe("URL to open with the app for 'xvfb_launch' (appended to command)."),
+			.describe("Application command or desktop binary to launch (e.g. 'firefox', 'code')."),
+		url: z.string().optional().describe("URL to open with the launched application."),
 		x: z
 			.number()
 			.int()
 			.optional()
-			.describe(
-				"X pixel coordinate — 'xvfb_click'/'xvfb_drag' frame (virtual display origin top-left) or 'live_click'/'live_drag'/'live_move' model-visible screenshot frame px. For 'xvfb_drag' this is the press (start) point.",
-			),
-		y: z.number().int().optional().describe("Y pixel coordinate — see 'x'."),
+			.describe("X coordinate in frame pixels or normalized grid."),
+		y: z.number().int().optional().describe("Y coordinate in frame pixels or normalized grid."),
 		x2: z
 			.number()
 			.int()
 			.optional()
-			.describe(
-				"End X pixel coordinate for 'live_drag' (same frame as 'x') or 'xvfb_drag' (same frame as 'x' — the release point).",
-			),
-		y2: z.number().int().optional().describe("End Y pixel coordinate — see 'x2'."),
+			.describe("End X coordinate for drag."),
+		y2: z.number().int().optional().describe("End Y coordinate for drag."),
 		path: z
 			.array(
 				z.object({
@@ -336,21 +324,15 @@ export const desktopControlSchema = z
 			.min(2)
 			.max(64)
 			.optional()
-			.describe(
-				"For 'live_move': 2-64 waypoints traversed as ONE continuous, paced glide in a single call (frame px of the last eye/screenshot — same space as 'x'/'y'). Mutually exclusive with x/y. The pointer eases off the current position, keeps even speed ACROSS waypoints (no stop-and-start at each one), settles onto the final point, and is cursor-verified there (Δ≤2px). One focus/freshness guard and one verify frame for the whole journey.",
-			),
+			.describe("For 'live_move': array of 2-64 waypoints traversed as one continuous paced glide."),
 		pace: z
 			.enum(["brisk", "natural", "deliberate"])
 			.optional()
-			.describe(
-				"Only with 'path' on 'live_move': how hard the continuous glide works. 'brisk' (shortest hops, tightest cap) for quick point-to-point hops, 'natural' (default — the shipped even, unhurried pace), 'deliberate' (slower ground speed, wider corner easing, longer cap) for careful tracing or when the user is watching. Every pace still eases off the start, turns smoothly through every waypoint, settles onto the final point, and is cursor-verified there (Δ≤2px).",
-			),
+			.describe("Continuous glide pace for 'live_move' path: 'brisk', 'natural' (default), or 'deliberate'."),
 		target2: z
 			.string()
 			.optional()
-			.describe(
-				"Optional end-anchor word for 'xvfb_drag' (resolved like 'target'); when present with 'target', drags word-to-word. Without it, 'target'+x2/y2 drags word-to-point.",
-			),
+			.describe("Optional end-anchor word target for 'xvfb_drag'."),
 		modifiers: z
 			.array(z.enum(["shift"]))
 			.max(1)
@@ -358,15 +340,11 @@ export const desktopControlSchema = z
 			.refine(modifiers => modifiers === undefined || modifiers.length > 0, {
 				message: "modifiers must contain 'shift' when present; use undefined for no modifiers.",
 			})
-			.describe(
-				"For 'live_drag' only: optional ['shift'] holds Shift before mouse down until after mouse up. Runtime rejects this field on every other action, including empty lists, before anything touches the desktop. No other modifiers or actions are supported.",
-			),
+			.describe("For 'live_drag' only: optional ['shift'] held during drag."),
 		keys: z
 			.string()
 			.optional()
-			.describe(
-				"Text for 'xvfb_type'/'live_type' (literal text, newlines become Enter) or key spec for 'xvfb_key'/'live_key' (names like Return, Tab, ctrl+l, super+Return, space; multiple separated by spaces).",
-			),
+			.describe("Text to type or space-separated key spec (e.g. 'Return', 'ctrl+l')."),
 		text: z.string().optional().describe("Text string to type for 'type_text' (AGY Computer Use format)."),
 		key: z.string().optional().describe("Key or combination to press for 'press_key' (AGY Computer Use format)."),
 		click_count: z.number().int().min(1).max(3).optional().describe("Click count for 'click_at' (AGY Computer Use format)."),
@@ -385,112 +363,96 @@ export const desktopControlSchema = z
 		coordinate_system: z
 			.enum(["normalized_1000", "frame", "physical"])
 			.optional()
-			.describe("Coordinate system: 'normalized_1000' (0..1000 grid, default for AGY actions) or 'frame' px."),
+			.describe("Coordinate system: 'normalized_1000' (default for AGY actions) or 'frame' px."),
 		click_first: z
 			.boolean()
 			.optional()
-			.describe("Whether to click at coordinates/target to focus before typing, pasting, or dragging (default: true when coordinates are specified)."),
+			.describe("Whether to click at coordinates/target before typing, pasting, or dragging (default: true)."),
 		click_to_focus: z
 			.boolean()
 			.optional()
-			.describe("Whether to click at coordinates to focus the container before scrolling (default: true when coordinates are specified)."),
+			.describe("Whether to click at coordinates to focus before scrolling (default: true)."),
 		include_base64: z.boolean().optional().describe("Whether to include base64 data for 'take_screenshot' (AGY format)."),
 		press_enter: z
 			.boolean()
 			.optional()
-			.describe("Whether to press Enter/Return after typing (for 'type_text')."),
+			.describe("Whether to press Enter after typing."),
 		button: z
 			.enum(["left", "right", "middle"])
 			.optional()
-			.describe("Mouse button for 'live_click'/'live_drag'/'xvfb_click'/'xvfb_drag' (default: left)."),
+			.describe("Mouse button: 'left' (default), 'right', or 'middle'."),
 		count: z
 			.number()
 			.int()
 			.min(1)
 			.max(20)
 			.optional()
-			.describe("Repeat count: 'live_click' double-click = 2; 'live_scroll' = wheel/Page steps (default: 1)."),
+			.describe("Repeat count for clicks or scroll steps (default: 1)."),
 		target: z
 			.string()
 			.optional()
-			.describe(
-				"Target selector, meaning depends on action: for 'live_click'/'live_move' it is click-target text matched against an OCR word from the last eye/screenshot (e.g. \"Compose\", \"Send\") and resolved to that word's frame-px center instead of raw x/y; for 'xvfb_click'/'xvfb_drag' it is a word from the last xvfb_screenshot reading ('target2' is the optional end anchor for 'xvfb_drag'); for 'live_eye'/'screenshot' it is what to look at ('fullscreen' — default for the eye — 'active_window', or a substring of a window title/class).",
-			),
+			.describe("Target selector: OCR word text, window query, or display target."),
 		steps: z
 			.array(
 				z.object({
 					target: z
 						.string()
 						.optional()
-						.describe("OCR word from the last reading, resolved like the scalar 'target'."),
-					x: z.number().optional().describe("Frame-px x, like the scalar 'x'."),
-					y: z.number().optional().describe("Frame-px y, like the scalar 'y'."),
+						.describe("OCR word from last reading."),
+					x: z.number().optional().describe("Frame pixel X coordinate."),
+					y: z.number().optional().describe("Frame pixel Y coordinate."),
 					button: z
 						.enum(["left", "right", "middle"])
 						.optional()
-						.describe("Mouse button for THIS step (default: left)."),
+						.describe("Mouse button for this step (default: 'left')."),
 					count: z
 						.number()
 						.int()
 						.min(1)
 						.max(20)
 						.optional()
-						.describe("Repeat count for THIS step (default: 1) — a double-click is one step with count 2."),
+						.describe("Repeat count for this step (default: 1)."),
 					settleMs: z
 						.number()
 						.int()
 						.min(0)
 						.max(5000)
 						.optional()
-						.describe(
-							"Pause AFTER this step, before the next one (default: 120ms). Raises only the delay — it does NOT re-observe, so a longer wait will not make a not-yet-visible target resolvable.",
-						),
+						.describe("Pause in ms after this step before next (default: 120ms)."),
 				}),
 			)
 			.min(1)
 			.max(12)
 			.optional()
-			.describe(
-				"For 'live_click' only: perform SEVERAL distinct clicks in ONE call, in order, instead of one click per call. Each entry clicks one place (a 'target' word OR an 'x'/'y' pair — never neither, never both) and may set its own button/count/settleMs. Mutually exclusive with the scalar 'target'/'x'/'y'. The whole plan is validated BEFORE any click is injected, then steps run in order and the FIRST failure stops the rest. The result names the failing step index and whether the cause is transient (retry) or permanent (re-aim). IMPORTANT: all steps must belong to the SAME screen. Word targets are resolved against the reading you last took, and a batch does NOT re-observe between steps — so a step that depends on an earlier step's effect (clicking a menu item that only exists after opening the menu) will not resolve. For those, take a fresh eye first. Use batches for several independent controls on one screen, then re-eye to confirm the result.",
-			),
+			.describe("For 'live_click': up to 12 sequential clicks executed in order within one call."),
 		direction: z
 			.enum(["up", "down", "left", "right"])
 			.optional()
-			.describe(
-				"Scroll direction for 'live_scroll' (default: down). Native Wayland wheel needs uinput REL_WHEEL which ydotool does not expose — 'live_scroll' on a native window emulates Page_Up/Page_Down.",
-			),
+			.describe("Scroll direction: 'up', 'down' (default), 'left', or 'right'."),
 		scrollSpeed: z
 			.enum(["slow", "normal", "fast"])
 			.optional()
-			.describe(
-				"Reading cadence for a 'live_scroll' burst (default: normal). Sets the inter-step pause so the eye can read while the view moves: slow ≈600ms for reading along, normal ≈250ms, fast ≈80ms for covering ground. Each step still re-checks the exact focused-window address before injecting.",
-			),
+			.describe("Reading cadence during scroll: 'slow', 'normal' (default), or 'fast'."),
 		observeDuringScroll: z
 			.boolean()
 			.optional()
-			.describe(
-				"Sample a cheap change fingerprint between 'live_scroll' steps and report per-step progress in details.scroll.samples (default: true). No full settle wait is forced between steps; the burst keeps moving while observations stream.",
-			),
+			.describe("Sample visual changes between scroll steps (default: true)."),
 		verify: z
 			.boolean()
 			.optional()
-			.describe(
-				"Take a follow-up screenshot after the live action (default: true) so the model self-corrects. The capture is delivered to the model as a hidden attachment (OCR text for visionless models, pixels+OCR for vision-capable ones) — the visible tool result stays a one-liner. Set false to skip the extra capture.",
-			),
+			.describe("Take follow-up screenshot after live action for verification (default: true)."),
 		preAuthorize: z
 			.array(z.enum(["live_move", "live_click", "live_drag", "live_type", "live_key", "live_scroll"]))
 			.optional()
-			.describe(
-				'For \'live_mode_on\': pre-authorize these live input kinds NOW (skip the first-use approval prompt for them this session). Use when you know the automation flow ahead (e.g. ["live_click","live_type","live_key"]) so multi-step app driving doesn\'t deadlock on a mid-flow prompt. Only these six injection kinds are accepted.',
-			),
+			.describe("Pre-authorize live input types for live_mode_on."),
 		query: z
 			.string()
 			.optional()
-			.describe("Window address, title, or class query for 'focus_window' or 'close_window'."),
+			.describe("Window address, title, or class query."),
 		app: z
 			.string()
 			.optional()
-			.describe("Application name, window title, or PID for 'close_app' or 'focus_window'."),
+			.describe("Application name, window title, or PID."),
 		force: z
 			.boolean()
 			.optional()
@@ -498,13 +460,11 @@ export const desktopControlSchema = z
 		mode: z
 			.enum(["start", "stop", "status"])
 			.optional()
-			.describe(
-				"For 'xvfb_project': 'start' (default) begins projecting the headless display to the real desktop; 'stop' ends it; 'status' reports whether a projection is live.",
-			),
+			.describe("For 'xvfb_project': 'start' (default), 'stop', or 'status'."),
 		workspace: z
 			.string()
 			.optional()
-			.describe("Workspace identifier for 'switch_workspace' (e.g. '1', '2', 'special')."),
+			.describe("Workspace identifier for switch_workspace."),
 		subAction: z
 			.enum([
 				"volume_up",
@@ -531,35 +491,29 @@ export const desktopControlSchema = z
 		includeBase64: z
 			.boolean()
 			.optional()
-			.describe("Whether to return base64 encoded image in result for inline model vision (default: true)."),
+			.describe("Whether to return base64 encoded image in result (default: true)."),
 		ocr: z
 			.boolean()
 			.optional()
-			.describe(
-				"Extract on-screen text with tesseract OCR and attach it as the hidden reading (text-only on visionless models, alongside pixels on vision-capable ones). Defaults to true when the active model cannot see images, false otherwise. Pass false explicitly to skip the ~0.3-2s OCR cost (visionless models then get no reading).",
-			),
+			.describe("Extract on-screen text with OCR (default: true on visionless models, false otherwise)."),
 		ocrLang: z
 			.string()
 			.optional()
-			.describe("Tesseract language for 'ocr' (default: 'eng'; requires the language pack in /usr/share/tessdata)."),
+			.describe("Tesseract language code for OCR (default: 'eng')."),
 		textOnly: z
 			.boolean()
 			.optional()
-			.describe(
-				"For 'live_eye': skip the base64 image read entirely and return OCR text + clickTargets only (child-process drives read words, not pixels). Cuts ~100-300ms of PNG read/encode per glance.",
-			),
+			.describe("For 'live_eye': return only OCR text + click targets without image data."),
 		focusFirst: z
 			.boolean()
 			.optional()
-			.describe(
-				"For 'live_eye': when a view targets 'fullscreen' but a window is focused, read THAT window's frame instead — a tight crop keeps small windows' text at native scale, so OCR recovers labels a whole-desktop read garbles. Defaults to true (focus-first), capturing the active focused window when present and falling back cleanly to fullscreen when no window is active or when focusFirst:false is passed.",
-			),
+			.describe("For 'live_eye': prioritize active focused window frame over fullscreen (default: true)."),
 		highlight: z
 			.object({
 				targets: z
 					.array(z.string())
 					.optional()
-					.describe("Words from the last eye/screenshot reading to highlight (resolved like live_click target)."),
+					.describe("Words from last reading to highlight."),
 				regions: z
 					.array(
 						z.object({
@@ -570,30 +524,26 @@ export const desktopControlSchema = z
 						}),
 					)
 					.optional()
-					.describe("Raw frame-px rectangles to highlight (from the last reading's frames)."),
+					.describe("Raw frame-px rectangles to highlight."),
 				color: z
 					.enum(["yellow", "amber", "green", "cyan", "pink", "blue", "red"])
 					.optional()
-					.describe("Marker color (default yellow — the classic highlighter)."),
+					.describe("Marker color (default: 'yellow')."),
 				style: z
 					.enum(["highlighter", "box"])
 					.optional()
-					.describe(
-						"highlighter (default) = solid translucent band painted over the words, like a felt-tip or a text selection. box = hollow outline around the region.",
-					),
+					.describe("Marker style: 'highlighter' (default) or 'box'."),
 				ms: z
 					.number()
 					.int()
 					.min(300)
 					.max(30000)
 					.optional()
-					.describe("How long the mark stays before it dissolves, in ms (default 3000)."),
-				width: z.number().int().min(1).max(20).optional().describe("Line width in px for style=box (default 4)."),
+					.describe("Duration in ms before marker dissolves (default: 3000)."),
+				width: z.number().int().min(1).max(20).optional().describe("Line width in px for box style (default: 4)."),
 			})
 			.optional()
-			.describe(
-				"For 'highlight': what to point at — the eye's laser pointer. Words resolved from the last reading's click targets, or raw frame-px regions. Painted on a click-through overlay that dissolves after `ms` (highlighter band by default, or a box outline).",
-			),
+			.describe("For 'highlight': visual marker overlay on words or regions."),
 		ref: z
 			.string()
 			.optional()
@@ -6666,7 +6616,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 	readonly description = desktopControlDescription;
 	readonly parameters = desktopControlSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly summary =
 		"Desktop vision + live app-control (screenshots, window mgmt, and live_* click/type/key/drag/scroll on the focused window via ydotool/wtype/xdotool; opt-in app-control mode)";
 

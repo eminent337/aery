@@ -10,6 +10,7 @@ import { AstEditTool } from "../src/tools/ast-edit";
 import { BashTool } from "../src/tools/bash";
 import { RunCommandTool } from "../src/tools/run-command";
 import { InvokeSubagentTool } from "../src/tools/invoke-subagent";
+import { DesktopControlTool } from "../src/tools/desktop-control";
 import { TaskTool } from "../src/task/index";
 
 describe("Tool Exposure & Model Awareness Parity", () => {
@@ -30,6 +31,7 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 			"enter_plan_mode",
 			"exit_plan_mode",
 			"search_web",
+			"desktop_control",
 		];
 
 		for (const tool of coreTools) {
@@ -51,6 +53,7 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		expect(new AstEditTool(mockSession).loadMode).toBe("essential");
 		expect(new BashTool(mockSession).loadMode).toBe("essential");
 		expect(new InvokeSubagentTool(mockSession).loadMode).toBe("essential");
+		expect(new DesktopControlTool(mockSession).loadMode).toBe("essential");
 		const taskTool = await TaskTool.create(mockSession);
 		expect(taskTool.loadMode).toBe("essential");
 
@@ -90,5 +93,22 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		expect(fullPrompt).toContain("regex search");
 		expect(fullPrompt).toContain("file globbing");
 		expect(fullPrompt).toContain("Eager Tasks & Subagent Delegation");
+	});
+
+	it("renders desktop control perception strategy when desktop_control is active", async () => {
+		const mockTools = new Map<string, any>([
+			["desktop_control", { name: "desktop_control", label: "Desktop Control", summary: "Desktop vision + live app-control", description: "Desktop control" }],
+		]);
+
+		const result = await buildSystemPrompt({
+			cwd: process.cwd(),
+			tools: mockTools,
+			toolNames: ["desktop_control"],
+			skills: [],
+		});
+
+		const fullPrompt = result.systemPrompt.join("\n");
+		expect(fullPrompt).toContain("# Desktop Control - Best Practices & Perception Strategy");
+		expect(fullPrompt).toContain("Perception Strategy: `live_eye` vs `screenshot`");
 	});
 });
