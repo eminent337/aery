@@ -59,6 +59,7 @@ import {
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { validateSyntax } from "../utils/syntax-validator";
+import { findAssociatedTest } from "../utils/test-locator";
 
 const LOOSE_HASHLINE_HEADER_RE = /^\s*¶\S+#[^ \t\r\n]*\s*$/;
 
@@ -938,6 +939,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			let resultText = header ? `${header}\n${writeLine}` : writeLine;
 			if (stripped) {
 				resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
+			}
+			const associated = findAssociatedTest(absolutePath, this.session.cwd);
+			if (associated.found && associated.runnerCommand) {
+				resultText += `\nAssociated test: \`${associated.runnerCommand}\``;
 			}
 			if (!diagnostics) {
 				return {

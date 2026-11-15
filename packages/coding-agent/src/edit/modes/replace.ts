@@ -25,6 +25,7 @@ import { readEditFileText, serializeEditFileText } from "../read-file";
 import type { EditToolDetails, LspBatchRequest } from "../renderer";
 import { pruneOversizedEditSnapshots } from "../snapshot-details";
 import { validateSyntax } from "../../utils/syntax-validator";
+import { findAssociatedTest } from "../../utils/test-locator";
 
 export interface FuzzyMatch {
 	actualText: string;
@@ -1088,10 +1089,15 @@ export async function executeReplaceSingle(
 	invalidateFsScanAfterWrite(absolutePath);
 
 	const diffResult = generateDiffString(normalizedContent, result.content);
-	const resultText =
+	let resultText =
 		result.count > 1
 			? `Successfully replaced ${result.count} occurrences in ${path}.`
 			: `Successfully replaced text in ${path}.`;
+
+	const associated = findAssociatedTest(absolutePath, session.cwd);
+	if (associated.found && associated.runnerCommand) {
+		resultText += `\nAssociated test: \`${associated.runnerCommand}\``;
+	}
 
 	const meta = outputMeta()
 		.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])

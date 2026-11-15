@@ -2323,7 +2323,7 @@ export const SETTINGS_SCHEMA = {
 
 	"lsp.diagnosticsOnEdit": {
 		type: "boolean",
-		default: false,
+		default: true,
 		ui: {
 			tab: "editing",
 			group: "LSP",

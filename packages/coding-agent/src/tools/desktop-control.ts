@@ -8043,9 +8043,17 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					// full reading also lands in the watch transcript (the book).
 					if (shotOcrText) CameraWatchLoop.recordExternalOcr(shotOcrText, "screenshot");
 					if (shotOcrText) rememberOcrText(shotOcrText);
-					// Clickable-OCR: word boxes → frame-px click targets the model
+					// Clickable-OCR + AT-SPI: word boxes → frame-px click targets the model
 					// can pass to live_move/live_click (or target: "Compose").
-					shotClickTargets = clickTargetsFromOcr(shotOcr.words, remembered, "physical");
+					let words = shotOcr.words;
+					if (targetWindow?.pid) {
+						words = await groundWindowWithAtspi(
+							words ?? [],
+							{ pid: targetWindow.pid, at: targetWindow.at, size: targetWindow.size },
+							remembered,
+						);
+					}
+					shotClickTargets = clickTargetsFromOcr(words, remembered, "physical");
 					if (shotClickTargets.length > 0) rememberClickTargets(shotClickTargets, remembered);
 				}
 				const shotTargetDesc = targetWindow

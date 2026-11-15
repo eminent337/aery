@@ -47,6 +47,8 @@ import {
 import { readEditFileText, serializeEditFileText } from "../read-file";
 import type { EditToolDetails, LspBatchRequest } from "../renderer";
 import { pruneOversizedEditSnapshots } from "../snapshot-details";
+import { validateSyntax } from "../../utils/syntax-validator";
+import { findAssociatedTest } from "../../utils/test-locator";
 import {
 	type ContextLineResult,
 	DEFAULT_FUZZY_THRESHOLD,
@@ -1644,6 +1646,13 @@ class LspFileSystem implements FileSystem {
 	async write(path: string, content: string): Promise<void> {
 		const file = this.#getFile(path);
 		const finalContent = await serializeEditFileText(path, path, content);
+
+		// Pre-flight syntax validation (Claude Code OXC pattern)
+		const syntax = validateSyntax(path, finalContent);
+		if (!syntax.valid) {
+			throw new Error(`Pre-flight validation failed: ${syntax.error}`);
+		}
+
 		const deferredForPath = this.deferredForPath;
 		const result = await this.writethrough(
 			path,
@@ -1800,6 +1809,11 @@ export async function executePatchSingle(
 		case "update":
 			resultText = effectiveRename ? `Updated and moved ${path} to ${effectiveRename}` : `Updated ${path}`;
 			break;
+	}
+
+	const associated = findAssociatedTest(resolvedPath, session.cwd);
+	if (associated.found && associated.runnerCommand) {
+		resultText += `\nAssociated test: \`${associated.runnerCommand}\``;
 	}
 
 	let diagnostics = patchFileSystem.getDiagnostics();
