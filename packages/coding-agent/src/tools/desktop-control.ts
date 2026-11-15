@@ -1439,15 +1439,19 @@ async function getDriverActiveWindow(): Promise<DesktopWindowInfo | undefined> {
 export async function focusWindowFast(
 	address: string,
 	polls = 5,
-	pollMs = 120,
+	pollMs = 20,
 ): Promise<DesktopWindowInfo | { error: string }> {
 	const driver = detectPlatformDriver();
 	if (!isSupportedDriver()) return { error: `live input is not supported on this platform yet (${driver.label}).` };
+	// Short-circuit: already active?
+	const active = await driver.windows.activeWindow().catch(() => undefined);
+	if (active?.address.toLowerCase() === address.toLowerCase()) return active;
+
 	const err = await driver.windows.focusWindow(address);
 	if (err) return { error: err };
 	for (let i = 0; i < polls; i++) {
 		const win = await driver.windows.activeWindow().catch(() => undefined);
-		if (win?.address === address) return win;
+		if (win?.address.toLowerCase() === address.toLowerCase()) return win;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		setTimeout(resolve, pollMs);
 		await promise;
@@ -5944,10 +5948,12 @@ async function executeLiveAction(
 			// user may be looking at. We report what we measured and let the
 			// caller re-aim.
 			let post: { x: number; y: number } | null = null;
-			try {
-				post = await readCursor();
-			} catch {
-				// reads unsupported — verify frame still covers us
+			if (!isFast) {
+				try {
+					post = await readCursor();
+				} catch {
+					// reads unsupported — verify frame still covers us
+				}
 			}
 			// Name what the press actually landed on. The OCR pool is in FRAME
 			// px, and `tx/ty` are the frame coordinates of the aim, so they can
@@ -6913,30 +6919,31 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						details: { error: "unsupported_platform", driver: driver.id },
 					};
 				}
-				const windows = await getDriverWindows();
-				const match = resolveTargetWindow(windows, target);
+				let targetAddress: string | undefined;
+				let matchedTitle = target;
 
-				if (!match) {
-					return {
-						content: [{ type: "text", text: `No window matching "${target}" found.` }],
-						details: { error: "not_found", query: target },
-					};
+				if (target.startsWith("0x")) {
+					targetAddress = target;
+				} else {
+					const windows = await getDriverWindows();
+					const match = resolveTargetWindow(windows, target);
+
+					if (!match) {
+						return {
+							content: [{ type: "text", text: `No window matching "${target}" found.` }],
+							details: { error: "not_found", query: target },
+						};
+					}
+					targetAddress = match.address;
+					matchedTitle = match.title;
 				}
 
-				const fail = await driver.windows.focusWindow(match.address);
-				if (fail) {
-					return {
-						content: [{ type: "text", text: `Failed to focus window [${match.title}]: ${fail}` }],
-						details: { error: fail },
-					};
-				}
-				// Fast-path confirm: short poll so the caller knows the focus
-				// landed (5 × 120ms ≈ 0.6s max, usually the first poll).
-				const confirmed = await focusWindowFast(match.address);
+				const pollInterval = params.fast ? 10 : 20;
+				const confirmed = await focusWindowFast(targetAddress, 5, pollInterval);
 				if ("error" in confirmed) {
 					return {
-						content: [{ type: "text", text: `Focus dispatched to "${match.title}" but ${confirmed.error}` }],
-						details: { error: "focus_unconfirmed", focused: match },
+						content: [{ type: "text", text: `Focus dispatched to "${matchedTitle}" but ${confirmed.error}` }],
+						details: { error: "focus_unconfirmed", address: targetAddress },
 					};
 				}
 				return {

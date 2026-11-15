@@ -135,7 +135,15 @@ export async function ensureYdotoold(signal?: AbortSignal): Promise<boolean> {
 /** What kind of device an input action needs. */
 export type InputKind = "pointer" | "keyboard" | "type";
 
-export type LiveBackend = "wlroots-bridge" | "native-bridge" | "ydotool" | "wtype" | "xdotool" | "cliclick" | "osascript" | "powershell";
+export type LiveBackend =
+	| "wlroots-bridge"
+	| "native-bridge"
+	| "ydotool"
+	| "wtype"
+	| "xdotool"
+	| "cliclick"
+	| "osascript"
+	| "powershell";
 
 /** Backend resolver — pure decision given probe + target window compositor. */
 export function resolveBackend(
@@ -852,7 +860,7 @@ export async function hyprGlidePaced(
  * pointer-accel skew, so never use them to aim; position with movecursor, inject
  * buttons/keys with ydotool. */
 export function hyprMoveCursor(x: number, y: number): string[] {
-	return ["hyprctl", "dispatch", "movecursor", String(Math.round(x)), String(Math.round(y))];
+	return ["hyprctl", "dispatch", `hl.dsp.cursor.move({ x = ${Math.round(x)}, y = ${Math.round(y)} })`];
 }
 
 export function xdoClick(x: number, y: number, button: "left" | "right" | "middle", count = 1): string[] {
@@ -927,12 +935,7 @@ export function cliclickMove(x: number, y: number): string[] {
 	return ["cliclick", `m:${Math.round(x)},${Math.round(y)}`];
 }
 
-export function cliclickClick(
-	x: number,
-	y: number,
-	button: "left" | "right" | "middle" = "left",
-	count = 1,
-): string[] {
+export function cliclickClick(x: number, y: number, button: "left" | "right" | "middle" = "left", count = 1): string[] {
 	const rx = Math.round(x);
 	const ry = Math.round(y);
 	if (button === "right") return ["cliclick", `rc:${rx},${ry}`];
@@ -948,11 +951,7 @@ export function cliclickClick(
 }
 
 export function cliclickDrag(x1: number, y1: number, x2: number, y2: number): string[] {
-	return [
-		"cliclick",
-		`dd:${Math.round(x1)},${Math.round(y1)}`,
-		`du:${Math.round(x2)},${Math.round(y2)}`,
-	];
+	return ["cliclick", `dd:${Math.round(x1)},${Math.round(y1)}`, `du:${Math.round(x2)},${Math.round(y2)}`];
 }
 
 export function cliclickType(text: string): string[] {
