@@ -8840,7 +8840,15 @@ export class AgentSession {
 			};
 			await this.#emitSessionEvent({ type: "auto_compaction_end", action, result, aborted: false, willRetry });
 
-			if (!willRetry && reason !== "idle" && shouldAutoContinue) {
+			const messages = this.agent.state.messages;
+			const lastMsg = messages[messages.length - 1];
+			const lastHadToolsOrError =
+				lastMsg?.role === "assistant" &&
+				(lastMsg.content.some((c): c is ToolCall => c.type === "toolCall") ||
+					lastMsg.stopReason === "error" ||
+					lastMsg.stopReason === "length");
+
+			if (!willRetry && reason !== "idle" && shouldAutoContinue && lastHadToolsOrError) {
 				this.#scheduleAutoContinuePrompt(generation);
 			}
 
@@ -8961,7 +8969,15 @@ export class AgentSession {
 				skipped: !reclaimed,
 			});
 
-			if (!willRetry && reason !== "idle" && autoContinue) {
+			const messages = this.agent.state.messages;
+			const lastMsg = messages[messages.length - 1];
+			const lastHadToolsOrError =
+				lastMsg?.role === "assistant" &&
+				(lastMsg.content.some((c): c is ToolCall => c.type === "toolCall") ||
+					lastMsg.stopReason === "error" ||
+					lastMsg.stopReason === "length");
+
+			if (!willRetry && reason !== "idle" && autoContinue && lastHadToolsOrError) {
 				this.#scheduleAutoContinuePrompt(generation);
 			}
 			if (willRetry) {
