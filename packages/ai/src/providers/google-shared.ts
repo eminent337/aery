@@ -160,7 +160,16 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
 
-	for (const msg of transformedMessages) {
+	let lastAssistantIndex = -1;
+	for (let i = transformedMessages.length - 1; i >= 0; i--) {
+		if (transformedMessages[i].role === "assistant") {
+			lastAssistantIndex = i;
+			break;
+		}
+	}
+
+	for (let msgIndex = 0; msgIndex < transformedMessages.length; msgIndex++) {
+		const msg = transformedMessages[msgIndex];
 		if (msg.role === "user" || msg.role === "developer") {
 			if (typeof msg.content === "string") {
 				// Skip empty user messages
@@ -215,6 +224,16 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				} else if (block.type === "thinking") {
 					// Skip empty thinking blocks
 					if (!block.thinking || block.thinking.trim() === "") continue;
+					// Redact past thinking from history (AGY GetThinkingRedacted pattern):
+					// Historical assistant turns only need text, tool calls, and thought signatures.
+					// Dropping stale internal monologue prevents context bloat and speed degradation.
+					const isHistoricalTurn = msgIndex !== lastAssistantIndex;
+					const hasActionOrText = msg.content.some(
+						b => (b.type === "text" && b.text.trim().length > 0) || b.type === "toolCall",
+					);
+					if (isHistoricalTurn && hasActionOrText) {
+						continue;
+					}
 					// Only keep as thinking block if same provider AND same model
 					// Otherwise convert to plain text (no tags to avoid model mimicking them)
 					if (isSameProviderAndModel) {

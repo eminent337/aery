@@ -170,6 +170,20 @@ describe("Google Gemini CLI alignment", () => {
 		expect(payload.requestId).toMatch(/^agent-/);
 	});
 
+	it("derives stable sessionId from options.sessionId for session cache affinity", () => {
+		const model = createModel("google-antigravity");
+		const sessionA = "sess-uuid-12345";
+		const sessionB = "sess-uuid-67890";
+
+		const payloadA1 = buildRequest(model, createContext(), "proj-123", { sessionId: sessionA }, true);
+		const payloadA2 = buildRequest(model, createContext(), "proj-123", { sessionId: sessionA }, true);
+		const payloadB = buildRequest(model, createContext(), "proj-123", { sessionId: sessionB }, true);
+
+		expect(payloadA1.request.sessionId).toMatch(/^-[0-9]+$/);
+		expect(payloadA1.request.sessionId).toBe(payloadA2.request.sessionId);
+		expect(payloadA1.request.sessionId).not.toBe(payloadB.request.sessionId);
+	});
+
 	it("strips patternProperties when antigravity rewrites tools to legacy parameters", () => {
 		const model = createModel("google-antigravity");
 		const toolContext: Context = {

@@ -721,7 +721,10 @@ function getFirstUserTextForAntigravitySession(context: Context): string | undef
 	return undefined;
 }
 
-function deriveAntigravitySessionId(context: Context): string {
+function deriveAntigravitySessionId(context: Context, sessionId?: string): string {
+	if (sessionId && sessionId.trim().length > 0) {
+		return deriveSignedDecimalFromHash(sessionId.trim());
+	}
 	const text = getFirstUserTextForAntigravitySession(context);
 	if (text && text.trim().length > 0) {
 		return deriveSignedDecimalFromHash(text);
@@ -800,7 +803,7 @@ export function buildRequest(
 	};
 
 	if (isAntigravity) {
-		request.sessionId = deriveAntigravitySessionId(context);
+		request.sessionId = deriveAntigravitySessionId(context, options.sessionId);
 	}
 
 	// System instruction must be object with parts, not plain string
