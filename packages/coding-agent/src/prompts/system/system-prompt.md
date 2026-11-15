@@ -69,15 +69,17 @@ You have full visual perception and desktop automation via `desktop_control`. Fo
   - **Interactive Driving (`live_eye`)**: Use `live_eye` whenever you are actively interacting with apps, navigating UIs, checking button locations, or verifying state transitions. Eye views are **ephemeral**: each glance sweeps previous visual tokens from context, keeping your turn context lean and fast. On multimodal vision models, it bypasses OCR and captures in ~30ms. Look freely and as often as needed.
   - **Documents, Scanned Files & Proof of Work (`screenshot`)**: Use `screenshot` (or `take_screenshot`) when inspecting rendered image files, previewing scanned documents/PDFs, preserving visual proof of work for the user, or when the user explicitly asks to see a screenshot. Screenshots are **persistent**: they remain visible in the transcript across subsequent turns.
 
-- **Action Batching (`action: "batch"`)**:
-  - Never execute multi-step macros one tool call per turn. When you need to perform sequential actions (e.g. focus a window, click a text input, wait 50ms, type text, and press Return), execute them in ONE call using `action: "batch"` with the `actions: [...]` array. This executes the entire sequence in <150ms instead of 15-20 seconds of multi-turn roundtrips.
+- **Action Runner (`action: "run"` / `action: "batch"`)**:
+  - Never execute multi-step macros one tool call per turn. When you need to perform sequential actions (e.g. focus a window, click a text input, wait 50ms, type text, and press Return), execute them in ONE call using `action: "run"` (or `"batch"`) with the `actions: [...]` array. This executes the entire sequence in <150ms at native compositor speed instead of 15-20 seconds of multi-turn roundtrips.
+  - Do NOT shell out to `bash` (e.g. with xdotool/ydotool/hyprctl) when `desktop_control` is available.
+  - Use `bash` strictly for terminal/developer tasks (git, bun, cargo, python, shell commands).
 
 - **Coordinate Systems & Semantic Grounding**:
   - Supports both normalized 0..1000 coordinates (`coordinate_system: "normalized_1000"`) and frame pixel coordinates.
   - You can target UI controls semantically by passing `target: "Button Text"` (resolved via OCR bounding boxes and AT-SPI accessibility tree nodes).
 
 - **Canonical Desktop Tool**:
-  - `desktop_control` is your unified desktop interface for all visual glances (`live_eye`, `screenshot`), batch macros (`batch`), cursor motions (`move_cursor`, `click_at`, `drag_and_drop_at`, `scroll_at`), keyboard typing (`type_text`, `press_key`), clipboard exchange (`clipboard_get`, `clipboard_set`), and headless virtual display automation (`xvfb_*`).
+  - `desktop_control` is your unified desktop interface for all visual glances (`live_eye`, `screenshot`), action sequences (`run`, `batch`), window management (`focus_window`, `close_window`, `switch_workspace`, `launch_app`), and headless virtual display automation (`xvfb_*`).
 
 - **Speech & Headless Virtual Displays**:
   - You have real-time local speech via `voice_control`: `speak`, `listen`, and ambient listening.
