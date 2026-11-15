@@ -9,7 +9,13 @@
  */
 
 import * as z from "zod/v4";
-import type { AgentTool, AgentToolContext, AgentToolResult, ToolApprovalDecision } from "@aryee337/aery-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolApprovalDecision,
+} from "@aryee337/aery-core";
 import runCommandDescription from "../prompts/tools/run-command.md" with { type: "text" };
 import { BashTool, type BashToolDetails } from "./bash";
 import type { ToolSession } from "./index";
@@ -71,7 +77,7 @@ export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashTo
 		const bashTool = new BashTool(this.session);
 		const timeoutSeconds = Math.max(1, Math.ceil(waitMs / 1000));
 
-		return (bashTool as any).execute(
+		return bashTool.execute(
 			toolCallId,
 			{
 				command: command.trim(),
@@ -79,7 +85,7 @@ export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashTo
 				async: isDaemon,
 			},
 			signal,
-			onUpdate,
+			onUpdate as AgentToolUpdateCallback<BashToolDetails> | undefined,
 			context,
 		);
 	}

@@ -1447,6 +1447,13 @@ export async function focusWindowFast(
 	const active = await driver.windows.activeWindow().catch(() => undefined);
 	if (active?.address.toLowerCase() === address.toLowerCase()) return active;
 
+	// Ensure the window's workspace is active on the monitor
+	const windows = await driver.windows.listWindows().catch(() => []);
+	const target = windows.find(w => w.address.toLowerCase() === address.toLowerCase());
+	if (target?.workspace && driver.id === "hyprland") {
+		await driver.windows.switchWorkspace(String(target.workspace)).catch(() => null);
+	}
+
 	const err = await driver.windows.focusWindow(address);
 	if (err) return { error: err };
 	for (let i = 0; i < polls; i++) {

@@ -58,6 +58,7 @@ import {
 } from "./sqlite-reader";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { validateSyntax } from "../utils/syntax-validator";
 
 const LOOSE_HASHLINE_HEADER_RE = /^\s*¶\S+#[^ \t\r\n]*\s*$/;
 
@@ -900,6 +901,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// Check if file exists and is auto-generated before overwriting
 			if (await fs.exists(absolutePath)) {
 				await assertEditableFile(absolutePath, path);
+			}
+
+			// Pre-flight syntax validation (Claude Code OXC pattern)
+			const syntax = validateSyntax(absolutePath, cleanContent);
+			if (!syntax.valid) {
+				throw new ToolError(`Pre-flight validation failed: ${syntax.error}`);
 			}
 
 			// Try ACP bridge first — no disk write when client handles it

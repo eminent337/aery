@@ -24,6 +24,7 @@ import {
 import { readEditFileText, serializeEditFileText } from "../read-file";
 import type { EditToolDetails, LspBatchRequest } from "../renderer";
 import { pruneOversizedEditSnapshots } from "../snapshot-details";
+import { validateSyntax } from "../../utils/syntax-validator";
 
 export interface FuzzyMatch {
 	actualText: string;
@@ -1069,6 +1070,13 @@ export async function executeReplaceSingle(
 		path,
 		bom + restoreLineEndings(result.content, originalEnding),
 	);
+
+	// Pre-flight syntax validation (Claude Code OXC pattern)
+	const syntax = validateSyntax(absolutePath, finalContent);
+	if (!syntax.valid) {
+		throw new Error(`Pre-flight validation failed: ${syntax.error}`);
+	}
+
 	const diagnostics = await writethrough(
 		absolutePath,
 		finalContent,
