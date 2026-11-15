@@ -1359,7 +1359,7 @@ export const SETTINGS_SCHEMA = {
 	"compaction.strategy": {
 		type: "enum",
 		values: ["context-full", "handoff", "shake", "off"] as const,
-		default: "context-full",
+		default: "shake",
 		ui: {
 			tab: "context",
 			group: "Compaction",
@@ -1389,7 +1389,7 @@ export const SETTINGS_SCHEMA = {
 
 	"compaction.thresholdPercent": {
 		type: "number",
-		default: -1,
+		default: 45,
 		ui: {
 			tab: "context",
 			group: "Compaction",

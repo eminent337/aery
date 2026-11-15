@@ -87,7 +87,8 @@ import {
 } from "@aryee337/aery-core/compaction";
 import { type ProactivePruneConfig, shouldProactivePrune } from "@aryee337/aery-core/compaction/proactive-prune";
 import { DEFAULT_PRUNE_CONFIG, pruneToolOutputs } from "@aryee337/aery-core/compaction/pruning";
-import type { ProtectedToolMatcher } from "@aryee337/aery-core/compaction/tool-protection";
+import { pruneSupersededReads } from "@aryee337/aery-core/compaction/superseded-reads";
+import { collectToolCallsById, type ProtectedToolMatcher } from "@aryee337/aery-core/compaction/tool-protection";
 import { countTokens, MacOSPowerAssertion } from "@aryee337/aery-engine";
 import {
 	extractRetryHint,
@@ -2000,6 +2001,30 @@ export class AgentSession {
 				await this.#goalRuntime.onGoalToolCompleted();
 			} else {
 				await this.#goalRuntime.onToolCompleted(event.toolName);
+			}
+
+			// AGY Continuous Compaction: dead-state elimination
+			// When edit or write modifies a file, retroactively prune prior read results for that file
+			if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
+				try {
+					const branch = this.sessionManager.getBranch();
+					const toolCalls = collectToolCallsById(branch);
+					const call = toolCalls.get(event.toolCallId);
+					const callArgs = call?.arguments as Record<string, unknown> | undefined;
+					const modifiedPath = typeof callArgs?.path === "string" ? callArgs.path : undefined;
+					if (modifiedPath) {
+						const pruneRes = pruneSupersededReads(branch, modifiedPath);
+						if (pruneRes.prunedCount > 0) {
+							logger.debug("Pruned superseded reads after file modification", {
+								path: modifiedPath,
+								prunedCount: pruneRes.prunedCount,
+								estimatedTokensSaved: pruneRes.estimatedTokensSaved,
+							});
+						}
+					}
+				} catch {
+					// best effort — never fail tool execution on compaction
+				}
 			}
 		}
 		if (event.type === "tool_execution_end" && event.toolName === "yield" && !event.isError) {
@@ -7447,11 +7472,15 @@ export class AgentSession {
 		const contextTokens = this.#estimatePendingPromptTokens(messages);
 
 		// Proactive pruning: cheap shake+prune before expensive LLM summarization.
-		// Ported from Freebuff's context-pruner pattern — runs before every prompt
+		// Ported from AGY continuous compaction pattern — runs before every prompt
 		// to keep context lean without full compaction.
+		const configuredThreshold = this.settings.get("compaction.thresholdPercent");
+		const thresholdPercent =
+			typeof configuredThreshold === "number" && configuredThreshold > 0 ? configuredThreshold : 45;
+
 		const proactiveConfig: ProactivePruneConfig = {
 			contextWindow,
-			thresholdPercent: 85,
+			thresholdPercent,
 			cacheExpiryMs: 5 * 60 * 1000, // Anthropic prompt cache TTL
 		};
 		if (shouldProactivePrune(contextTokens, undefined, proactiveConfig)) {

@@ -11,4 +11,5 @@ export * from "./openai";
 export * from "./proactive-prune";
 export * from "./pruning";
 export * from "./shake";
+export * from "./superseded-reads";
 export * from "./utils";
