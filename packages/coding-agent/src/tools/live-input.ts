@@ -719,6 +719,8 @@ export function hyprIpcDispatch(cmd: string, timeoutMs = 3000): Promise<string> 
 	});
 }
 
+export const hyprIpcQuery = hyprIpcDispatch;
+
 /** Warp mouse cursor instantly over Hyprland IPC socket (<1ms). */
 export async function hyprFastMoveCursor(x: number, y: number): Promise<boolean> {
 	if (!hyprCommandSocketPath()) return false;

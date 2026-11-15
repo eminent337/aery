@@ -6281,6 +6281,10 @@ async function executeLiveAction(
 				params.y = hit.y;
 			}
 		}
+		if (params.x === undefined && params.y === undefined && win.size) {
+			params.x = Math.round(win.size[0] / 2);
+			params.y = Math.round(win.size[1] / 2);
+		}
 		if (params.x !== undefined && params.y !== undefined && lastInputFrame) {
 			const pt = frameToPhysical(lastInputFrame, params.x, params.y);
 			const scale = await detectOutputScale();
@@ -6520,7 +6524,7 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 		});
 		if (burst.failure) {
 			usedWheel = false;
-			burst = await runScrollBurst(ydoPageScroll(dir, plan.steps), {
+			burst = await runScrollBurst(ydoWheelScroll(dir, plan.steps), {
 				intervalMs: plan.intervalMs,
 				sample: plan.sample && verify,
 				expectedWindowAddress: win.address,
