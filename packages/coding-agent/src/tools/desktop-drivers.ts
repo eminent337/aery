@@ -354,6 +354,35 @@ async function xdotoolWindows(displayEnv?: NodeJS.ProcessEnv): Promise<DesktopWi
 		}));
 }
 
+/**
+ * Dispatch a command to Hyprland compositor.
+ * Supports modern Hyprland (v0.57+) Lua dispatcher format with automatic
+ * fallback to legacy string dispatcher syntax.
+ */
+async function hyprDispatch(luaCall: string, legacyArgs: string[]): Promise<{ ok: boolean; error?: string }> {
+	if (hyprCommandSocketPath()) {
+		try {
+			// 1. Try modern Hyprland Lua dispatcher via socket IPC
+			const reply = await hyprIpcQuery(`dispatch ${luaCall}`);
+			if (reply.trim() === "ok") return { ok: true };
+			// 2. Try legacy dispatcher via socket IPC
+			const legacyReply = await hyprIpcQuery(`dispatch ${legacyArgs.join(" ")}`);
+			if (legacyReply.trim() === "ok") return { ok: true };
+		} catch {
+			// fallback to CLI
+		}
+	}
+	// 3. Try modern Hyprland Lua dispatcher via CLI
+	const luaRes = await runCmd("hyprctl", ["dispatch", luaCall]);
+	if (luaRes.code === 0 && luaRes.stdout.trim() === "ok") return { ok: true };
+
+	// 4. Try legacy dispatcher via CLI
+	const res = await runCmd("hyprctl", ["dispatch", ...legacyArgs]);
+	if (res.code === 0) return { ok: true };
+
+	return { ok: false, error: res.stderr || luaRes.stderr || "hyprctl dispatch failed" };
+}
+
 const hyprlandDriver: DesktopDriver = {
 	id: "hyprland",
 	label: "Hyprland (Wayland native)",
@@ -465,16 +494,11 @@ const hyprlandDriver: DesktopDriver = {
 					// fallback to hyprctl
 				}
 			}
-			try {
-				if (hyprCommandSocketPath()) {
-					const reply = await hyprIpcQuery(`dispatch focuswindow address:${address}`);
-					return reply.trim() === "ok" ? null : `hyprctl focuswindow failed: ${reply}`;
-				}
-			} catch {
-				// fallback
-			}
-			const res = await runCmd("hyprctl", ["dispatch", "focuswindow", `address:${address}`]);
-			if (res.code === 0) return null;
+			const res = await hyprDispatch(`hl.dsp.focus({ window = "address:${address}" })`, [
+				"focuswindow",
+				`address:${address}`,
+			]);
+			if (res.ok) return null;
 			if (bridge) {
 				try {
 					await runBridgeJson(bridge, bridgeActivateWindowArgs(address), 3000);
@@ -483,31 +507,18 @@ const hyprlandDriver: DesktopDriver = {
 					// fallback
 				}
 			}
-			return `hyprctl focuswindow failed: ${res.stderr}`;
+			return `hyprctl focuswindow failed: ${res.error}`;
 		},
 		async closeWindow(address: string) {
-			try {
-				if (hyprCommandSocketPath()) {
-					const reply = await hyprIpcQuery(`dispatch closewindow address:${address}`);
-					return reply.trim() === "ok" ? null : `hyprctl closewindow failed: ${reply}`;
-				}
-			} catch {
-				// fallback
-			}
-			const res = await runCmd("hyprctl", ["dispatch", "closewindow", `address:${address}`]);
-			return res.code === 0 ? null : `hyprctl closewindow failed: ${res.stderr}`;
+			const res = await hyprDispatch(`hl.dsp.window.close({ window = "address:${address}" })`, [
+				"closewindow",
+				`address:${address}`,
+			]);
+			return res.ok ? null : `hyprctl closewindow failed: ${res.error}`;
 		},
 		async switchWorkspace(workspace: string) {
-			try {
-				if (hyprCommandSocketPath()) {
-					const reply = await hyprIpcQuery(`dispatch workspace ${workspace}`);
-					return reply.trim() === "ok" ? null : `hyprctl workspace failed: ${reply}`;
-				}
-			} catch {
-				// fallback
-			}
-			const res = await runCmd("hyprctl", ["dispatch", "workspace", workspace]);
-			return res.code === 0 ? null : `hyprctl workspace failed: ${res.stderr}`;
+			const res = await hyprDispatch(`hl.dsp.focus({ workspace = "${workspace}" })`, ["workspace", workspace]);
+			return res.ok ? null : `hyprctl workspace failed: ${res.error}`;
 		},
 	},
 	capture: {
@@ -554,7 +565,7 @@ const hyprlandDriver: DesktopDriver = {
 		},
 		async captureBuffer(geometry?: string) {
 			const args = geometry ? ["-t", "png", "-c", "-g", geometry, "-"] : ["-t", "png", "-c", "-"];
-			const grimResult = await new Promise<{ code: number; buffer?: Buffer; stderr: string }>((resolve) => {
+			const grimResult = await new Promise<{ code: number; buffer?: Buffer; stderr: string }>(resolve => {
 				const proc = spawn("grim", args, { stdio: ["ignore", "pipe", "pipe"] });
 				const chunks: Buffer[] = [];
 				let stderr = "";
@@ -562,13 +573,17 @@ const hyprlandDriver: DesktopDriver = {
 				const timer = setTimeout(() => {
 					if (!settled) {
 						settled = true;
-						try { proc.kill("SIGKILL"); } catch {}
+						try {
+							proc.kill("SIGKILL");
+						} catch {}
 						resolve({ code: 1, stderr: "grim captureBuffer timed out after 5000ms" });
 					}
 				}, 5000);
 				proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-				proc.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-				proc.on("close", (code) => {
+				proc.stderr.on("data", (chunk: Buffer) => {
+					stderr += chunk.toString();
+				});
+				proc.on("close", code => {
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
@@ -578,7 +593,7 @@ const hyprlandDriver: DesktopDriver = {
 						resolve({ code: code ?? 1, stderr });
 					}
 				});
-				proc.on("error", (err) => {
+				proc.on("error", err => {
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
@@ -688,10 +703,8 @@ const x11Driver: DesktopDriver = {
 			return { code: fb.code, stderr: fb.stderr };
 		},
 		async captureBuffer(geometry?: string) {
-			const args = geometry
-				? ["-window", "root", "-crop", geometry, "png:-"]
-				: ["-window", "root", "png:-"];
-			return new Promise<{ code: number; buffer?: Buffer; stderr: string }>((resolve) => {
+			const args = geometry ? ["-window", "root", "-crop", geometry, "png:-"] : ["-window", "root", "png:-"];
+			return new Promise<{ code: number; buffer?: Buffer; stderr: string }>(resolve => {
 				const proc = spawn("import", args, { stdio: ["ignore", "pipe", "pipe"] });
 				const chunks: Buffer[] = [];
 				let stderr = "";
@@ -699,13 +712,17 @@ const x11Driver: DesktopDriver = {
 				const timer = setTimeout(() => {
 					if (!settled) {
 						settled = true;
-						try { proc.kill("SIGKILL"); } catch {}
+						try {
+							proc.kill("SIGKILL");
+						} catch {}
 						resolve({ code: 1, stderr: "import captureBuffer timed out after 3500ms" });
 					}
 				}, 3500);
 				proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-				proc.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-				proc.on("close", (code) => {
+				proc.stderr.on("data", (chunk: Buffer) => {
+					stderr += chunk.toString();
+				});
+				proc.on("close", code => {
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
@@ -715,7 +732,7 @@ const x11Driver: DesktopDriver = {
 						resolve({ code: code ?? 1, stderr });
 					}
 				});
-				proc.on("error", (err) => {
+				proc.on("error", err => {
 					if (settled) return;
 					settled = true;
 					clearTimeout(timer);
