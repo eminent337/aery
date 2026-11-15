@@ -723,7 +723,9 @@ export function hyprIpcDispatch(cmd: string, timeoutMs = 3000): Promise<string> 
 export async function hyprFastMoveCursor(x: number, y: number): Promise<boolean> {
 	if (!hyprCommandSocketPath()) return false;
 	try {
-		const reply = await hyprIpcDispatch(`dispatch movecursor ${Math.round(x)} ${Math.round(y)}`);
+		let reply = await hyprIpcDispatch(`dispatch hl.dsp.cursor.move({ x = ${Math.round(x)}, y = ${Math.round(y)} })`);
+		if (reply.trim() === "ok") return true;
+		reply = await hyprIpcDispatch(`dispatch movecursor ${Math.round(x)} ${Math.round(y)}`);
 		return reply.trim() === "ok";
 	} catch {
 		return false;
@@ -809,10 +811,13 @@ export async function hyprGlidePaced(
 		// The glide's frame grid starts at its own first hop.
 		if (glideOrigin === null) glideOrigin = dispatched;
 		try {
-			const reply = await hyprIpcDispatch(
-				`dispatch movecursor ${Math.round(hop.x)} ${Math.round(hop.y)}`,
+			let reply = await hyprIpcDispatch(
+				`dispatch hl.dsp.cursor.move({ x = ${Math.round(hop.x)}, y = ${Math.round(hop.y)} })`,
 				timeoutMs,
 			);
+			if (reply.trim() !== "ok") {
+				reply = await hyprIpcDispatch(`dispatch movecursor ${Math.round(hop.x)} ${Math.round(hop.y)}`, timeoutMs);
+			}
 			// A successful dispatch answers `ok`; anything else is a refusal
 			// (e.g. `Invalid dispatcher`) and fails the whole journey closed.
 			if (reply.trim() !== "ok") {
