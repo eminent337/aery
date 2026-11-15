@@ -223,6 +223,7 @@ export async function executeAccessibilityBridgeAction(
 
 	let action = params.action;
 	if (action === "accessibility_snapshot") action = "snapshot";
+	if (action === "find_element") action = "find";
 
 	switch (action) {
 		case "status":

@@ -21,6 +21,7 @@ export type BatchActionKind =
 export interface BatchStep {
 	action: BatchActionKind;
 	target?: string;
+	ref?: string;
 	x?: number;
 	y?: number;
 	from_x?: number;

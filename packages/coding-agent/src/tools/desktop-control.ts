@@ -37,6 +37,7 @@ import { promisify } from "node:util";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolApprovalDecision } from "@aryee337/aery-core";
 import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
+import { executeAccessibilityBridgeAction } from "../desktop/accessibility-bridge";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
 import { execFileNiced, setGlideCaptureNice } from "./capture-priority";
@@ -222,15 +223,26 @@ export const desktopControlSchema = z
 				"move",
 				"scroll",
 				"drag",
+				// Native OS Accessibility Tree actions
+				"snapshot",
+				"accessibility_snapshot",
+				"set_value",
+				"toggle",
+				"select",
+				"find_element",
 			])
 			.describe(
-				"Actions: 'live_eye' is your own eyes, exactly like a human's — look whenever you want to look, any time, any reason, no permission needed. A glance at the environment: active window, fullscreen, a window by name, or a physical-pixel region. When you want a specific app's TEXT rather than a survey of the whole screen, prefer a window target or pass focusFirst:true — a fullscreen read downscales the desktop, which garbles small windows' labels (measured 3/3 phrases in ~0.5s vs 2/3 in ~3.0s). Cost depends on your model: a vision-capable model gets pixels only and returns in about a second, but a visionless model needs OCR and takes a few seconds — pass ocr:false to skip OCR entirely when you only need to see layout. The glance attaches to your context as a hidden reading — OCR text on every visionless model, pixels + OCR on vision-capable models — and never renders in the transcript. Eye views are ephemeral: each glance sweeps the previous one from context, so glance freely and as often as you want. Other actions: 'screenshot' captures display/window and returns the frame inline in the result (visible), 'list_windows' lists open GUI apps, 'focus_window' brings app to front, 'close_window' closes a window, 'switch_workspace' changes workspace, 'launch_app' spawns a VISIBLE app on the desktop, 'cursor_pos' gets mouse coordinates, 'system_control' controls volume/media/brightness/lock/web search. Headless (invisible virtual display): 'xvfb_launch' runs a desktop app invisibly, 'xvfb_screenshot' captures its UI, 'xvfb_list_windows' lists windows on the virtual display, 'xvfb_click'/'xvfb_type'/'xvfb_key' drive the app, 'xvfb_project' streams that headless display onto the real desktop so the USER can watch and TYPE INTO it (use when a step needs them — a password, sudo, a passphrase, 2FA), 'xvfb_close' ends it all. LIVE app-control on the real desktop (opt-in via 'live_mode_on'): 'live_move'/'live_click'/'live_drag'/'live_type'/'live_key'/'live_scroll' inject input into the FOCUSED window. Use 'live_mode_off' to disable.",
+				"Actions: 'live_eye' is your own eyes, exactly like a human's — look whenever you want to look, any time, any reason, no permission needed. A glance at the environment: active window, fullscreen, a window by name, or a physical-pixel region. When you want a specific app's TEXT rather than a survey of the whole screen, prefer a window target or pass focusFirst:true — a fullscreen read downscales the desktop, which garbles small windows' labels (measured 3/3 phrases in ~0.5s vs 2/3 in ~3.0s). Cost depends on your model: a vision-capable model gets pixels only and returns in about a second, but a visionless model needs OCR and takes a few seconds — pass ocr:false to skip OCR entirely when you only need to see layout. The glance attaches to your context as a hidden reading — OCR text on every visionless model, pixels + OCR on vision-capable models — and never renders in the transcript. Eye views are ephemeral: each glance sweeps the previous one from context, so glance freely and as often as you want. Other actions: 'screenshot' captures display/window and returns the frame inline in the result (visible), 'list_windows' lists open GUI apps, 'focus_window' brings app to front, 'close_window' closes a window, 'switch_workspace' changes workspace, 'launch_app' spawns a VISIBLE app on the desktop, 'cursor_pos' gets mouse coordinates, 'system_control' controls volume/media/brightness/lock/web search. Headless (invisible virtual display): 'xvfb_launch' runs a desktop app invisibly, 'xvfb_screenshot' captures its UI, 'xvfb_list_windows' lists windows on the virtual display, 'xvfb_click'/'xvfb_type'/'xvfb_key' drive the app, 'xvfb_project' streams that headless display onto the real desktop so the USER can watch and TYPE INTO it (use when a step needs them — a password, sudo, a passphrase, 2FA), 'xvfb_close' ends it all. LIVE app-control on the real desktop (opt-in via 'live_mode_on'): 'live_move'/'live_click'/'live_drag'/'live_type'/'live_key'/'live_scroll' inject input into the FOCUSED window. Use 'live_mode_off' to disable. Accessibility actions: 'snapshot' inspects native OS accessibility tree, 'click'/'type'/'set_value'/'toggle'/'select' act deterministically on qualified element refs (@ref:e<N>).",
 			),
 		actions: z
 			.array(
 				z.object({
 					action: z.string(),
 					target: z.string().optional(),
+					ref: z.string().optional(),
+					root_ref: z.string().optional(),
+					role: z.string().optional(),
+					name: z.string().optional(),
 					x: z.number().optional(),
 					y: z.number().optional(),
 					from_x: z.number().optional(),
@@ -582,6 +594,46 @@ export const desktopControlSchema = z
 			.describe(
 				"For 'highlight': what to point at — the eye's laser pointer. Words resolved from the last reading's click targets, or raw frame-px regions. Painted on a click-through overlay that dissolves after `ms` (highlighter band by default, or a box outline).",
 			),
+		ref: z
+			.string()
+			.optional()
+			.describe("Qualified element reference ID from accessibility snapshot (e.g. '@s8f3k2p9:e1')."),
+		root_ref: z
+			.string()
+			.optional()
+			.describe("Subtree root ref to drill down without whole-window overhead."),
+		role: z
+			.string()
+			.optional()
+			.describe("Element role filter for find or snapshot."),
+		name: z
+			.string()
+			.optional()
+			.describe("Element name or label pattern to find."),
+		interactive_only: z
+			.boolean()
+			.optional()
+			.describe("Whether to return only actionable interactive elements in snapshot (default: true)."),
+		compact: z
+			.boolean()
+			.optional()
+			.describe("Whether to omit empty structural container groups in snapshot (default: true)."),
+		skeleton: z
+			.boolean()
+			.optional()
+			.describe("Whether to produce a shallow structural skeleton map with child counts for dense UIs."),
+		headed: z
+			.boolean()
+			.optional()
+			.describe("Force physical mouse pointer/focus if semantic headless execution is not available."),
+		window_id: z
+			.string()
+			.optional()
+			.describe("Target window ID for accessibility snapshot or actions."),
+		timeout_ms: z
+			.number()
+			.optional()
+			.describe("Timeout in milliseconds for accessibility actions (default: 10000)."),
 	})
 	.superRefine((params, ctx) => {
 		if (params.action !== "live_drag" && params.modifiers !== undefined) {
@@ -6634,6 +6686,17 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 		const modifiersError = modifierRefusal(params.action, params.modifiers);
 		if (modifiersError) {
 			return { content: [{ type: "text", text: modifiersError }], details: { error: "invalid_modifiers" } };
+		}
+		if (
+			params.ref ||
+			params.action === "snapshot" ||
+			params.action === "accessibility_snapshot" ||
+			params.action === "set_value" ||
+			params.action === "toggle" ||
+			params.action === "select" ||
+			params.action === "find_element"
+		) {
+			return executeAccessibilityBridgeAction(params as any, signal);
 		}
 		switch (params.action) {
 			case "live_mode_on":
