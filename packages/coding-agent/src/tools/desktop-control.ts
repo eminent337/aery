@@ -159,26 +159,24 @@ export const desktopControlSchema = z
 	.object({
 		action: z
 			.enum([
+				// Unified Action Runner
+				"run",
+				"batch",
+				// Visual Perception & Inspection
+				"live_eye",
 				"screenshot",
 				"list_windows",
-				"live_eye",
+				"cursor_pos",
+				"display_info",
 				"highlight",
+				// Window & Workspace Lifecycle
 				"focus_window",
 				"close_window",
 				"switch_workspace",
 				"launch_app",
-				"cursor_pos",
-				"live_mode_on",
-				"live_mode_off",
-				"live_mode_status",
-				"live_backend_probe",
-				"live_move",
-				"live_click",
-				"live_drag",
-				"live_type",
-				"live_key",
-				"live_scroll",
+				// System Control
 				"system_control",
+				// Headless GUI Testing (xvfb)
 				"xvfb_launch",
 				"xvfb_screenshot",
 				"xvfb_list_windows",
@@ -188,58 +186,9 @@ export const desktopControlSchema = z
 				"xvfb_key",
 				"xvfb_project",
 				"xvfb_close",
-				// AGY (Google Antigravity) native Computer Use actions
-				"take_screenshot",
-				"click_at",
-				"move_cursor",
-				"mouse_down",
-				"mouse_up",
-				"type_text",
-				"press_key",
-				"drag_and_drop_at",
-				"scroll_at",
-				// Universal Anthropic Computer Use protocol aliases
-				"mouse_move",
-				"left_click",
-				"right_click",
-				"middle_click",
-				"double_click",
-				"triple_click",
-				"middle_click_at",
-				"right_click_at",
-				"left_click_drag",
-				"cursor_position",
-				// System clipboard & display metadata
-				"clipboard_get",
-				"clipboard_set",
-				"paste",
-				"clipboard_paste",
-				"display_info",
-				// Application discovery and lifecycle
-				"list_apps",
-				"close_app",
-				// Single-turn multi-action batch execution
-				"batch",
-				"run",
-				// Convenient shorthand aliases
-				"click",
-				"type",
-				"press",
-				"key",
-				"hotkey",
-				"move",
-				"scroll",
-				"drag",
-				// Native OS Accessibility Tree actions
-				"snapshot",
-				"accessibility_snapshot",
-				"set_value",
-				"toggle",
-				"select",
-				"find_element",
 			])
 			.describe(
-				"Desktop action to perform: visual inspection (screenshot, live_eye), accessibility inspection (snapshot, find_element), element interaction (click, type, set_value, toggle, select), window/app management (list_windows, focus_window, launch_app, close_app), live input injection (live_click, live_type, live_key, live_scroll, live_drag), or batched execution (batch).",
+				"Desktop action to perform: unified action runner ('run' or 'batch' for high-speed multi-step execution), visual inspection ('live_eye', 'screenshot', 'list_windows', 'cursor_pos', 'display_info'), window lifecycle ('focus_window', 'close_window', 'switch_workspace', 'launch_app'), system control ('system_control'), or headless GUI testing ('xvfb_*').",
 			),
 		actions: z
 			.array(
@@ -661,7 +610,9 @@ export const desktopControlSchema = z
 		}
 	});
 
-export type DesktopControlParams = z.infer<typeof desktopControlSchema>;
+export type DesktopControlParams =
+	| z.infer<typeof desktopControlSchema>
+	| (Record<string, unknown> & { action: string });
 
 async function runCmd(
 	cmd: string,
@@ -2089,7 +2040,8 @@ function liveApprovalDecision(args: unknown): ToolApprovalDecision {
 		action === "close_app" ||
 		action === "paste" ||
 		action === "clipboard_paste" ||
-		action === "batch"
+		action === "batch" ||
+		action === "run"
 	)
 		return "write";
 	if (!action.startsWith("live_") && !AGY_LIVE_ACTIONS.has(action)) return "read";
