@@ -1,5 +1,11 @@
 import { CameraWatchLoop } from "./camera-control";
-import { detectOutputScale, detectPlatformDriver, detectReservedArea, hyprFastMoveCursor, physicalToLogical } from "./desktop-drivers";
+import {
+	detectOutputScale,
+	detectPlatformDriver,
+	detectReservedArea,
+	hyprFastMoveCursor,
+	physicalToLogical,
+} from "./desktop-drivers";
 import { probePngDimensions, resizePngBuffer } from "./screen-buffer";
 import {
 	boundingBox,
@@ -214,6 +220,7 @@ export const desktopControlSchema = z
 				"close_app",
 				// Single-turn multi-action batch execution
 				"batch",
+				"run",
 				// Convenient shorthand aliases
 				"click",
 				"type",
@@ -239,6 +246,9 @@ export const desktopControlSchema = z
 				z.object({
 					action: z.string(),
 					target: z.string().optional(),
+					query: z.string().optional(),
+					window: z.string().optional(),
+					app: z.string().optional(),
 					ref: z.string().optional(),
 					root_ref: z.string().optional(),
 					role: z.string().optional(),
@@ -250,17 +260,29 @@ export const desktopControlSchema = z
 					to_x: z.number().optional(),
 					to_y: z.number().optional(),
 					coordinate_system: z.enum(["normalized_1000", "frame", "physical"]).optional(),
+					coordinate: z.array(z.number()).min(2).max(2).optional(),
 					text: z.string().optional(),
+					keys: z.string().optional(),
 					press_enter: z.boolean().optional(),
 					key: z.string().optional(),
 					button: z.enum(["left", "right", "middle"]).optional(),
 					count: z.number().optional(),
 					direction: z.enum(["up", "down", "left", "right"]).optional(),
 					wait_ms: z.number().optional(),
+					fast: z.boolean().optional(),
+					instant: z.boolean().optional(),
+					verify: z.boolean().optional(),
 				}),
 			)
 			.optional()
-			.describe("For action 'batch': array of sequential action steps to execute in a single turn without roundtrip latency."),
+			.describe(
+				"For action 'batch' / 'run': array of sequential action steps to execute in a single turn without roundtrip latency.",
+			),
+		fast: z
+			.boolean()
+			.optional()
+			.describe("When true, bypasses artificial cursor easing and dispatches inputs at native compositor speed."),
+		instant: z.boolean().optional().describe("Alias for 'fast': dispatch input events instantly."),
 		region: z
 			.object({
 				x: z.number().int().min(0).describe("Physical-screen X (top-left of crop)."),
@@ -287,10 +309,7 @@ export const desktopControlSchema = z
 							})
 							.optional()
 							.describe("Physical-pixel crop for this view."),
-						label: z
-							.string()
-							.optional()
-							.describe("Short label for view reading header (e.g. 'fovea', 'nav')."),
+						label: z.string().optional().describe("Short label for view reading header (e.g. 'fovea', 'nav')."),
 					})
 					.refine(v => v.target || v.region, { message: "each view needs 'target' or 'region'" }),
 			)
@@ -302,17 +321,9 @@ export const desktopControlSchema = z
 			.optional()
 			.describe("Application command or desktop binary to launch (e.g. 'firefox', 'code')."),
 		url: z.string().optional().describe("URL to open with the launched application."),
-		x: z
-			.number()
-			.int()
-			.optional()
-			.describe("X coordinate in frame pixels or normalized grid."),
+		x: z.number().int().optional().describe("X coordinate in frame pixels or normalized grid."),
 		y: z.number().int().optional().describe("Y coordinate in frame pixels or normalized grid."),
-		x2: z
-			.number()
-			.int()
-			.optional()
-			.describe("End X coordinate for drag."),
+		x2: z.number().int().optional().describe("End X coordinate for drag."),
 		y2: z.number().int().optional().describe("End Y coordinate for drag."),
 		path: z
 			.array(
@@ -329,10 +340,7 @@ export const desktopControlSchema = z
 			.enum(["brisk", "natural", "deliberate"])
 			.optional()
 			.describe("Continuous glide pace for 'live_move' path: 'brisk', 'natural' (default), or 'deliberate'."),
-		target2: z
-			.string()
-			.optional()
-			.describe("Optional end-anchor word target for 'xvfb_drag'."),
+		target2: z.string().optional().describe("Optional end-anchor word target for 'xvfb_drag'."),
 		modifiers: z
 			.array(z.enum(["shift"]))
 			.max(1)
@@ -341,13 +349,16 @@ export const desktopControlSchema = z
 				message: "modifiers must contain 'shift' when present; use undefined for no modifiers.",
 			})
 			.describe("For 'live_drag' only: optional ['shift'] held during drag."),
-		keys: z
-			.string()
-			.optional()
-			.describe("Text to type or space-separated key spec (e.g. 'Return', 'ctrl+l')."),
+		keys: z.string().optional().describe("Text to type or space-separated key spec (e.g. 'Return', 'ctrl+l')."),
 		text: z.string().optional().describe("Text string to type for 'type_text' (AGY Computer Use format)."),
 		key: z.string().optional().describe("Key or combination to press for 'press_key' (AGY Computer Use format)."),
-		click_count: z.number().int().min(1).max(3).optional().describe("Click count for 'click_at' (AGY Computer Use format)."),
+		click_count: z
+			.number()
+			.int()
+			.min(1)
+			.max(3)
+			.optional()
+			.describe("Click count for 'click_at' (AGY Computer Use format)."),
 		from_x: z.number().optional().describe("Starting X for 'drag_and_drop_at' (AGY format)."),
 		from_y: z.number().optional().describe("Starting Y for 'drag_and_drop_at' (AGY format)."),
 		to_x: z.number().optional().describe("Ending X for 'drag_and_drop_at' (AGY format)."),
@@ -372,11 +383,11 @@ export const desktopControlSchema = z
 			.boolean()
 			.optional()
 			.describe("Whether to click at coordinates to focus before scrolling (default: true)."),
-		include_base64: z.boolean().optional().describe("Whether to include base64 data for 'take_screenshot' (AGY format)."),
-		press_enter: z
+		include_base64: z
 			.boolean()
 			.optional()
-			.describe("Whether to press Enter after typing."),
+			.describe("Whether to include base64 data for 'take_screenshot' (AGY format)."),
+		press_enter: z.boolean().optional().describe("Whether to press Enter after typing."),
 		button: z
 			.enum(["left", "right", "middle"])
 			.optional()
@@ -388,30 +399,18 @@ export const desktopControlSchema = z
 			.max(20)
 			.optional()
 			.describe("Repeat count for clicks or scroll steps (default: 1)."),
-		target: z
-			.string()
-			.optional()
-			.describe("Target selector: OCR word text, window query, or display target."),
+		target: z.string().optional().describe("Target selector: OCR word text, window query, or display target."),
 		steps: z
 			.array(
 				z.object({
-					target: z
-						.string()
-						.optional()
-						.describe("OCR word from last reading."),
+					target: z.string().optional().describe("OCR word from last reading."),
 					x: z.number().optional().describe("Frame pixel X coordinate."),
 					y: z.number().optional().describe("Frame pixel Y coordinate."),
 					button: z
 						.enum(["left", "right", "middle"])
 						.optional()
 						.describe("Mouse button for this step (default: 'left')."),
-					count: z
-						.number()
-						.int()
-						.min(1)
-						.max(20)
-						.optional()
-						.describe("Repeat count for this step (default: 1)."),
+					count: z.number().int().min(1).max(20).optional().describe("Repeat count for this step (default: 1)."),
 					settleMs: z
 						.number()
 						.int()
@@ -445,14 +444,8 @@ export const desktopControlSchema = z
 			.array(z.enum(["live_move", "live_click", "live_drag", "live_type", "live_key", "live_scroll"]))
 			.optional()
 			.describe("Pre-authorize live input types for live_mode_on."),
-		query: z
-			.string()
-			.optional()
-			.describe("Window address, title, or class query."),
-		app: z
-			.string()
-			.optional()
-			.describe("Application name, window title, or PID."),
+		query: z.string().optional().describe("Window address, title, or class query."),
+		app: z.string().optional().describe("Application name, window title, or PID."),
 		force: z
 			.boolean()
 			.optional()
@@ -461,10 +454,7 @@ export const desktopControlSchema = z
 			.enum(["start", "stop", "status"])
 			.optional()
 			.describe("For 'xvfb_project': 'start' (default), 'stop', or 'status'."),
-		workspace: z
-			.string()
-			.optional()
-			.describe("Workspace identifier for switch_workspace."),
+		workspace: z.string().optional().describe("Workspace identifier for switch_workspace."),
 		subAction: z
 			.enum([
 				"volume_up",
@@ -496,10 +486,7 @@ export const desktopControlSchema = z
 			.boolean()
 			.optional()
 			.describe("Extract on-screen text with OCR (default: true on visionless models, false otherwise)."),
-		ocrLang: z
-			.string()
-			.optional()
-			.describe("Tesseract language code for OCR (default: 'eng')."),
+		ocrLang: z.string().optional().describe("Tesseract language code for OCR (default: 'eng')."),
 		textOnly: z
 			.boolean()
 			.optional()
@@ -510,10 +497,7 @@ export const desktopControlSchema = z
 			.describe("For 'live_eye': prioritize active focused window frame over fullscreen (default: true)."),
 		highlight: z
 			.object({
-				targets: z
-					.array(z.string())
-					.optional()
-					.describe("Words from last reading to highlight."),
+				targets: z.array(z.string()).optional().describe("Words from last reading to highlight."),
 				regions: z
 					.array(
 						z.object({
@@ -548,18 +532,9 @@ export const desktopControlSchema = z
 			.string()
 			.optional()
 			.describe("Qualified element reference ID from accessibility snapshot (e.g. '@s8f3k2p9:e1')."),
-		root_ref: z
-			.string()
-			.optional()
-			.describe("Subtree root ref to drill down without whole-window overhead."),
-		role: z
-			.string()
-			.optional()
-			.describe("Element role filter for find or snapshot."),
-		name: z
-			.string()
-			.optional()
-			.describe("Element name or label pattern to find."),
+		root_ref: z.string().optional().describe("Subtree root ref to drill down without whole-window overhead."),
+		role: z.string().optional().describe("Element role filter for find or snapshot."),
+		name: z.string().optional().describe("Element name or label pattern to find."),
 		interactive_only: z
 			.boolean()
 			.optional()
@@ -576,14 +551,8 @@ export const desktopControlSchema = z
 			.boolean()
 			.optional()
 			.describe("Force physical mouse pointer/focus if semantic headless execution is not available."),
-		window_id: z
-			.string()
-			.optional()
-			.describe("Target window ID for accessibility snapshot or actions."),
-		timeout_ms: z
-			.number()
-			.optional()
-			.describe("Timeout in milliseconds for accessibility actions (default: 10000)."),
+		window_id: z.string().optional().describe("Target window ID for accessibility snapshot or actions."),
+		timeout_ms: z.number().optional().describe("Timeout in milliseconds for accessibility actions (default: 10000)."),
 	})
 	.superRefine((params, ctx) => {
 		if (params.action !== "live_drag" && params.modifiers !== undefined) {
@@ -1526,9 +1495,11 @@ export async function focusWindowFast(
 	const err = await driver.windows.focusWindow(address);
 	if (err) return { error: err };
 	for (let i = 0; i < polls; i++) {
-		await new Promise(r => setTimeout(r, pollMs));
 		const win = await driver.windows.activeWindow().catch(() => undefined);
 		if (win?.address === address) return win;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, pollMs);
+		await promise;
 	}
 	return { error: `window ${address} did not become active after ${polls} polls — focus it yourself and retry.` };
 }
@@ -1620,7 +1591,10 @@ export async function getOpenAppsInfo(): Promise<AppInfo[]> {
 									const ccmd = parts.join(" ");
 									if (ccmd.endsWith("zsh") || ccmd.endsWith("bash") || ccmd.endsWith("fish")) {
 										try {
-											const gcData = await fs.promises.readFile(`/proc/${cpid}/task/${cpid}/children`, "utf8");
+											const gcData = await fs.promises.readFile(
+												`/proc/${cpid}/task/${cpid}/children`,
+												"utf8",
+											);
 											const gcPids = gcData.trim().split(/\s+/).filter(Boolean);
 											for (const gcpid of gcPids) {
 												const gcCmdline = await fs.promises.readFile(`/proc/${gcpid}/cmdline`, "utf8");
@@ -2940,10 +2914,8 @@ export function clickTargetsFromOcr(
 ): ClickTarget[] {
 	if (!words || words.length === 0 || !frame) return [];
 	const targets: ClickTarget[] = [];
-	const scaleX =
-		sourceSpace === "physical" && frame.physW > 0 && frame.scaledW > 0 ? frame.scaledW / frame.physW : 1;
-	const scaleY =
-		sourceSpace === "physical" && frame.physH > 0 && frame.scaledH > 0 ? frame.scaledH / frame.physH : 1;
+	const scaleX = sourceSpace === "physical" && frame.physW > 0 && frame.scaledW > 0 ? frame.scaledW / frame.physW : 1;
+	const scaleY = sourceSpace === "physical" && frame.physH > 0 && frame.scaledH > 0 ? frame.scaledH / frame.physH : 1;
 	for (const b of words) {
 		// Junk filter first: symbol-only specks and low-confidence fragments
 		// crowd the cap on dense windows and push real labels out.
@@ -3293,7 +3265,10 @@ export function guardrailRefusal(action: string, params: { target?: string; keys
 			return `Refused: "${params.target}" matches final-action "${hit}" — this commits an irreversible or externally-visible action. Confirm with Peter out-of-band first, then act yourself.`;
 		}
 	}
-	if ((action === "live_type" || action === "live_key" || action === "type_text" || action === "press_key") && params.keys) {
+	if (
+		(action === "live_type" || action === "live_key" || action === "type_text" || action === "press_key") &&
+		params.keys
+	) {
 		const hit = finalActionHit(params.keys);
 		if (hit) {
 			return `Refused: typed text names final-action "${hit}" — this may commit an irreversible action. Confirm with Peter out-of-band first.`;
@@ -3346,10 +3321,7 @@ export function restrictedAppHit(winClass: string | undefined): string | null {
  * Resolves a window target string against active desktop windows.
  * Prioritizes exact matches and non-restricted applications over terminals.
  */
-export function resolveTargetWindow(
-	windows: DesktopWindowInfo[],
-	target: string,
-): DesktopWindowInfo | undefined {
+export function resolveTargetWindow(windows: DesktopWindowInfo[], target: string): DesktopWindowInfo | undefined {
 	if (!target) return undefined;
 	const q = target.trim().toLowerCase();
 	if (!q) return undefined;
@@ -3515,7 +3487,8 @@ export function observationInputStatus(input: {
 	const freshFrameMatches = !!input.freshFrame?.address && input.freshFrame.address === input.activeAddress;
 	if (!snap) {
 		if (freshFrameMatches) return { state: "fresh", ageMs: 0, address: input.freshFrame!.address! };
-		if (input.freshFrame?.kind === "fullscreen") return { state: "fresh", ageMs: 0, address: input.activeAddress || "fullscreen" };
+		if (input.freshFrame?.kind === "fullscreen")
+			return { state: "fresh", ageMs: 0, address: input.activeAddress || "fullscreen" };
 		return { state: "missing", detail: "No continuous observation yet — take a live_eye glance first.", ageMs: null };
 	}
 	if (snap.superseded)
@@ -3768,7 +3741,11 @@ export function validateInjection(params: {
 	}
 	// 3b. Keyboard branches need their payload.
 	if ((params.action === "live_type" || params.action === "type_text") && !params.keys) {
-		return { ok: false, error: `${params.action} requires 'keys' or 'text' (the text to type).`, code: "missing_text" };
+		return {
+			ok: false,
+			error: `${params.action} requires 'keys' or 'text' (the text to type).`,
+			code: "missing_text",
+		};
 	}
 	if ((params.action === "live_key" || params.action === "press_key") && !params.keys) {
 		return {
@@ -4013,6 +3990,87 @@ export function planClickBatch(
 	}
 	return { ok: true, planned };
 }
+
+export interface NormalizedBatchStep {
+	action: string;
+	query?: string;
+	target?: string;
+	window?: string;
+	app?: string;
+	title?: string;
+	text?: string;
+	keys?: string;
+	key?: string;
+	button?: "left" | "right" | "middle";
+	count?: number;
+	direction?: "up" | "down" | "left" | "right";
+	wait_ms?: number;
+	fast?: boolean;
+	instant?: boolean;
+	verify?: boolean;
+	x?: number;
+	y?: number;
+	from_x?: number;
+	from_y?: number;
+	to_x?: number;
+	to_y?: number;
+	coordinate?: [number, number];
+	coordinate_system?: "normalized_1000" | "frame" | "physical";
+}
+
+/**
+ * Normalizes user-supplied step objects into canonical batch runner steps.
+ * Handles action aliases (focus->focus_window, click->live_click, etc.),
+ * parameter synonyms (window/app/target->query), and defaults for fast mode
+ * and deferred verification.
+ */
+export function normalizeBatchStep(
+	rawStep: Record<string, unknown>,
+	isLast: boolean,
+	batchFast = true,
+	batchVerify = false,
+): NormalizedBatchStep {
+	const step: NormalizedBatchStep = {
+		...(rawStep as unknown as NormalizedBatchStep),
+	};
+
+	// 1. Action aliases
+	if (step.action === "focus") step.action = "focus_window";
+	else if (step.action === "click") step.action = "live_click";
+	else if (step.action === "type") step.action = "live_type";
+	else if (step.action === "key" || step.action === "press" || step.action === "hotkey") step.action = "live_key";
+	else if (step.action === "scroll") step.action = "live_scroll";
+	else if (step.action === "move") step.action = "live_move";
+	else if (step.action === "drag") step.action = "live_drag";
+
+	// 2. Focus window parameter normalization
+	if (step.action === "focus_window") {
+		step.query = step.query ?? step.target ?? step.window ?? step.app ?? step.title;
+	}
+
+	// 3. Type text parameter normalization
+	if (step.action === "live_type" || step.action === "type_text") {
+		if (step.keys === undefined && step.text !== undefined) step.keys = step.text;
+		if (step.text === undefined && step.keys !== undefined) step.text = step.keys;
+	}
+
+	// 4. Key parameter normalization
+	if (step.action === "live_key" || step.action === "press_key") {
+		if (step.keys === undefined && step.key !== undefined) step.keys = step.key;
+		if (step.key === undefined && step.keys !== undefined) step.key = step.keys;
+	}
+
+	// 5. Fast mode & verification
+	if (batchFast) {
+		if (step.fast === undefined) step.fast = true;
+		if (step.instant === undefined) step.instant = true;
+	}
+	if (step.verify === undefined) {
+		step.verify = isLast ? batchVerify : false;
+	}
+
+	return step;
+}
 type LiveImageBlock = Extract<AgentToolResult["content"][number], { type: "image" }>;
 
 interface LiveCapture {
@@ -4173,12 +4231,7 @@ export async function runSteps(
 	for (let i = 0; i < steps.length; i++) {
 		const argv = steps[i];
 		// Fast IPC socket path for Hyprland movecursor
-		if (
-			argv[0] === "hyprctl" &&
-			argv[1] === "dispatch" &&
-			argv[2] === "movecursor" &&
-			argv.length >= 5
-		) {
+		if (argv[0] === "hyprctl" && argv[1] === "dispatch" && argv[2] === "movecursor" && argv.length >= 5) {
 			const x = Number(argv[3]);
 			const y = Number(argv[4]);
 			if (Number.isFinite(x) && Number.isFinite(y)) {
@@ -4696,7 +4749,8 @@ async function executeLiveAction(
 			action === "scroll" ||
 			action === "paste" ||
 			action === "clipboard_paste" ||
-			((action === "type_text" || action === "live_type" || action === "type") && (params.x !== undefined || params.target !== undefined)) ||
+			((action === "type_text" || action === "live_type" || action === "type") &&
+				(params.x !== undefined || params.target !== undefined)) ||
 			action === "mouse_down" ||
 			action === "mouse_up" ||
 			action === "mouse_move" ||
@@ -4737,7 +4791,9 @@ async function executeLiveAction(
 		!params.target &&
 		!params.steps
 	) {
-		const cur = await detectPlatformDriver().capture.cursorPos().catch(() => null);
+		const cur = await detectPlatformDriver()
+			.capture.cursorPos()
+			.catch(() => null);
 		if (cur && lastInputFrame) {
 			const f = physicalToFrame(cur, lastInputFrame);
 			params.x = f.x;
@@ -4751,7 +4807,9 @@ async function executeLiveAction(
 		params.x !== undefined &&
 		params.y !== undefined
 	) {
-		const cur = await detectPlatformDriver().capture.cursorPos().catch(() => null);
+		const cur = await detectPlatformDriver()
+			.capture.cursorPos()
+			.catch(() => null);
 		if (cur && lastInputFrame) {
 			const f = physicalToFrame(cur, lastInputFrame);
 			params.x2 = params.x;
@@ -4771,8 +4829,7 @@ async function executeLiveAction(
 			action === "scroll_at" ||
 			action === "click";
 		const isNormalized =
-			(params.coordinate_system === "normalized_1000" ||
-				(params.coordinate_system === undefined && isAgyAction)) &&
+			(params.coordinate_system === "normalized_1000" || (params.coordinate_system === undefined && isAgyAction)) &&
 			(params.x === undefined || params.x <= 1000) &&
 			(params.y === undefined || params.y <= 1000) &&
 			(params.x2 === undefined || params.x2 <= 1000) &&
@@ -4834,7 +4891,8 @@ async function executeLiveAction(
 		params.count = 3;
 	} else if (action === "left_click_drag") action = "live_drag";
 	else if (action === "type_text" || action === "type") action = "live_type";
-	else if (action === "press_key" || action === "press" || action === "key" || action === "hotkey") action = "live_key";
+	else if (action === "press_key" || action === "press" || action === "key" || action === "hotkey")
+		action = "live_key";
 	else if (action === "drag_and_drop_at" || action === "drag") action = "live_drag";
 	else if (action === "scroll_at" || action === "scroll") action = "live_scroll";
 	else if (action === "paste" || action === "clipboard_paste") action = "live_paste";
@@ -5645,9 +5703,7 @@ async function executeLiveAction(
 			}
 			const code = button === "right" ? YDO_RIGHT : button === "middle" ? YDO_MIDDLE : YDO_LEFT;
 			const seq =
-				backend === "ydotool"
-					? [ydoClickButton(code, count, 15)]
-					: [xdoClick(phys.x, phys.y, button, count)];
+				backend === "ydotool" ? [ydoClickButton(code, count, 15)] : [xdoClick(phys.x, phys.y, button, count)];
 			return runSteps(seq, 0, win.address);
 		};
 		// ---- Multi-click batch (live_click with `steps`) ------------------
@@ -5712,7 +5768,9 @@ async function executeLiveAction(
 			} else if (hyprAim) {
 				const focusError = await assertInputFocus(win.address);
 				if (focusError) return errObserve(action, focusError);
-				const from = await detectPlatformDriver().capture.cursorPos().catch(() => null);
+				const from = await detectPlatformDriver()
+					.capture.cursorPos()
+					.catch(() => null);
 				if (from && Math.hypot(logical.x - from.x, logical.y - from.y) > 20) {
 					const pts = liveAimGlide(from, logical);
 					const gapMs = params.pace === "deliberate" ? 20 : params.pace === "natural" ? 12 : 8;
@@ -5855,56 +5913,66 @@ async function executeLiveAction(
 				}
 			}
 
+			const paramsRecord = params as unknown as Record<string, unknown>;
+			const isFast = Boolean(paramsRecord.fast) || Boolean(paramsRecord.instant) || paramsRecord.speed === "fast";
+
 			// Smooth, visible glide to target so the user sees the pointer move and land
 			if (hyprAim) {
-				const from = await readCursor();
-				if (from && Math.hypot(logical.x - from.x, logical.y - from.y) > 20) {
-					const pts = liveAimGlide(from, logical);
-					const hops = pts.map(p => ({ x: p.x, y: p.y, gapMs: 8 }));
-					await hyprGlidePaced(hops, { timeoutMs: 1000 });
-				} else {
+				if (isFast) {
 					await hyprFastMoveCursor(logical.x, logical.y);
+				} else {
+					const from = await readCursor();
+					if (from && Math.hypot(logical.x - from.x, logical.y - from.y) > 20) {
+						const pts = liveAimGlide(from, logical);
+						const hops = pts.map(p => ({ x: p.x, y: p.y, gapMs: 8 }));
+						await hyprGlidePaced(hops, { timeoutMs: 1000 });
+					} else {
+						await hyprFastMoveCursor(logical.x, logical.y);
+					}
 				}
 			}
 
 			let pre: { read: { x: number; y: number } | null; corrections: number } | null = null;
-			try {
-				pre = await convergeCursorLanding(logical, {
-					read: readCursor,
-					move: async p => {
-						if (hyprAim) {
-							const ok = await hyprFastMoveCursor(p.x, p.y);
-							if (ok) return;
-						}
-						let cmd: string[];
-						if (hyprAim) {
-							cmd = hyprMoveCursor(p.x, p.y);
-						} else if (backend === "ydotool") {
-							cmd = ydoMove(p.x, p.y);
-						} else if (backend === "cliclick") {
-							cmd = cliclickMove(p.x, p.y);
-						} else if (backend === "osascript") {
-							cmd = osascriptMove(p.x, p.y);
-						} else if (backend === "powershell") {
-							cmd = powershellMove(p.x, p.y);
-						} else {
-							cmd = xdoMove(p.x, p.y);
-						}
-						await runCmd(cmd[0]!, cmd.slice(1), { timeout: 8000 });
-					},
-				});
-			} catch {
-				// reads unsupported — verify frame still covers us
+			if (!isFast) {
+				try {
+					pre = await convergeCursorLanding(logical, {
+						read: readCursor,
+						move: async p => {
+							if (hyprAim) {
+								const ok = await hyprFastMoveCursor(p.x, p.y);
+								if (ok) return;
+							}
+							let cmd: string[];
+							if (hyprAim) {
+								cmd = hyprMoveCursor(p.x, p.y);
+							} else if (backend === "ydotool") {
+								cmd = ydoMove(p.x, p.y);
+							} else if (backend === "cliclick") {
+								cmd = cliclickMove(p.x, p.y);
+							} else if (backend === "osascript") {
+								cmd = osascriptMove(p.x, p.y);
+							} else if (backend === "powershell") {
+								cmd = powershellMove(p.x, p.y);
+							} else {
+								cmd = xdoMove(p.x, p.y);
+							}
+							await runCmd(cmd[0]!, cmd.slice(1), { timeout: 8000 });
+						},
+					});
+				} catch {
+					// reads unsupported — verify frame still covers us
+				}
 			}
 			// When cursor landing already converged onto target, execute the click button press directly!
 			// Avoids re-executing historical aimSteps which rewinds cursor back to the start!
 			let steps: string[][];
 			if (backend === "ydotool") {
-				steps = pre?.read
-					? [ydoClickButton(code, count, 15)]
-					: aim
-						? [...aimSteps, ydoClickButton(code, count, 15)]
-						: [ydoMove(pt.x, pt.y), ydoClickButton(code, count, 15)];
+				steps =
+					pre?.read || (isFast && hyprAim)
+						? [ydoClickButton(code, count, 15)]
+						: aim
+							? [...aimSteps, ydoClickButton(code, count, 15)]
+							: [ydoMove(pt.x, pt.y), ydoClickButton(code, count, 15)];
 			} else if (backend === "cliclick") {
 				steps = [cliclickClick(pt.x, pt.y, button, count)];
 			} else if (backend === "osascript") {
@@ -5962,14 +6030,17 @@ async function executeLiveAction(
 							// skip
 						}
 						const endNote = cursorVerifyNote(endLogical, readEnd);
-						return withVerify(`Dragged frame (${params.x},${params.y}) → (${params.x2},${params.y2}).${endNote}`, {
-							drag: {
-								expectedEnd: endLogical,
-								readEnd,
-								beforeFrame: before && !("error" in before) ? before.frame : null,
-								beforeCaptureError: before && "error" in before ? before.error : undefined,
+						return withVerify(
+							`Dragged frame (${params.x},${params.y}) → (${params.x2},${params.y2}).${endNote}`,
+							{
+								drag: {
+									expectedEnd: endLogical,
+									readEnd,
+									beforeFrame: before && !("error" in before) ? before.frame : null,
+									beforeCaptureError: before && "error" in before ? before.error : undefined,
+								},
 							},
-						});
+						);
 					} catch (err) {
 						return errObserve(action, String(err));
 					}
@@ -5977,9 +6048,7 @@ async function executeLiveAction(
 			}
 			if (params.click_first) {
 				const clickSeq =
-					backend === "ydotool"
-						? [ydoClickButton(YDO_LEFT, 1, 15)]
-						: [xdoClick(pt.x, pt.y, "left", 1)];
+					backend === "ydotool" ? [ydoClickButton(YDO_LEFT, 1, 15)] : [xdoClick(pt.x, pt.y, "left", 1)];
 				await runSteps(clickSeq, 40, win.address);
 			}
 			if (backend === "cliclick") {
@@ -6089,7 +6158,14 @@ async function executeLiveAction(
 					await runCmd("hyprctl", ["dispatch", "movecursor", `${Math.round(logical.x)} ${Math.round(logical.y)}`]);
 				}
 			} else if (backend === "ydotool") {
-				await runCmd("ydotool", ["mousemove", "--absolute", "-x", String(Math.round(pt.x)), "-y", String(Math.round(pt.y))]);
+				await runCmd("ydotool", [
+					"mousemove",
+					"--absolute",
+					"-x",
+					String(Math.round(pt.x)),
+					"-y",
+					String(Math.round(pt.y)),
+				]);
 			} else if (backend === "cliclick") {
 				await runCmd("cliclick", [`m:${Math.round(pt.x)},${Math.round(pt.y)}`]);
 			} else if (backend === "osascript") {
@@ -6126,15 +6202,14 @@ async function executeLiveAction(
 			if (backend === "wlroots-bridge" || backend === "native-bridge") {
 				const bridge = resolveDesktopBridge();
 				if (bridge) {
-					const pos = (await detectPlatformDriver().capture.cursorPos().catch(() => null)) ?? { x: 500, y: 500 };
+					const pos = (await detectPlatformDriver()
+						.capture.cursorPos()
+						.catch(() => null)) ?? { x: 500, y: 500 };
 					await runBridgeJson(bridge, bridgePointerClickArgs(pos.x, pos.y, "left", 1)).catch(() => {});
 					focusedFirst = true;
 				}
 			} else {
-				const clickSeq =
-					backend === "ydotool"
-						? [ydoClickButton(YDO_LEFT, 1, 15)]
-						: [["xdotool", "click", "1"]];
+				const clickSeq = backend === "ydotool" ? [ydoClickButton(YDO_LEFT, 1, 15)] : [["xdotool", "click", "1"]];
 				await runSteps(clickSeq, 50, win.address);
 				focusedFirst = true;
 			}
@@ -6220,7 +6295,14 @@ async function executeLiveAction(
 					await runCmd("hyprctl", ["dispatch", "movecursor", `${Math.round(logical.x)} ${Math.round(logical.y)}`]);
 				}
 			} else if (backend === "ydotool") {
-				await runCmd("ydotool", ["mousemove", "--absolute", "-x", String(Math.round(pt.x)), "-y", String(Math.round(pt.y))]);
+				await runCmd("ydotool", [
+					"mousemove",
+					"--absolute",
+					"-x",
+					String(Math.round(pt.x)),
+					"-y",
+					String(Math.round(pt.y)),
+				]);
 			} else if (backend === "cliclick") {
 				await runCmd("cliclick", [`m:${Math.round(pt.x)},${Math.round(pt.y)}`]);
 			} else if (backend === "osascript") {
@@ -6263,13 +6345,17 @@ async function executeLiveAction(
 			const bridge = resolveDesktopBridge();
 			if (bridge) {
 				const outScale = await detectOutputScale();
-				const curPos = (await detectPlatformDriver().capture.cursorPos().catch(() => null)) ?? { x: 500, y: 500 };
-				const scrollX = params.x !== undefined && params.y !== undefined && lastInputFrame
-					? physicalToLogical(frameToPhysical(lastInputFrame, params.x, params.y).x, 0, outScale).x
-					: curPos.x;
-				const scrollY = params.x !== undefined && params.y !== undefined && lastInputFrame
-					? physicalToLogical(0, frameToPhysical(lastInputFrame, params.x, params.y).y, outScale).y
-					: curPos.y;
+				const curPos = (await detectPlatformDriver()
+					.capture.cursorPos()
+					.catch(() => null)) ?? { x: 500, y: 500 };
+				const scrollX =
+					params.x !== undefined && params.y !== undefined && lastInputFrame
+						? physicalToLogical(frameToPhysical(lastInputFrame, params.x, params.y).x, 0, outScale).x
+						: curPos.x;
+				const scrollY =
+					params.x !== undefined && params.y !== undefined && lastInputFrame
+						? physicalToLogical(0, frameToPhysical(lastInputFrame, params.x, params.y).y, outScale).y
+						: curPos.y;
 				const dx = dir === "left" ? -x11Plan.steps * 15 : dir === "right" ? x11Plan.steps * 15 : 0;
 				const dy = dir === "up" ? -x11Plan.steps * 15 : dir === "down" ? x11Plan.steps * 15 : 0;
 				try {
@@ -6314,7 +6400,11 @@ async function executeLiveAction(
 			const script = `ObjC.import("CoreGraphics");
 var event = $.CGEventCreateScrollWheelEvent2(null, 1, 1, ${delta}, 0);
 $.CGEventPost($.kCGHIDEventTap, event);`;
-			const fail = await runSteps([["osascript", "-l", "JavaScript", "-e", script]], x11Plan.intervalMs, win.address);
+			const fail = await runSteps(
+				[["osascript", "-l", "JavaScript", "-e", script]],
+				x11Plan.intervalMs,
+				win.address,
+			);
 			if (fail) return errObserve(action, fail);
 			liveAuthorizedKinds.add(action);
 			return withVerify(
@@ -6450,7 +6540,14 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 					await runCmd("hyprctl", ["dispatch", "movecursor", `${Math.round(logical.x)} ${Math.round(logical.y)}`]);
 				}
 			} else if (backend === "ydotool") {
-				await runCmd("ydotool", ["mousemove", "--absolute", "-x", String(Math.round(pt.x)), "-y", String(Math.round(pt.y))]);
+				await runCmd("ydotool", [
+					"mousemove",
+					"--absolute",
+					"-x",
+					String(Math.round(pt.x)),
+					"-y",
+					String(Math.round(pt.y)),
+				]);
 			} else if (backend === "cliclick") {
 				await runCmd("cliclick", [`m:${Math.round(pt.x)},${Math.round(pt.y)}`]);
 			} else if (backend === "osascript") {
@@ -6504,7 +6601,14 @@ Add-Type -MemberDefinition $sig -Name MouseDown -Namespace Win32API
 					await runCmd("hyprctl", ["dispatch", "movecursor", `${Math.round(logical.x)} ${Math.round(logical.y)}`]);
 				}
 			} else if (backend === "ydotool") {
-				await runCmd("ydotool", ["mousemove", "--absolute", "-x", String(Math.round(pt.x)), "-y", String(Math.round(pt.y))]);
+				await runCmd("ydotool", [
+					"mousemove",
+					"--absolute",
+					"-x",
+					String(Math.round(pt.x)),
+					"-y",
+					String(Math.round(pt.y)),
+				]);
 			} else if (backend === "cliclick") {
 				await runCmd("cliclick", [`m:${Math.round(pt.x)},${Math.round(pt.y)}`]);
 			} else if (backend === "osascript") {
@@ -6691,27 +6795,54 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			case "right_click_at":
 			case "left_click_drag":
 				return executeLiveAction(params.action, params, this.session, signal, onUpdate);
+			case "run":
 			case "batch": {
-				const steps = ((params as any).actions ?? []) as any[];
-				const completed: any[] = [];
-				for (let i = 0; i < steps.length; i++) {
-					const step = steps[i];
-					if (step.action === "wait") {
-						await new Promise(r => setTimeout(r, step.wait_ms ?? 50));
-						completed.push(step);
+				const paramsRecord = params as unknown as Record<string, unknown>;
+				const rawActions = (paramsRecord.actions ?? paramsRecord.steps) as unknown;
+				const rawSteps = Array.isArray(rawActions) ? (rawActions as Record<string, unknown>[]) : [];
+				const batchFast = paramsRecord.fast !== false;
+				const batchVerify = paramsRecord.verify === true;
+
+				const completed: Record<string, unknown>[] = [];
+				for (let i = 0; i < rawSteps.length; i++) {
+					const rawStep = rawSteps[i];
+					if (!rawStep || typeof rawStep !== "object") continue;
+
+					if (rawStep.action === "wait") {
+						const waitMs = typeof rawStep.wait_ms === "number" ? rawStep.wait_ms : 50;
+						const { promise, resolve } = Promise.withResolvers<void>();
+						setTimeout(resolve, waitMs);
+						await promise;
+						completed.push(rawStep);
 						continue;
 					}
-					const stepResult = await this.execute(`${_id}-step-${i}`, step, signal, onUpdate);
+
+					const isLast = i === rawSteps.length - 1;
+					const step = normalizeBatchStep(rawStep, isLast, batchFast, batchVerify);
+
+					if ((step.action === "type_text" || step.action === "live_type") && !step.text && !step.keys) {
+						completed.push(step as unknown as Record<string, unknown>);
+						continue;
+					}
+
+					const stepResult = await this.execute(
+						`${_id}-step-${i}`,
+						step as unknown as DesktopControlParams,
+						signal,
+						onUpdate,
+					);
 					if (!stepResult || (stepResult.details?.error && stepResult.details.error !== "none")) {
 						const errDetail = stepResult?.details?.error ?? "execution_failed";
 						const firstContent = stepResult?.content?.[0];
 						const errText =
-							(firstContent && "text" in firstContent ? (firstContent as any).text : undefined) || String(errDetail);
+							(firstContent && "text" in firstContent && typeof firstContent.text === "string"
+								? firstContent.text
+								: undefined) || String(errDetail);
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Batch failed at step ${i + 1} (${step.action}): ${errText}`,
+									text: `Batch failed at step ${i + 1} (${String(step.action)}): ${errText}`,
 								},
 							],
 							details: {
@@ -6719,28 +6850,54 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 								failedStepIndex: i,
 								failedStep: step,
 								stepsCompleted: completed.length,
-								stepsTotal: steps.length,
+								stepsTotal: rawSteps.length,
 								error: errDetail,
 							},
 						};
 					}
 					completed.push(step);
 				}
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Batch execution succeeded: ${completed.length}/${steps.length} steps completed.`,
-						},
-					],
-					details: {
-						success: true,
-						batch: {
-							ok: true,
-							stepsCompleted: completed.length,
-							stepsTotal: steps.length,
-						},
+
+				const resultDetails: Record<string, unknown> = {
+					success: true,
+					batch: {
+						ok: true,
+						stepsCompleted: completed.length,
+						stepsTotal: rawSteps.length,
 					},
+				};
+
+				const contentBlocks: Array<
+					{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+				> = [
+					{
+						type: "text",
+						text: `Batch execution succeeded: ${completed.length}/${rawSteps.length} steps completed.`,
+					},
+				];
+
+				if (batchVerify) {
+					const finalFrame = await captureLiveFrame("Post-batch verification glance").catch(() => null);
+					if (finalFrame && !("error" in finalFrame) && finalFrame.framePath) {
+						resultDetails.verifyFrame = finalFrame.framePath;
+						if (finalFrame.framePath.endsWith(".png")) {
+							try {
+								const buf = await fs.promises.readFile(finalFrame.framePath);
+								contentBlocks.push({
+									type: "image",
+									data: buf.toString("base64"),
+									mimeType: "image/png",
+								});
+							} catch {
+								// skip image attach
+							}
+						}
+					}
+				}
+
+				return {
+					content: contentBlocks,
+					details: resultDetails,
 				};
 			}
 			case "list_windows":
@@ -6777,7 +6934,13 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			}
 
 			case "focus_window": {
-				const target = params.app ?? params.query;
+				const paramsObj = params as unknown as Record<string, unknown>;
+				const target =
+					params.app ??
+					params.query ??
+					(typeof paramsObj.target === "string" ? paramsObj.target : undefined) ??
+					(typeof paramsObj.window === "string" ? paramsObj.window : undefined) ??
+					(typeof paramsObj.title === "string" ? paramsObj.title : undefined);
 				if (!target) {
 					return {
 						content: [
@@ -7716,12 +7879,11 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					content: [
 						{
 							type: "text",
-							text:
-								success
-									? text
-										? `Clipboard content:\n${text}`
-										: "(clipboard is empty)"
-									: `Failed to get clipboard: ${res.stderr}`,
+							text: success
+								? text
+									? `Clipboard content:\n${text}`
+									: "(clipboard is empty)"
+								: `Failed to get clipboard: ${res.stderr}`,
 						},
 					],
 					details: { text, success, error: !success ? res.stderr : undefined },
@@ -8098,9 +8260,11 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					resolved.map(async (v, i) => {
 						// Fast zero-disk in-memory capture
 						if (eyeDriver.capture.captureBuffer) {
-							const capRes = await eyeDriver.capture
-								.captureBuffer(v.geometry)
-								.catch((e: unknown) => ({ code: 1, buffer: undefined as Buffer | undefined, stderr: String(e) }));
+							const capRes = await eyeDriver.capture.captureBuffer(v.geometry).catch((e: unknown) => ({
+								code: 1,
+								buffer: undefined as Buffer | undefined,
+								stderr: String(e),
+							}));
 							if (capRes.code === 0 && capRes.buffer) {
 								const rawBuffer = capRes.buffer;
 								const rawDims = probePngDimensions(rawBuffer);
@@ -8116,13 +8280,10 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 								let frame: InputFrame | null = null;
 								try {
 									if (rawDims && finalDims) {
-										frame = await rememberFrame(
-											v.window,
-											v.geometry,
-											"",
-											"",
-											{ raw: rawDims, scaled: finalDims },
-										);
+										frame = await rememberFrame(v.window, v.geometry, "", "", {
+											raw: rawDims,
+											scaled: finalDims,
+										});
 									}
 								} catch {}
 								return {
@@ -8245,8 +8406,10 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							const hasBuf = "buffer" in c && Buffer.isBuffer(c.buffer);
 							if (wantOcr && (hasBuf || c.finalPath)) {
 								const ocrTarget = hasBuf
-									? (c.buffer || c.rawBuffer)
-									: (c.finalPath && fs.existsSync(c.finalPath) ? c.finalPath : c.rawPath);
+									? c.buffer || c.rawBuffer
+									: c.finalPath && fs.existsSync(c.finalPath)
+										? c.finalPath
+										: c.rawPath;
 								const ocr = await ocrFrame(ocrTarget!, { lang: params.ocrLang, timeoutMs: 3500 });
 								ocrText = ocr.text;
 								ocrError = ocr.error;
@@ -8263,8 +8426,12 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 									ocr.words,
 									c.frame ?? null,
 									hasBuf
-										? (ocrTarget === c.rawBuffer ? "physical" : "scaled")
-										: (ocrTarget === c.rawPath ? "physical" : "scaled"),
+										? ocrTarget === c.rawBuffer
+											? "physical"
+											: "scaled"
+										: ocrTarget === c.rawPath
+											? "physical"
+											: "scaled",
 								);
 							}
 							let base64 = "";

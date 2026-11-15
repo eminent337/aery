@@ -1,7 +1,14 @@
 Desktop screen vision and window manager tool. Takes full-screen or window-targeted screenshots with DPI scaling, lists open windows, focuses or closes applications, and manages workspaces.
 
 <instruction>
-- Actions: 'screenshot', 'live_eye', 'highlight', 'list_windows', 'focus_window',
+- Preferred interaction model:
+  1. PERCEPTION: 'live_eye' is your visual perception (screenshot + OCR + layout). Glance freely.
+  2. ACTION: 'run' (or 'batch') is your primary action runner. Instead of firing individual
+     actions across multiple LLM turns, pass an array of actions ('focus', 'click', 'type',
+     'key', 'scroll', 'wait') in ONE call. It executes at native compositor speed with zero
+     intermediate turn latency. Set 'verify: true' on the run call if you want a follow-up
+     screenshot upon completion.
+- Actions: 'run'/'batch', 'live_eye', 'screenshot', 'list_windows', 'focus_window',
   'close_window', 'switch_workspace', 'launch_app', 'cursor_pos', 'system_control'
   (subAction: volume/media/brightness/lock/web_search), plus opt-in live app control
   ('live_mode_on' then 'live_click'/'live_type'/'live_key'/'live_drag'/'live_scroll').
@@ -82,6 +89,9 @@ Desktop screen vision and window manager tool. Takes full-screen or window-targe
 </instruction>
 
 <examples>
+# Multi-action fast sequence: focus, type, key, and scroll in ONE shot
+`run {"actions":[{"action":"focus","window":"Brave"},{"action":"click","x":400,"y":300},{"action":"type","text":"portal search","press_enter":true},{"action":"scroll","direction":"down","count":3}]}`
+
 # Launch, read, click a button by its word
 `xvfb_launch {"command":"yad --title Contact --form --field Name --field Email"}`
 `xvfb_screenshot {}` → words include "Name", "Email", "Cancel"
