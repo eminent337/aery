@@ -5109,6 +5109,34 @@ async function executeLiveAction(
 		const swept = (await session?.dropLiveVerifyImages?.()) ?? 0;
 		const cap = await captureLiveFrame(lead);
 		if ("error" in cap) return okText(`${lead} (verify screenshot failed: ${cap.error})`, extra);
+
+		// Continuous scroll view update: automatically extract and register
+		// click targets from the newly visible view after scrolling so the agent
+		// has immediate access to new buttons/links without needing a screenshot.
+		let scrolledTargetsCount = 0;
+		if (action === "live_scroll" && cap.framePath && cap.frame) {
+			try {
+				const ocr = await ocrFrame(cap.framePath, {});
+				let words = ocr.words ?? [];
+				if (win.pid) {
+					words = await groundWindowWithAtspi(
+						words,
+						{ pid: win.pid, at: win.at, size: win.size },
+						cap.frame,
+					);
+				}
+				const newTargets = clickTargetsFromOcr(words, cap.frame, "physical");
+				if (newTargets.length > 0) {
+					rememberClickTargets(newTargets, cap.frame);
+					scrolledTargetsCount = newTargets.length;
+				}
+				if (ocr.text) {
+					rememberOcrText(ocr.text);
+				}
+			} catch {
+				// best effort
+			}
+		}
 		let insertion: Record<string, unknown> | undefined;
 		if (expectedInsertion !== undefined) {
 			const normalize = (value: string) => value.replace(/\s+/g, " ").trim().toLocaleLowerCase();
@@ -5263,8 +5291,14 @@ async function executeLiveAction(
 			settleChanges,
 			verifyMs: Date.now() - verifyStartedAt,
 		};
+		const targetNotice =
+			scrolledTargetsCount > 0
+				? ` — live view updated with ${scrolledTargetsCount} click targets registered. No need to take a screenshot; click targets are active.`
+				: attached
+					? " — verify frame attached for the model."
+					: " (verify frame could not be attached; verify:false to skip)";
 		return okText(
-			`${lead}${attached ? " — verify frame attached for the model." : " (verify frame could not be attached; verify:false to skip)"}`,
+			`${lead}${targetNotice}`,
 			{
 				success: true,
 				frame: cap.frame,
