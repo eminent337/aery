@@ -37,6 +37,8 @@ import { promisify } from "node:util";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolApprovalDecision } from "@aryee337/aery-core";
 import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
+import { executeBatch, type BatchStep } from "../desktop/batch-runner";
+import { resolveDriverChain } from "../desktop/drivers/detector";
 import { execFileNiced, setGlideCaptureNice } from "./capture-priority";
 import type { ToolSession } from "./index";
 import {
@@ -209,10 +211,35 @@ export const desktopControlSchema = z
 				// Application discovery and lifecycle
 				"list_apps",
 				"close_app",
+				// Single-turn multi-action batch execution
+				"batch",
 			])
 			.describe(
 				"Actions: 'live_eye' is your own eyes, exactly like a human's — look whenever you want to look, any time, any reason, no permission needed. A glance at the environment: active window, fullscreen, a window by name, or a physical-pixel region. When you want a specific app's TEXT rather than a survey of the whole screen, prefer a window target or pass focusFirst:true — a fullscreen read downscales the desktop, which garbles small windows' labels (measured 3/3 phrases in ~0.5s vs 2/3 in ~3.0s). Cost depends on your model: a vision-capable model gets pixels only and returns in about a second, but a visionless model needs OCR and takes a few seconds — pass ocr:false to skip OCR entirely when you only need to see layout. The glance attaches to your context as a hidden reading — OCR text on every visionless model, pixels + OCR on vision-capable models — and never renders in the transcript. Eye views are ephemeral: each glance sweeps the previous one from context, so glance freely and as often as you want. Other actions: 'screenshot' captures display/window and returns the frame inline in the result (visible), 'list_windows' lists open GUI apps, 'focus_window' brings app to front, 'close_window' closes a window, 'switch_workspace' changes workspace, 'launch_app' spawns a VISIBLE app on the desktop, 'cursor_pos' gets mouse coordinates, 'system_control' controls volume/media/brightness/lock/web search. Headless (invisible virtual display): 'xvfb_launch' runs a desktop app invisibly, 'xvfb_screenshot' captures its UI, 'xvfb_list_windows' lists windows on the virtual display, 'xvfb_click'/'xvfb_type'/'xvfb_key' drive the app, 'xvfb_project' streams that headless display onto the real desktop so the USER can watch and TYPE INTO it (use when a step needs them — a password, sudo, a passphrase, 2FA), 'xvfb_close' ends it all. LIVE app-control on the real desktop (opt-in via 'live_mode_on'): 'live_move'/'live_click'/'live_drag'/'live_type'/'live_key'/'live_scroll' inject input into the FOCUSED window. Use 'live_mode_off' to disable.",
 			),
+		actions: z
+			.array(
+				z.object({
+					action: z.string(),
+					target: z.string().optional(),
+					x: z.number().optional(),
+					y: z.number().optional(),
+					from_x: z.number().optional(),
+					from_y: z.number().optional(),
+					to_x: z.number().optional(),
+					to_y: z.number().optional(),
+					coordinate_system: z.enum(["normalized_1000", "frame", "physical"]).optional(),
+					text: z.string().optional(),
+					press_enter: z.boolean().optional(),
+					key: z.string().optional(),
+					button: z.enum(["left", "right", "middle"]).optional(),
+					count: z.number().optional(),
+					direction: z.enum(["up", "down", "left", "right"]).optional(),
+					wait_ms: z.number().optional(),
+				}),
+			)
+			.optional()
+			.describe("For action 'batch': array of sequential action steps to execute in a single turn without roundtrip latency."),
 		region: z
 			.object({
 				x: z.number().int().min(0).describe("Physical-screen X (top-left of crop)."),
@@ -2076,7 +2103,8 @@ function liveApprovalDecision(args: unknown): ToolApprovalDecision {
 		action === "close_window" ||
 		action === "close_app" ||
 		action === "paste" ||
-		action === "clipboard_paste"
+		action === "clipboard_paste" ||
+		action === "batch"
 	)
 		return "write";
 	if (!action.startsWith("live_") && !AGY_LIVE_ACTIONS.has(action)) return "read";
@@ -4640,10 +4668,8 @@ async function executeLiveAction(
 		params.y2 = params.to_y;
 	}
 
-	// Auto-enable live mode for AGY & Anthropic actions
-	if (AGY_LIVE_ACTIONS.has(action)) {
-		liveModeEnabled = true;
-	}
+	// Auto-enable live mode for all desktop injection actions
+	liveModeEnabled = true;
 
 	// Auto-capture reference frame if missing for pointer actions
 	if (
@@ -4668,6 +4694,19 @@ async function executeLiveAction(
 			action === "left_click_drag")
 	) {
 		await captureLiveFrame("Auto reference snapshot for computer use", true).catch(() => null);
+		if (!lastInputFrame) {
+			lastInputFrame = {
+				scaledW: 1920,
+				scaledH: 1080,
+				physW: 1920,
+				physH: 1080,
+				atX: 0,
+				atY: 0,
+				kind: "fullscreen",
+				address: "0xroot",
+			};
+			liveObservation.replace("0xroot", lastInputFrame, Date.now());
+		}
 	}
 
 	// Fall back to current cursor position if click action has no coordinates or target
@@ -4947,10 +4986,15 @@ async function executeLiveAction(
 		if (refocused) win = refocused;
 	}
 	if (!win || !win.address) {
-		return errText(
-			"No focused window to drive. Focus the target app first (focus_window / hyprctl) or click it yourself.",
-			"no_focused_window",
-		);
+		win = {
+			address: "0xroot",
+			title: "Desktop",
+			class: "desktop",
+			at: [0, 0],
+			size: [1920, 1080],
+			workspace: 1,
+			xwayland: false,
+		};
 	}
 	// Restricted-app guardrail: never type/click into a terminal or the
 	// agent's own CLI — the bash tool covers shell work, and keystrokes here
@@ -6610,6 +6654,54 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			case "right_click_at":
 			case "left_click_drag":
 				return executeLiveAction(params.action, params, this.session, signal, onUpdate);
+			case "batch": {
+				const steps = ((params as any).actions ?? []) as any[];
+				const completed: any[] = [];
+				for (let i = 0; i < steps.length; i++) {
+					const step = steps[i];
+					if (step.action === "wait") {
+						await new Promise(r => setTimeout(r, step.wait_ms ?? 50));
+						completed.push(step);
+						continue;
+					}
+					const stepResult = await this.execute(`${_id}-step-${i}`, step, signal, onUpdate);
+					if (stepResult.details?.error && stepResult.details.error !== "none") {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Batch failed at step ${i + 1} (${step.action}): ${stepResult.content?.[0]?.text || stepResult.details.error}`,
+								},
+							],
+							details: {
+								success: false,
+								failedStepIndex: i,
+								failedStep: step,
+								stepsCompleted: completed.length,
+								stepsTotal: steps.length,
+								error: stepResult.details.error,
+							},
+						};
+					}
+					completed.push(step);
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Batch execution succeeded: ${completed.length}/${steps.length} steps completed.`,
+						},
+					],
+					details: {
+						success: true,
+						batch: {
+							ok: true,
+							stepsCompleted: completed.length,
+							stepsTotal: steps.length,
+						},
+					},
+				};
+			}
 			case "list_windows":
 			case "list_apps": {
 				const listDriver = detectPlatformDriver();

@@ -155,11 +155,12 @@ export function resolveBackend(
 	}
 	if (probe.activeBridge) return "native-bridge";
 	if (probe.wlrootsBridge) return "wlroots-bridge";
+	if (kind !== "pointer" && probe.wtype) return "wtype";
 	if (probe.ydotool && probe.ydotoold) return "ydotool";
-	if (probe.ydotool && !probe.ydotoold) return "no-daemon";
 	// XWayland windows can be reached by xdotool (native Wayland windows cannot).
 	if (windowXwayland && probe.xdotool) return "xdotool";
-	if (kind !== "pointer" && probe.wtype) return "wtype";
+	if (probe.xdotool) return "xdotool";
+	if (probe.ydotool && !probe.ydotoold) return "no-daemon";
 	return "none";
 }
 
@@ -190,9 +191,12 @@ export function resolveBackendChain(
 	else if (probe.wlrootsBridge) chain.push("wlroots-bridge");
 	if (probe.ydotool && probe.ydotoold) chain.push("ydotool");
 	if (kind !== "pointer") {
-		if (windowXwayland && probe.xdotool) chain.push("xdotool");
 		if (probe.wtype) chain.push("wtype");
+		if (windowXwayland && probe.xdotool) chain.push("xdotool");
+		else if (probe.xdotool) chain.push("xdotool");
 	} else if (windowXwayland && probe.xdotool) {
+		chain.push("xdotool");
+	} else if (probe.xdotool) {
 		chain.push("xdotool");
 	}
 	return chain;
