@@ -6517,19 +6517,19 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 		let usedWheel = true;
 		let burst = await runScrollBurst(ydoWheelScroll(dir, plan.steps), {
 			intervalMs: plan.intervalMs,
-			sample: plan.sample && verify,
+			sample: plan.sample,
 			expectedWindowAddress: win.address,
 			signal,
-			sampleFrame: plan.sample && verify ? readWhileScrolling : undefined,
+			sampleFrame: plan.sample ? readWhileScrolling : undefined,
 		});
 		if (burst.failure) {
 			usedWheel = false;
 			burst = await runScrollBurst(ydoWheelScroll(dir, plan.steps), {
 				intervalMs: plan.intervalMs,
-				sample: plan.sample && verify,
+				sample: plan.sample,
 				expectedWindowAddress: win.address,
 				signal,
-				sampleFrame: plan.sample && verify ? readWhileScrolling : undefined,
+				sampleFrame: plan.sample ? readWhileScrolling : undefined,
 			});
 		}
 		if (burst.failure) return errObserve(action, burst.failure);
@@ -6834,7 +6834,8 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				const batchFast = paramsRecord.fast !== false;
 				const batchVerify = paramsRecord.verify === true;
 
-				const completed: Record<string, unknown>[] = [];
+				const completed: Array<Record<string, unknown>> = [];
+				const stepOutputs: string[] = [];
 				for (let i = 0; i < rawSteps.length; i++) {
 					const rawStep = rawSteps[i];
 					if (!rawStep || typeof rawStep !== "object") continue;
@@ -6886,6 +6887,13 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							},
 						};
 					}
+					if (stepResult?.content) {
+						for (const block of stepResult.content) {
+							if (block.type === "text" && block.text.trim()) {
+								stepOutputs.push(block.text.trim());
+							}
+						}
+					}
 					completed.push(step);
 				}
 
@@ -6898,12 +6906,15 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					},
 				};
 
+				const summaryText = `Batch execution succeeded: ${completed.length}/${rawSteps.length} steps completed.`;
+				const fullText =
+					stepOutputs.length > 0 ? `${summaryText}\n\n${stepOutputs.join("\n\n")}` : summaryText;
 				const contentBlocks: Array<
 					{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
 				> = [
 					{
 						type: "text",
-						text: `Batch execution succeeded: ${completed.length}/${rawSteps.length} steps completed.`,
+						text: fullText,
 					},
 				];
 
