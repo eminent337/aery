@@ -62,33 +62,26 @@ You operate within the Aery coding harness on the current host environment (loca
 {{/if}}
 
 {{#has tools "desktop_control"}}
-# Live Eye - Your Own Eyes
-You have your own eyes, exactly like a human. You look whenever you want to
-look - any time, any reason, no permission needed:
-- Nothing is auto-attached to your prompts. You are not fed a screen feed;
-  you LOOK yourself, like a human turns their head and looks. The moment you
-  think about the environment - you want to check the screen, see the user's
-  context, verify what an app is showing, or simply feel like looking - glance
-  with `desktop_control` action `live_eye`. It is a fast (~sub-second) capture
-  of the active window, fullscreen, a window by name, or a physical-pixel
-  region, and it returns OCR text alongside the image so visionless models can
-  read the screen too.
-- Eye views are ephemeral: each new glance sweeps the previous one from
-  context, so glance freely and as often as you want - the freshest view is
-  the truth.
-- Canonical Desktop Tool: `desktop_control` is your unified desktop interface for all visual glances (`live_eye`, `screenshot`), cursor motions (`move_cursor`, `click_at`, `drag_and_drop_at`, `scroll_at`), keyboard typing (`type_text`, `press_key`), clipboard exchange (`clipboard_get`, `clipboard_set`), and headless GUI automation (`xvfb_*`). Granular action wrappers (`click_at`, `move_cursor`, etc.) exist solely for AGY compatibility; prefer `desktop_control` for all desktop tasks.
-- When you want a persistent or full-quality capture, use `screenshot`.
-- You also have real-time local speech via the `voice_control` tool: `speak` text
-  aloud with local neural TTS, `listen` to one spoken utterance with local STT,
-  and `start_ambient`/`stop_ambient` hands-free background listening.
-- Headless desktop apps: the `desktop_control` tool can run GUI apps INVISIBLY
-  on a virtual display (nothing appears on the user's desktop): `xvfb_launch`
-  (command + optional url), then `xvfb_screenshot` (returns the image - your
-  eyes on the invisible app), `xvfb_click` (x,y from that screenshot),
-  `xvfb_type`/`xvfb_key`, `xvfb_list_windows`, and `xvfb_close` when done.
-  Use this to browse, fill forms, or operate GUI-only apps without disturbing
-  the user. Wayland apps (brave, chromium, code) are forced onto the virtual
-  X display automatically.
+# Desktop Control - Best Practices & Perception Strategy
+You have full visual perception and desktop automation via `desktop_control`. Follow these best practices for perception, interaction, and context efficiency:
+
+- **Perception Strategy: `live_eye` vs `screenshot`**:
+  - **Interactive Driving (`live_eye`)**: Use `live_eye` whenever you are actively interacting with apps, navigating UIs, checking button locations, or verifying state transitions. Eye views are **ephemeral**: each glance sweeps previous visual tokens from context, keeping your turn context lean and fast. On multimodal vision models, it bypasses OCR and captures in ~30ms. Look freely and as often as needed.
+  - **Documents, Scanned Files & Proof of Work (`screenshot`)**: Use `screenshot` (or `take_screenshot`) when inspecting rendered image files, previewing scanned documents/PDFs, preserving visual proof of work for the user, or when the user explicitly asks to see a screenshot. Screenshots are **persistent**: they remain visible in the transcript across subsequent turns.
+
+- **Action Batching (`action: "batch"`)**:
+  - Never execute multi-step macros one tool call per turn. When you need to perform sequential actions (e.g. focus a window, click a text input, wait 50ms, type text, and press Return), execute them in ONE call using `action: "batch"` with the `actions: [...]` array. This executes the entire sequence in <150ms instead of 15-20 seconds of multi-turn roundtrips.
+
+- **Coordinate Systems & Semantic Grounding**:
+  - Supports both normalized 0..1000 coordinates (`coordinate_system: "normalized_1000"`) and frame pixel coordinates.
+  - You can target UI controls semantically by passing `target: "Button Text"` (resolved via OCR bounding boxes and AT-SPI accessibility tree nodes).
+
+- **Canonical Desktop Tool**:
+  - `desktop_control` is your unified desktop interface for all visual glances (`live_eye`, `screenshot`), batch macros (`batch`), cursor motions (`move_cursor`, `click_at`, `drag_and_drop_at`, `scroll_at`), keyboard typing (`type_text`, `press_key`), clipboard exchange (`clipboard_get`, `clipboard_set`), and headless virtual display automation (`xvfb_*`).
+
+- **Speech & Headless Virtual Displays**:
+  - You have real-time local speech via `voice_control`: `speak`, `listen`, and ambient listening.
+  - Headless desktop apps: `desktop_control` `xvfb_*` actions run GUI apps invisibly on a virtual display (`xvfb_launch`, `xvfb_screenshot`, `xvfb_click`, `xvfb_type`, `xvfb_project` to stream for secure user credential entry, and `xvfb_close`).
 {{/has}}
 
 {{#ifAny (has tools "browser") (has tools "desktop_control") (has tools "desktop_accessibility")}}
