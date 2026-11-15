@@ -4737,12 +4737,16 @@ async function executeLiveAction(
 	if (
 		!lastInputFrame &&
 		(action === "click_at" ||
+			action === "click" ||
 			action === "move_cursor" ||
+			action === "move" ||
 			action === "drag_and_drop_at" ||
+			action === "drag" ||
 			action === "scroll_at" ||
+			action === "scroll" ||
 			action === "paste" ||
 			action === "clipboard_paste" ||
-			((action === "type_text" || action === "live_type") && (params.x !== undefined || params.target !== undefined)) ||
+			((action === "type_text" || action === "live_type" || action === "type") && (params.x !== undefined || params.target !== undefined)) ||
 			action === "mouse_down" ||
 			action === "mouse_up" ||
 			action === "mouse_move" ||
