@@ -2990,6 +2990,9 @@ export function resolveClickTarget(text: string): { x: number; y: number; box: C
 	if (matches.length === 0) return null;
 	const best = matches.sort((a, b) => {
 		if (a.tier !== b.tier) return a.tier - b.tier;
+		const aSource = a.t.source === "atspi" ? 0 : 1;
+		const bSource = b.t.source === "atspi" ? 0 : 1;
+		if (aSource !== bSource) return aSource - bSource;
 		if (a.t.text.length !== b.t.text.length) return a.t.text.length - b.t.text.length;
 		return a.t.y - b.t.y || a.t.x - b.t.x;
 	})[0].t;
