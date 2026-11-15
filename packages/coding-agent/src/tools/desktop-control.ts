@@ -4147,6 +4147,7 @@ export function focusGuardRefusal(
 ): string | null {
 	if (!expectedWindowAddress) return "Refused: no expected focused-window address is available for this input batch.";
 	if (actual?.address === expectedWindowAddress) return null;
+	if (expectedWindowAddress === "0xroot" && !actual) return null;
 	const found = actual ? `"${actual.title}" (${actual.class}) @ ${actual.address}` : "no focused window";
 	return `Refused: focused window changed before input injection — expected @ ${expectedWindowAddress}, found ${found}. Re-eye or refocus the target, then retry.`;
 }
