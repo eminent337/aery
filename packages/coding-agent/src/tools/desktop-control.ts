@@ -4032,7 +4032,8 @@ export function normalizeBatchStep(
 		if (step.instant === undefined) step.instant = true;
 	}
 	if (step.verify === undefined) {
-		step.verify = isLast ? batchVerify : false;
+		// Scrolling never attaches a screenshot image — it reads text on the fly
+		step.verify = step.action === "live_scroll" ? false : isLast ? batchVerify : false;
 	}
 
 	return step;
@@ -6424,8 +6425,38 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 			const fail = await runSteps(xdoWheelScroll(dir, x11Plan.steps), x11Plan.intervalMs, win.address);
 			if (fail) return errObserve(action, fail);
 			liveAuthorizedKinds.add(action);
-			return withVerify(
-				`Wheel-scrolled ${dir} ${x11Plan.steps} notch${x11Plan.steps === 1 ? "" : "es"} at ${x11Plan.speed} cadence on XWayland window "${win.title}".`,
+			driveLoopObserve(action, true, dir, stepKey);
+
+			// Live scroll text extraction: stream text and register targets without screenshot images
+			let digest = "";
+			try {
+				const cap = await captureLiveFrame("Post-scroll reading");
+				if (!("error" in cap) && cap.framePath && cap.frame) {
+					const ocr = await ocrFrame(cap.framePath, {});
+					let words = ocr.words ?? [];
+					if (win.pid) {
+						words = await groundWindowWithAtspi(
+							words,
+							{ pid: win.pid, at: win.at, size: win.size },
+							cap.frame,
+						);
+					}
+					const newTargets = clickTargetsFromOcr(words, cap.frame, win.xwayland ? "frame" : "physical");
+					if (newTargets.length > 0) {
+						rememberClickTargets(newTargets, cap.frame);
+					}
+					if (ocr.text) {
+						rememberOcrText(ocr.text);
+						digest = ocr.text.trim();
+					}
+					fs.rm(cap.framePath, { force: true }, () => {});
+				}
+			} catch {
+				// best effort
+			}
+
+			return okText(
+				`Wheel-scrolled ${dir} ${x11Plan.steps} notch${x11Plan.steps === 1 ? "" : "es"} at ${x11Plan.speed} cadence on "${win.title}" (live text read without screenshot).${digest ? `\n\nWhat was read while scrolling:\n${digest}` : ""}`,
 				{
 					scroll: {
 						direction: dir,
@@ -6433,9 +6464,6 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 						completedSteps: x11Plan.steps,
 						speed: x11Plan.speed,
 						intervalMs: x11Plan.intervalMs,
-						samples: [],
-						beforeFrame: before && !("error" in before) ? before.frame : null,
-						beforeCaptureError: before && "error" in before ? before.error : undefined,
 					},
 				},
 			);
@@ -6510,8 +6538,9 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 		const scrollMethod = usedWheel ? "Wheel-scrolled" : "Scrolled";
 		const scrollUnit = usedWheel ? "notch" : "page step";
 		const scrollBackend = usedWheel ? "native Wayland wheel" : "native Wayland page fallback";
-		return withVerify(
-			`${scrollMethod} ${dir} ${burst.completedSteps} ${scrollUnit}${burst.completedSteps === 1 ? "" : "es"} at ${plan.speed} cadence (${scrollBackend})${scrollReadings.length ? `; read ${scrollReadings.length} mid-scroll frame${scrollReadings.length === 1 ? "" : "s"}.` : ""}${digest ? `\n\nWhat was read while scrolling:\n${digest}` : ""}`,
+		driveLoopObserve(action, true, dir, stepKey);
+		return okText(
+			`${scrollMethod} ${dir} ${burst.completedSteps} ${scrollUnit}${burst.completedSteps === 1 ? "" : "es"} at ${plan.speed} cadence (${scrollBackend}). Read ${scrollReadings.length} frames on the fly without screenshot.${digest ? `\n\nWhat was read while scrolling:\n${digest}` : ""}`,
 			{
 				scroll: {
 					direction: dir,
@@ -6521,8 +6550,6 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 					intervalMs: plan.intervalMs,
 					samples: burst.samples,
 					readings: scrollReadings,
-					beforeFrame: before && !("error" in before) ? before.frame : null,
-					beforeCaptureError: before && "error" in before ? before.error : undefined,
 				},
 			},
 		);
