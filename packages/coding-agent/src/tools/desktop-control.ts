@@ -213,6 +213,15 @@ export const desktopControlSchema = z
 				"close_app",
 				// Single-turn multi-action batch execution
 				"batch",
+				// Convenient shorthand aliases
+				"click",
+				"type",
+				"press",
+				"key",
+				"hotkey",
+				"move",
+				"scroll",
+				"drag",
 			])
 			.describe(
 				"Actions: 'live_eye' is your own eyes, exactly like a human's — look whenever you want to look, any time, any reason, no permission needed. A glance at the environment: active window, fullscreen, a window by name, or a physical-pixel region. When you want a specific app's TEXT rather than a survey of the whole screen, prefer a window target or pass focusFirst:true — a fullscreen read downscales the desktop, which garbles small windows' labels (measured 3/3 phrases in ~0.5s vs 2/3 in ~3.0s). Cost depends on your model: a vision-capable model gets pixels only and returns in about a second, but a visionless model needs OCR and takes a few seconds — pass ocr:false to skip OCR entirely when you only need to see layout. The glance attaches to your context as a hidden reading — OCR text on every visionless model, pixels + OCR on vision-capable models — and never renders in the transcript. Eye views are ephemeral: each glance sweeps the previous one from context, so glance freely and as often as you want. Other actions: 'screenshot' captures display/window and returns the frame inline in the result (visible), 'list_windows' lists open GUI apps, 'focus_window' brings app to front, 'close_window' closes a window, 'switch_workspace' changes workspace, 'launch_app' spawns a VISIBLE app on the desktop, 'cursor_pos' gets mouse coordinates, 'system_control' controls volume/media/brightness/lock/web search. Headless (invisible virtual display): 'xvfb_launch' runs a desktop app invisibly, 'xvfb_screenshot' captures its UI, 'xvfb_list_windows' lists windows on the virtual display, 'xvfb_click'/'xvfb_type'/'xvfb_key' drive the app, 'xvfb_project' streams that headless display onto the real desktop so the USER can watch and TYPE INTO it (use when a step needs them — a password, sudo, a passphrase, 2FA), 'xvfb_close' ends it all. LIVE app-control on the real desktop (opt-in via 'live_mode_on'): 'live_move'/'live_click'/'live_drag'/'live_type'/'live_key'/'live_scroll' inject input into the FOCUSED window. Use 'live_mode_off' to disable.",
@@ -4797,8 +4806,8 @@ async function executeLiveAction(
 	}
 
 	// Map AGY and Anthropic actions to internal live_* actions
-	if (action === "click_at") action = "live_click";
-	else if (action === "move_cursor" || action === "mouse_move") action = "live_move";
+	if (action === "click_at" || action === "click") action = "live_click";
+	else if (action === "move_cursor" || action === "mouse_move" || action === "move") action = "live_move";
 	else if (action === "left_click") {
 		action = "live_click";
 		if (!params.button) params.button = "left";
@@ -4817,10 +4826,10 @@ async function executeLiveAction(
 		if (!params.button) params.button = "left";
 		params.count = 3;
 	} else if (action === "left_click_drag") action = "live_drag";
-	else if (action === "type_text") action = "live_type";
-	else if (action === "press_key") action = "live_key";
-	else if (action === "drag_and_drop_at") action = "live_drag";
-	else if (action === "scroll_at") action = "live_scroll";
+	else if (action === "type_text" || action === "type") action = "live_type";
+	else if (action === "press_key" || action === "press" || action === "key" || action === "hotkey") action = "live_key";
+	else if (action === "drag_and_drop_at" || action === "drag") action = "live_drag";
+	else if (action === "scroll_at" || action === "scroll") action = "live_scroll";
 	else if (action === "paste" || action === "clipboard_paste") action = "live_paste";
 
 	// Identity of THIS injection step — used both by the abort gate (does the
@@ -4971,31 +4980,33 @@ async function executeLiveAction(
 		return withInjectionQueue(() => executeLiveAction(action, params, session, signal, onUpdate, true));
 	}
 	const probe = await probeBackends();
-	let win = await getDriverActiveWindow();
+	let activeWin = await getDriverActiveWindow();
 	// If the focused window is a terminal/CLI where input is restricted, but the action
 	// targets an application window previously captured in lastInputFrame, auto-focus that app.
 	if (
 		lastInputFrame?.address &&
-		win?.address &&
-		lastInputFrame.address !== win.address &&
-		restrictedAppHit(win.class)
+		activeWin?.address &&
+		lastInputFrame.address !== activeWin.address &&
+		restrictedAppHit(activeWin.class)
 	) {
 		const driver = detectPlatformDriver();
 		await driver.windows.focusWindow(lastInputFrame.address).catch(() => null);
 		const refocused = await getDriverActiveWindow().catch(() => null);
-		if (refocused) win = refocused;
+		if (refocused) activeWin = refocused;
 	}
-	if (!win || !win.address) {
-		win = {
-			address: "0xroot",
-			title: "Desktop",
-			class: "desktop",
-			at: [0, 0],
-			size: [1920, 1080],
-			workspace: 1,
-			xwayland: false,
-		};
-	}
+	const win: DesktopWindowInfo =
+		activeWin && activeWin.address
+			? activeWin
+			: {
+					address: "0xroot",
+					title: "Desktop",
+					class: "desktop",
+					focused: true,
+					at: [0, 0],
+					size: [1920, 1080],
+					workspace: 1,
+					xwayland: false,
+				};
 	// Restricted-app guardrail: never type/click into a terminal or the
 	// agent's own CLI — the bash tool covers shell work, and keystrokes here
 	// risk self-injection. Checked after focus so the refusal names the app.
@@ -6637,13 +6648,21 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			case "paste":
 			case "clipboard_paste":
 			case "click_at":
+			case "click":
 			case "move_cursor":
+			case "move":
 			case "mouse_down":
 			case "mouse_up":
 			case "type_text":
+			case "type":
 			case "press_key":
+			case "press":
+			case "key":
+			case "hotkey":
 			case "drag_and_drop_at":
+			case "drag":
 			case "scroll_at":
+			case "scroll":
 			case "mouse_move":
 			case "left_click":
 			case "right_click":
@@ -6665,12 +6684,16 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						continue;
 					}
 					const stepResult = await this.execute(`${_id}-step-${i}`, step, signal, onUpdate);
-					if (stepResult.details?.error && stepResult.details.error !== "none") {
+					if (!stepResult || (stepResult.details?.error && stepResult.details.error !== "none")) {
+						const errDetail = stepResult?.details?.error ?? "execution_failed";
+						const firstContent = stepResult?.content?.[0];
+						const errText =
+							(firstContent && "text" in firstContent ? (firstContent as any).text : undefined) || String(errDetail);
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Batch failed at step ${i + 1} (${step.action}): ${stepResult.content?.[0]?.text || stepResult.details.error}`,
+									text: `Batch failed at step ${i + 1} (${step.action}): ${errText}`,
 								},
 							],
 							details: {
@@ -6679,7 +6702,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 								failedStep: step,
 								stepsCompleted: completed.length,
 								stepsTotal: steps.length,
-								error: stepResult.details.error,
+								error: errDetail,
 							},
 						};
 					}
@@ -8546,5 +8569,9 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				};
 			}
 		}
+		return {
+			content: [{ type: "text", text: `Unknown or unsupported desktop control action: ${(params as any).action}` }],
+			details: { error: "unsupported_action", action: (params as any).action },
+		};
 	}
 }
