@@ -1,6 +1,8 @@
 Executes bash command in shell session for terminal operations like git, bun, cargo, python.
 
 <instruction>
+- Prefer `run_command` for standard non-interactive workspace commands (tests, builds, lints, git, daemons, background tasks).
+- Use `bash` specifically when PTY/interactive terminal input is required (`pty: true` for passwords, sudo, prompts) or when custom `env` overrides are needed.
 - Use `cwd` to set working directory, not `cd dir && …`
 - Prefer `env: { NAME: "…" }` for multiline, quote-heavy, or untrusted values; reference as `$NAME`
 - Quote variable expansions like `"$NAME"` to preserve exact content

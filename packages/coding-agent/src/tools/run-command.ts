@@ -10,6 +10,7 @@
 
 import * as z from "zod/v4";
 import type { AgentTool, AgentToolContext, AgentToolResult, ToolApprovalDecision } from "@aryee337/aery-core";
+import runCommandDescription from "../prompts/tools/run-command.md" with { type: "text" };
 import { BashTool, type BashToolDetails } from "./bash";
 import type { ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
@@ -40,11 +41,10 @@ export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashTo
 		return BashTool.vetApproval(command);
 	};
 	readonly label = "Run Command";
-	readonly description =
-		"Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session. Commands that do not finish within the specified wait time continue running in the background as tasks.";
+	readonly description = runCommandDescription;
 	readonly parameters = runCommandSchema;
 	readonly strict = true;
-	readonly loadMode = "discoverable" as const;
+	readonly loadMode = "essential" as const;
 	readonly summary = "Command execution tool matching agy run_command schema";
 
 	constructor(private readonly session: ToolSession) {}
