@@ -1,13 +1,13 @@
-Desktop screen vision and window manager tool. Takes full-screen or window-targeted screenshots with DPI scaling, lists open windows, focuses or closes applications, and manages workspaces.
+Desktop vision perception and action tool. Glance at the screen instantly with 'live_eye' (visual perception + OCR + layout), and execute native actions via 'run' / 'batch'.
 
 <instruction>
 - Preferred interaction model:
-  1. PERCEPTION: 'live_eye' is your visual perception (screenshot + OCR + layout). Glance freely.
+  1. PERCEPTION: 'live_eye' is your PRIMARY visual perception (sub-second glance + OCR + AT-SPI layout). Glance freely. NEVER call 'screenshot' to inspect the screen or check window content — 'screenshot' is reserved solely for saving permanent image files to disk when explicitly asked.
   2. ACTION: 'run' (or 'batch') is your primary action runner. Instead of firing individual
      actions across multiple LLM turns, pass an array of actions ('focus', 'click', 'type',
      'key', 'scroll', 'wait') in ONE call. It executes at native compositor speed with zero
-     intermediate turn latency. Set 'verify: true' on the run call if you want a follow-up
-     screenshot upon completion.
+     intermediate turn latency.
+  3. CONTINUOUS SCROLLING: 'scroll' / 'live_scroll' automatically observes and reads the screen at high speed while scrolling, returning text and updating click targets on the fly. NEVER call 'screenshot' or 'live_eye' after scrolling — you already have the updated screen content and targets in the scroll result!
 - Actions: 'run'/'batch', 'live_eye', 'screenshot', 'list_windows', 'focus_window',
   'close_window', 'switch_workspace', 'launch_app', 'cursor_pos', 'system_control'
   (subAction: volume/media/brightness/lock/web_search), plus opt-in live app control
@@ -33,10 +33,9 @@ Desktop screen vision and window manager tool. Takes full-screen or window-targe
   exit code, a change in its output) — never from the keystrokes.
 - Stop the projection when the handoff is over ('mode':'stop'); 'xvfb_close' also
   stops it. One projection at a time.
-- Screenshot first, always: word click targets come from the LAST xvfb_screenshot
-  (or live_eye) reading. After xvfb_launch, a new window, or any state change, take
-  a fresh screenshot before clicking. 'ocr:false' or an empty capture clears all
-  targets — a click then refuses and tells you to screenshot again.
+- Glance with 'live_eye' first: word click targets come from the LAST 'live_eye'
+  (or 'xvfb_screenshot') reading. For headless apps, use 'xvfb_screenshot'; for normal desktop
+  apps, ALWAYS use 'live_eye'. 'ocr:false' or an empty capture clears all targets.
 - Click or drag what the eye actually offers: pass a word target when one matches
   ('xvfb_click' resolves it to display px for you; 'xvfb_drag' takes 'target' for
   the press word and 'target2' for the release word). Fall back to raw frame x/y

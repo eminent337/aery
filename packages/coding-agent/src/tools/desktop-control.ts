@@ -5099,13 +5099,11 @@ async function executeLiveAction(
 		driveLoopObserve(action, true, action === "live_scroll" ? (params.direction ?? undefined) : undefined, stepKey);
 		if (!verify) return okText(lead, extra);
 		// Drive loop: let the interface settle after the action before the
-		// verify read, so the verify frame reflects the settled UI (clippy's
-		// settle-within pattern) rather than a half-repainted frame. Fast
-		// path first (one fingerprint + one change-budgeted re-sample):
-		// cheap reads like key/type land here; slower changes still settle
-		// via the capped loop. LIVE_SETTLE_MS overrides the default 500ms.
-		const settleMs = Number(process.env.LIVE_SETTLE_MS ?? 500);
-		const settleChanges = await settle(settleMs, 100);
+		// verify read. For scrolling, motion is continuous so settle is brisk (60ms);
+		// for key/type/click, settle takes up to 800ms.
+		const defaultSettle = action === "live_scroll" ? 60 : 800;
+		const settleMs = Number(process.env.LIVE_SETTLE_MS ?? defaultSettle);
+		const settleChanges = await settle(settleMs, 250);
 		// Sweep the previous verify frame first (same ephemerality contract as
 		// the eye glance — context keeps ~1 verify frame across a flow).
 		const swept = (await session?.dropLiveVerifyImages?.()) ?? 0;
@@ -6303,7 +6301,7 @@ async function executeLiveAction(
 				}
 			}
 		}
-		const before = verify ? await captureLiveFrame("Before scroll") : null;
+		const before = null;
 		const x11Plan = scrollBurstPlan({
 			count: params.count,
 			scrollSpeed: params.scrollSpeed,
