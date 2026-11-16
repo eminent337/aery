@@ -237,8 +237,8 @@ export class EventController {
 		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
+			this.ctx.statusContainer.removeChild(this.ctx.retryLoader);
 			this.ctx.retryLoader = undefined;
-			this.ctx.statusContainer.clear();
 		}
 		this.#cancelIdleCompaction();
 		this.ctx.ensureLoadingAnimation();
@@ -765,8 +765,11 @@ export class EventController {
 		}
 		if (this.ctx.autoCompactionLoader) {
 			this.ctx.autoCompactionLoader.stop();
+			this.ctx.statusContainer.removeChild(this.ctx.autoCompactionLoader);
 			this.ctx.autoCompactionLoader = undefined;
-			this.ctx.statusContainer.clear();
+		}
+		if (this.ctx.session.isStreaming) {
+			this.ctx.ensureLoadingAnimation();
 		}
 		const isHandoffAction = event.action === "handoff";
 		const isShakeAction = event.action === "shake";
@@ -836,8 +839,11 @@ export class EventController {
 		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
+			this.ctx.statusContainer.removeChild(this.ctx.retryLoader);
 			this.ctx.retryLoader = undefined;
-			this.ctx.statusContainer.clear();
+		}
+		if (this.ctx.session.isStreaming) {
+			this.ctx.ensureLoadingAnimation();
 		}
 		if (!event.success) {
 			this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);

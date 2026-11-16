@@ -1023,8 +1023,12 @@ export class CommandController {
 			}
 		} finally {
 			compactingLoader.stop();
-			this.ctx.statusContainer.clear();
+			this.ctx.statusContainer.removeChild(compactingLoader);
 			this.ctx.editor.onEscape = originalOnEscape;
+			if (this.ctx.session.isStreaming) {
+				this.ctx.ensureLoadingAnimation();
+			}
+			this.ctx.ui.requestRender();
 		}
 		await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
