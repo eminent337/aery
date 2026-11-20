@@ -52,7 +52,7 @@ type GoogleApiType = "google-generative-ai" | "google-gemini-cli" | "google-vert
  * Defined here (not in any specific provider) so all Google providers can reference it
  * without inducing a circular dependency.
  */
-export type GoogleThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+export type GoogleThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
 
 /**
  * Sampling/thinking options shared by `streamGoogle` and `streamGoogleVertex`.
@@ -145,7 +145,8 @@ function supportsMultimodalFunctionResponse(modelId: string): boolean {
 }
 
 function isGemini3Model(modelId: string): boolean {
-	return modelId.includes("gemini-3");
+	const major = getGeminiMajorVersion(modelId);
+	return major !== undefined ? major >= 3 : modelId.includes("gemini-3") || modelId.includes("gemini-4");
 }
 
 /**

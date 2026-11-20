@@ -307,7 +307,7 @@ export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, 
 export function mapEffortToGoogleThinkingLevel<TApi extends Api>(
 	model: ApiModel<TApi>,
 	effort: Effort,
-): "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" {
+): "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" {
 	switch (requireSupportedEffort(model, effort)) {
 		case Effort.Minimal:
 			return "MINIMAL";
@@ -316,8 +316,9 @@ export function mapEffortToGoogleThinkingLevel<TApi extends Api>(
 		case Effort.Medium:
 			return "MEDIUM";
 		case Effort.High:
-		case Effort.XHigh:
 			return "HIGH";
+		case Effort.XHigh:
+			return "XHIGH";
 	}
 }
 
