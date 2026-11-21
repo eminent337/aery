@@ -4,357 +4,323 @@ import { getAntigravityUserAgent } from "../../providers/google-gemini-headers";
 import type { Model, ThinkingConfig } from "../../types";
 import { toPositiveNumber } from "../../utils";
 
-export const AICODE_ENDPOINT = "https://aicode.googleapis.com";
-const FETCH_CONFIG_PATH = "/v1alpha:fetchConfig";
+export const DAILY_ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+const DEFAULT_ANTIGRAVITY_DISCOVERY_ENDPOINTS = [
+	DAILY_ANTIGRAVITY_ENDPOINT,
+	"https://cloudcode-pa.googleapis.com",
+] as const;
+const LOAD_CODE_ASSIST_PATH = "/v1internal:loadCodeAssist";
+const FETCH_AVAILABLE_MODELS_PATH = "/v1internal:fetchAvailableModels";
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 64_000;
+const DEFAULT_PROJECT = "aicode-consumers";
 
 /**
- * Legacy export kept empty: Antigravity models are now discovered authoritatively
- * from `https://aicode.googleapis.com/v1alpha:fetchConfig` (matching `agy`), so
- * unentitled static models are never injected.
+ * Legacy export kept empty: Antigravity models are discovered authoritatively
+ * from `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+ * using the exact `agy` `aidev_client` User-Agent header.
  */
 export const DEFAULT_ANTIGRAVITY_STATIC_MODELS: readonly Omit<Model<"google-gemini-cli">, "baseUrl">[] = [];
 
-export interface AicodeThinkingConfig {
-	includeThoughts?: boolean;
-	thinkingLevel?: string;
-	thinkingBudget?: number;
-	minThinkingBudget?: number;
-}
-
-export interface AicodeExperienceModel {
-	modelId?: string;
-	name?: string;
+export interface AntigravityDiscoveryApiModel {
 	displayName?: string;
-	baseModelId?: string;
-	version?: string;
-	description?: string;
-	inputTokenLimit?: number;
-	outputTokenLimit?: number;
-	supportedThinkingLevels?: string[];
-	supportedFeatures?: string[];
-	generationConfig?: {
-		thinkingConfig?: AicodeThinkingConfig;
-		maxOutputTokens?: number;
-	};
+	supportsImages?: boolean;
+	supportsThinking?: boolean;
+	thinkingBudget?: number;
+	recommended?: boolean;
+	maxTokens?: number;
+	maxOutputTokens?: number;
+	model?: string;
+	apiProvider?: string;
 	modelProvider?: string;
+	isInternal?: boolean;
+	supportsVideo?: boolean;
 }
 
-export interface AicodeExperienceSurfaceConfig {
-	clientModelEnumName?: string;
-	disabled?: boolean;
+export interface AntigravityDiscoveryAgentModelGroup {
+	modelIds?: string[];
 }
 
-export interface AicodeExperience {
-	name?: string;
-	model?: AicodeExperienceModel;
-	surfaceConfig?: AicodeExperienceSurfaceConfig;
+export interface AntigravityDiscoveryAgentModelSort {
+	groups?: AntigravityDiscoveryAgentModelGroup[];
 }
 
-export interface AicodeFetchConfigResponse {
-	availableExperiences?: AicodeExperience[];
-	agySurfaceConfig?: {
-		agentExperiences?: {
-			experienceNames?: string[];
-			defaultExperience?: string;
-		};
-	};
+export interface AntigravityDiscoveryApiResponse {
+	models?: Record<string, AntigravityDiscoveryApiModel>;
+	agentModelSorts?: AntigravityDiscoveryAgentModelSort[];
+	defaultAgentModelId?: string;
+	deprecatedModelIds?: Record<string, unknown>;
 }
 
-const AicodeThinkingConfigSchema: z.ZodType<AicodeThinkingConfig> = z
+const AntigravityDiscoveryApiModelSchema: z.ZodType<AntigravityDiscoveryApiModel> = z
 	.object({
-		includeThoughts: z.preprocess(v => (typeof v === "boolean" ? v : undefined), z.boolean().optional()),
-		thinkingLevel: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
+		displayName: z.preprocess(value => (typeof value === "string" ? value : undefined), z.string().optional()),
+		supportsImages: z.preprocess(value => (typeof value === "boolean" ? value : undefined), z.boolean().optional()),
+		supportsThinking: z.preprocess(value => (typeof value === "boolean" ? value : undefined), z.boolean().optional()),
 		thinkingBudget: z.preprocess(
-			v => (typeof v === "number" && Number.isFinite(v) ? v : undefined),
+			value => (typeof value === "number" && Number.isFinite(value) ? value : undefined),
 			z.number().optional(),
 		),
-		minThinkingBudget: z.preprocess(
-			v => (typeof v === "number" && Number.isFinite(v) ? v : undefined),
+		recommended: z.preprocess(value => (typeof value === "boolean" ? value : undefined), z.boolean().optional()),
+		maxTokens: z.preprocess(
+			value => (typeof value === "number" && Number.isFinite(value) ? value : undefined),
 			z.number().optional(),
 		),
+		maxOutputTokens: z.preprocess(
+			value => (typeof value === "number" && Number.isFinite(value) ? value : undefined),
+			z.number().optional(),
+		),
+		model: z.preprocess(value => (typeof value === "string" ? value : undefined), z.string().optional()),
+		apiProvider: z.preprocess(value => (typeof value === "string" ? value : undefined), z.string().optional()),
+		modelProvider: z.preprocess(value => (typeof value === "string" ? value : undefined), z.string().optional()),
+		isInternal: z.preprocess(value => (typeof value === "boolean" ? value : undefined), z.boolean().optional()),
+		supportsVideo: z.preprocess(value => (typeof value === "boolean" ? value : undefined), z.boolean().optional()),
 	})
 	.loose();
 
-const AicodeExperienceModelSchema: z.ZodType<AicodeExperienceModel> = z
+const AntigravityDiscoveryAgentModelGroupSchema: z.ZodType<AntigravityDiscoveryAgentModelGroup> = z
 	.object({
-		modelId: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		name: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		displayName: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		baseModelId: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		version: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		description: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		inputTokenLimit: z.preprocess(
-			v => (typeof v === "number" && Number.isFinite(v) ? v : undefined),
-			z.number().optional(),
-		),
-		outputTokenLimit: z.preprocess(
-			v => (typeof v === "number" && Number.isFinite(v) ? v : undefined),
-			z.number().optional(),
-		),
-		supportedThinkingLevels: z.preprocess(
-			v => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined),
+		modelIds: z.preprocess(
+			value =>
+				Array.isArray(value)
+					? value.filter((modelId): modelId is string => typeof modelId === "string")
+					: undefined,
 			z.array(z.string()).optional(),
 		),
-		supportedFeatures: z.preprocess(
-			v => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined),
-			z.array(z.string()).optional(),
-		),
-		generationConfig: z.preprocess(
-			v => (typeof v === "object" && v !== null ? v : undefined),
-			z
-				.object({
-					thinkingConfig: AicodeThinkingConfigSchema.optional(),
-					maxOutputTokens: z.preprocess(
-						v => (typeof v === "number" && Number.isFinite(v) ? v : undefined),
-						z.number().optional(),
-					),
-				})
-				.loose()
-				.optional(),
-		),
-		modelProvider: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
 	})
 	.loose();
 
-const AicodeExperienceSchema: z.ZodType<AicodeExperience> = z
+const AntigravityDiscoveryAgentModelSortSchema: z.ZodType<AntigravityDiscoveryAgentModelSort> = z
 	.object({
-		name: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-		model: AicodeExperienceModelSchema.optional(),
-		surfaceConfig: z.preprocess(
-			v => (typeof v === "object" && v !== null ? v : undefined),
-			z
-				.object({
-					clientModelEnumName: z.preprocess(v => (typeof v === "string" ? v : undefined), z.string().optional()),
-					disabled: z.preprocess(v => (typeof v === "boolean" ? v : undefined), z.boolean().optional()),
-				})
-				.loose()
-				.optional(),
-		),
-	})
-	.loose();
-
-const AicodeFetchConfigResponseSchema: z.ZodType<AicodeFetchConfigResponse> = z
-	.object({
-		availableExperiences: z.preprocess(
-			v => (Array.isArray(v) ? v : undefined),
+		groups: z.preprocess(
+			value => (Array.isArray(value) ? value : undefined),
 			z
 				.array(z.unknown())
-				.transform(items =>
-					items.flatMap(item => {
-						const parsed = AicodeExperienceSchema.safeParse(item);
-						return parsed.success ? [parsed.data] : [];
+				.transform(groups =>
+					groups.flatMap(group => {
+						const parsedGroup = AntigravityDiscoveryAgentModelGroupSchema.safeParse(group);
+						return parsedGroup.success ? [parsedGroup.data] : [];
 					}),
 				)
 				.optional(),
 		),
-		agySurfaceConfig: z.preprocess(
-			v => (typeof v === "object" && v !== null ? v : undefined),
+	})
+	.loose();
+
+const AntigravityDiscoveryApiResponseSchema: z.ZodType<AntigravityDiscoveryApiResponse> = z
+	.object({
+		models: z.preprocess(
+			value => (typeof value === "object" && value !== null ? value : undefined),
 			z
-				.object({
-					agentExperiences: z.preprocess(
-						v => (typeof v === "object" && v !== null ? v : undefined),
-						z
-							.object({
-								experienceNames: z.preprocess(
-									v => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined),
-									z.array(z.string()).optional(),
-								),
-								defaultExperience: z.preprocess(
-									v => (typeof v === "string" ? v : undefined),
-									z.string().optional(),
-								),
-							})
-							.loose()
-							.optional(),
-					),
+				.record(z.string(), z.unknown())
+				.transform(models => {
+					const normalized: Record<string, AntigravityDiscoveryApiModel> = {};
+					for (const [modelId, modelValue] of Object.entries(models)) {
+						if (typeof modelValue !== "object" || modelValue === null) {
+							continue;
+						}
+						const parsedModel = AntigravityDiscoveryApiModelSchema.safeParse(modelValue);
+						if (parsedModel.success) {
+							normalized[modelId] = parsedModel.data;
+						}
+					}
+					return normalized;
 				})
-				.loose()
 				.optional(),
+		),
+		agentModelSorts: z.preprocess(
+			value => (Array.isArray(value) ? value : undefined),
+			z
+				.array(z.unknown())
+				.transform(sorts =>
+					sorts.flatMap(sort => {
+						const parsedSort = AntigravityDiscoveryAgentModelSortSchema.safeParse(sort);
+						return parsedSort.success ? [parsedSort.data] : [];
+					}),
+				)
+				.optional(),
+		),
+		defaultAgentModelId: z.preprocess(
+			value => (typeof value === "string" ? value : undefined),
+			z.string().optional(),
+		),
+		deprecatedModelIds: z.preprocess(
+			value => (typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined),
+			z.record(z.string(), z.unknown()).optional(),
 		),
 	})
 	.loose();
 
-/**
- * Options for fetching Antigravity discovery models from `aicode.googleapis.com`.
- */
 export interface FetchAntigravityDiscoveryModelsOptions {
-	/** OAuth access token used as `Authorization: Bearer <token>`. */
 	token: string;
-	/** Optional endpoint override. Defaults to `https://aicode.googleapis.com`. */
 	endpoint?: string;
-	/** Deprecated and ignored. */
 	project?: string;
-	/** Optional user agent override. */
 	userAgent?: string;
-	/** Optional abort signal for request cancellation. */
 	signal?: AbortSignal;
-	/** Optional fetch implementation override for tests. */
 	fetcher?: typeof fetch;
-	/** Deprecated and ignored (catalog is authoritative from fetchConfig). */
 	includeDefaultModels?: boolean;
 }
 
-function mapAicodeThinkingLevelToEffort(level: string | undefined): Effort | undefined {
-	switch (level?.toUpperCase()) {
-		case "MINIMAL":
-			return Effort.Minimal;
-		case "LOW":
-			return Effort.Low;
-		case "MEDIUM":
-			return Effort.Medium;
-		case "HIGH":
-			return Effort.High;
-		case "XHIGH":
-			return Effort.XHigh;
-		default:
-			return undefined;
-	}
-}
+function inferThinkingConfig(modelId: string, model: AntigravityDiscoveryApiModel): ThinkingConfig | undefined {
+	if (!model.supportsThinking) return undefined;
+	const lower = modelId.toLowerCase();
 
-function buildThinkingConfig(expModel: AicodeExperienceModel): ThinkingConfig | undefined {
-	const features = new Set(expModel.supportedFeatures ?? []);
-	const tc = expModel.generationConfig?.thinkingConfig;
-	const supportsThinking = features.has("THINKING") || tc !== undefined;
-	if (!supportsThinking) return undefined;
-
-	const fixedEffort = mapAicodeThinkingLevelToEffort(tc?.thinkingLevel);
-	if (fixedEffort !== undefined) {
-		return {
-			mode: "google-level",
-			minLevel: fixedEffort,
-			maxLevel: fixedEffort,
-		};
-	}
-
-	if (features.has("THINKING_LEVEL") && expModel.supportedThinkingLevels?.length) {
-		const levels = expModel.supportedThinkingLevels
-			.map(mapAicodeThinkingLevelToEffort)
-			.filter((e): e is Effort => e !== undefined);
-		if (levels.length > 0) {
-			return {
-				mode: "google-level",
-				minLevel: levels[0],
-				maxLevel: levels[levels.length - 1],
-				levels,
-			};
+	// Gemini 3+/4 and Claude 5.5 variants encode fixed thinking level in the ID suffix
+	if (lower.startsWith("gemini-4-") || lower.startsWith("gemini-3") || lower.startsWith("claude-")) {
+		if (lower.endsWith("-xhigh") || lower.endsWith("-max")) {
+			return { mode: "google-level", minLevel: Effort.XHigh, maxLevel: Effort.XHigh };
 		}
+		if (lower.endsWith("-high")) {
+			return { mode: "google-level", minLevel: Effort.High, maxLevel: Effort.High };
+		}
+		if (lower.endsWith("-medium")) {
+			return { mode: "google-level", minLevel: Effort.Medium, maxLevel: Effort.Medium };
+		}
+		if (lower.endsWith("-low")) {
+			return { mode: "google-level", minLevel: Effort.Low, maxLevel: Effort.Low };
+		}
+		return { mode: "google-level", minLevel: Effort.Low, maxLevel: Effort.High };
 	}
 
-	if (tc?.thinkingBudget !== undefined) {
-		return {
-			mode: "budget",
-			minLevel: Effort.Low,
-			maxLevel: Effort.High,
-		};
-	}
-
-	return undefined;
+	return { mode: "budget", minLevel: Effort.Low, maxLevel: Effort.High };
 }
 
 /**
- * Fetches discoverable Antigravity models from `https://aicode.googleapis.com/v1alpha:fetchConfig`
- * (the same endpoint and `agySurfaceConfig.agentExperiences` catalog used by `agy`).
- *
- * Returns `null` on network/payload/auth failures.
- * Returns `[]` only when the endpoint responds successfully with no usable models.
+ * Fetches discoverable Antigravity models from `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+ * using the exact `agy` `aidev_client` User-Agent header, returning the active recommended models
+ * (Gemini 4 Neon, Argon, Hydrogen, Orchestrator, Claude 5.5, GPT-OSS) in `agy`'s exact order.
  */
 export async function fetchAntigravityDiscoveryModels(
 	options: FetchAntigravityDiscoveryModelsOptions,
 ): Promise<Model<"google-gemini-cli">[] | null> {
 	const fetcher = options.fetcher ?? fetch;
+	const userAgent = options.userAgent ?? getAntigravityUserAgent();
 	const rawEndpoint = options.endpoint?.trim();
-	const endpoint =
-		rawEndpoint && !rawEndpoint.includes("cloudcode-pa.googleapis.com")
-			? trimTrailingSlashes(rawEndpoint)
-			: AICODE_ENDPOINT;
+	const endpoints =
+		rawEndpoint && !rawEndpoint.includes("aicode.googleapis.com")
+			? [trimTrailingSlashes(rawEndpoint)]
+			: DEFAULT_ANTIGRAVITY_DISCOVERY_ENDPOINTS.map(trimTrailingSlashes);
 
-	let response: Response;
-	try {
-		response = await fetcher(`${endpoint}${FETCH_CONFIG_PATH}`, {
-			method: "GET",
-			headers: {
-				Authorization: `Bearer ${options.token}`,
-				"User-Agent": options.userAgent ?? getAntigravityUserAgent(),
-			},
-			signal: options.signal,
-		});
-	} catch {
-		return null;
-	}
+	for (const endpoint of endpoints) {
+		let project = options.project?.trim() || DEFAULT_PROJECT;
+		try {
+			const loadRes = await fetcher(`${endpoint}${LOAD_CODE_ASSIST_PATH}`, {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${options.token}`,
+					"Content-Type": "application/json",
+					"User-Agent": userAgent,
+				},
+				body: JSON.stringify({
+					metadata: {
+						ideType: "ANTIGRAVITY",
+						platform: "PLATFORM_UNSPECIFIED",
+						pluginType: "GEMINI",
+					},
+				}),
+				signal: options.signal,
+			});
+			if (loadRes.ok) {
+				const loadData = (await loadRes.json()) as {
+					cloudaicompanionProject?: string | { id?: string };
+				};
+				const resolved =
+					typeof loadData.cloudaicompanionProject === "string"
+						? loadData.cloudaicompanionProject
+						: loadData.cloudaicompanionProject?.id;
+				if (resolved && resolved.trim().length > 0) {
+					project = resolved.trim();
+				}
+			}
+		} catch {}
 
-	if (!response.ok) {
-		return null;
-	}
-
-	let payload: unknown;
-	try {
-		payload = await response.json();
-	} catch {
-		return null;
-	}
-
-	const parsed = AicodeFetchConfigResponseSchema.safeParse(payload);
-	if (!parsed.success) {
-		return null;
-	}
-
-	const experiences = parsed.data.availableExperiences ?? [];
-	const byName = new Map<string, AicodeExperience>();
-	for (const exp of experiences) {
-		if (exp.name) {
-			byName.set(exp.name, exp);
+		let response: Response;
+		try {
+			response = await fetcher(`${endpoint}${FETCH_AVAILABLE_MODELS_PATH}`, {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${options.token}`,
+					"Content-Type": "application/json",
+					"User-Agent": userAgent,
+				},
+				body: JSON.stringify({ project }),
+				signal: options.signal,
+			});
+		} catch {
+			continue;
 		}
+
+		if (!response.ok) {
+			continue;
+		}
+
+		let payload: unknown;
+		try {
+			payload = await response.json();
+		} catch {
+			continue;
+		}
+
+		const parsed = AntigravityDiscoveryApiResponseSchema.safeParse(payload);
+		if (!parsed.success) {
+			continue;
+		}
+
+		const allModels = parsed.data.models ?? {};
+		const deprecatedIds = new Set(Object.keys(parsed.data.deprecatedModelIds ?? {}));
+		const sortedIds = (parsed.data.agentModelSorts ?? []).flatMap(sort =>
+			(sort.groups ?? []).flatMap(group => group.modelIds ?? []),
+		);
+
+		const orderedIds: string[] = [];
+		const seen = new Set<string>();
+		const pushIfUsable = (modelId: string) => {
+			if (seen.has(modelId)) return;
+			if (deprecatedIds.has(modelId)) return;
+			if (modelId.endsWith("-disabled")) return;
+			const meta = allModels[modelId];
+			if (!meta || meta.isInternal === true) return;
+			seen.add(modelId);
+			orderedIds.push(modelId);
+		};
+
+		if (sortedIds.length > 0) {
+			for (const id of sortedIds) pushIfUsable(id);
+			if (parsed.data.defaultAgentModelId) pushIfUsable(parsed.data.defaultAgentModelId);
+		} else {
+			for (const id of Object.keys(allModels)) pushIfUsable(id);
+		}
+
+		const models: Model<"google-gemini-cli">[] = [];
+		for (const modelId of orderedIds) {
+			const meta = allModels[modelId]!;
+			const supportsImages = meta.supportsImages === true;
+			const thinking = inferThinkingConfig(modelId, meta);
+			models.push({
+				id: modelId,
+				name: meta.displayName ? `${meta.displayName} (Antigravity)` : `${modelId} (Antigravity)`,
+				api: "google-gemini-cli",
+				provider: "google-antigravity",
+				baseUrl: endpoint,
+				reasoning: meta.supportsThinking === true,
+				input: supportsImages ? ["text", "image"] : ["text"],
+				cost: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+				},
+				contextWindow: toPositiveNumber(meta.maxTokens, DEFAULT_CONTEXT_WINDOW),
+				maxTokens: toPositiveNumber(meta.maxOutputTokens, DEFAULT_MAX_TOKENS),
+				...(thinking ? { thinking } : {}),
+			});
+		}
+
+		return models;
 	}
 
-	const agentNames = parsed.data.agySurfaceConfig?.agentExperiences?.experienceNames;
-	const orderedExperiences: AicodeExperience[] =
-		agentNames && agentNames.length > 0
-			? agentNames.map(name => byName.get(name)).filter((e): e is AicodeExperience => e !== undefined)
-			: experiences;
-
-	const models: Model<"google-gemini-cli">[] = [];
-	const seenIds = new Set<string>();
-
-	for (const exp of orderedExperiences) {
-		const id = exp.name?.trim();
-		if (!id || seenIds.has(id)) continue;
-		if (exp.surfaceConfig?.disabled === true) continue;
-		if (!exp.model) continue;
-
-		seenIds.add(id);
-		const expModel = exp.model;
-		const features = new Set(expModel.supportedFeatures ?? []);
-		const supportsImages = features.has("IMAGE_INPUT");
-		const thinking = buildThinkingConfig(expModel);
-		const reasoning = features.has("THINKING") || thinking !== undefined;
-
-		models.push({
-			id,
-			name: expModel.displayName ? `${expModel.displayName} (Antigravity)` : `${id} (Antigravity)`,
-			api: "google-gemini-cli",
-			provider: "google-antigravity",
-			baseUrl: endpoint,
-			reasoning,
-			input: supportsImages ? ["text", "image"] : ["text"],
-			cost: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-			},
-			contextWindow: toPositiveNumber(expModel.inputTokenLimit, DEFAULT_CONTEXT_WINDOW),
-			maxTokens: toPositiveNumber(
-				expModel.outputTokenLimit ?? expModel.generationConfig?.maxOutputTokens,
-				DEFAULT_MAX_TOKENS,
-			),
-			...(thinking ? { thinking } : {}),
-		});
-	}
-
-	return models;
+	return null;
 }
 
 function trimTrailingSlashes(value: string): string {

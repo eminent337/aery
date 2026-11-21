@@ -27,15 +27,16 @@ export const ANTIGRAVITY_SYSTEM_INSTRUCTION =
  * parse graph.
  */
 export let getAntigravityUserAgent = () => {
-	const DEFAULT_ANTIGRAVITY_VERSION = "1.5.13";
+	const DEFAULT_ANTIGRAVITY_VERSION = "1.104.0";
+	const DEFAULT_ANTIGRAVITY_CL = "1026970498";
 	const version = process.env.PI_AI_ANTIGRAVITY_VERSION || DEFAULT_ANTIGRAVITY_VERSION;
+	const cl = process.env.PI_AI_ANTIGRAVITY_CL || DEFAULT_ANTIGRAVITY_CL;
 	// Map Node.js platform/arch to Antigravity's expected format.
-	// Verified against Antigravity source: _qn() and wqn() in main.js.
-	// process.platform: win32→windows, others pass through (darwin, linux)
-	// process.arch:     x64→amd64, ia32→386, others pass through (arm64)
+	// Verified against agy binary (*CodeAssistClient).userAgent disassembly:
+	// antigravity/<ver> (os_type=<os>; arch=<arch>; aidev_client; cl=<cl>; auth_method=consumer)
 	const os = process.platform === "win32" ? "windows" : process.platform;
 	const arch = process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch;
-	const userAgent = `antigravity/${version} ${os}/${arch}`;
+	const userAgent = `antigravity/${version} (os_type=${os}; arch=${arch}; aidev_client; cl=${cl}; auth_method=consumer)`;
 	getAntigravityUserAgent = () => userAgent;
 	return userAgent;
 };
