@@ -2528,6 +2528,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#btwController.dispose();
 		this.#omfgController.dispose();
+		try {
+			const { getActiveTuiLiveSession, setActiveTuiLiveSession } = await import("../voice/live-session");
+			const liveSession = getActiveTuiLiveSession();
+			if (liveSession?.isRunning) {
+				liveSession.stop();
+			}
+			setActiveTuiLiveSession(undefined);
+		} catch {}
 
 		// Emit shutdown event to hooks
 		await this.session.dispose();

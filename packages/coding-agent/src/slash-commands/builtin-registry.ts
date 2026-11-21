@@ -82,6 +82,147 @@ const shutdownHandlerTui = (_command: ParsedSlashCommand, runtime: TuiSlashComma
 	return commandConsumed();
 };
 
+async function runLiveSlashCommand(
+	command: ParsedSlashCommand,
+	authStorage: import("../session/auth-storage").AuthStorage | undefined,
+	emit: (text: string) => Promise<void> | void,
+): Promise<void> {
+	const {
+		LiveSessionController,
+		getActiveTuiLiveSession,
+		setActiveTuiLiveSession,
+	} = await import("../voice/live-session");
+	const parts = command.args.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "start").toLowerCase();
+	const existing = getActiveTuiLiveSession();
+
+	if (sub === "stop" || sub === "off") {
+		if (!existing?.isRunning) {
+			await emit("No active Gemini Live session.");
+			return;
+		}
+		existing.stop();
+		setActiveTuiLiveSession(undefined);
+		await emit("Gemini Live session stopped.");
+		return;
+	}
+
+	if (sub === "mute") {
+		if (!existing?.isRunning) {
+			await emit("No active Gemini Live session. Run /live to start one.");
+			return;
+		}
+		const muted = existing.toggleMute();
+		await emit(`Gemini Live mic ${muted ? "muted" : "unmuted"}.`);
+		return;
+	}
+
+	if (sub === "screen") {
+		if (!existing?.isRunning) {
+			await emit("No active Gemini Live session. Run /live to start one.");
+			return;
+		}
+		const target = (parts[1] ?? "").toLowerCase();
+		if (target === "full" || target === "window" || target === "camera" || target === "off") {
+			existing.setScreenSource(target);
+			await emit(`Gemini Live visual source set to: ${target}`);
+		} else {
+			const next = existing.cycleScreenSource();
+			await emit(`Gemini Live visual source switched to: ${next}`);
+		}
+		return;
+	}
+
+	if (sub === "say") {
+		const message = parts.slice(1).join(" ").trim();
+		if (!message) {
+			await emit("Usage: /live say <message>");
+			return;
+		}
+		if (!existing?.isRunning) {
+			await emit("No active Gemini Live session. Run /live to start one.");
+			return;
+		}
+		existing.sendText(message);
+		await emit(`[Live You] ${message}`);
+		return;
+	}
+
+	if (sub === "status") {
+		if (!existing?.isRunning) {
+			await emit("Gemini Live: inactive. Run /live to start.");
+		} else {
+			await emit(
+				`Gemini Live: ${existing.currentState} (${existing.activeBackend}) | Mic: ${existing.isMuted ? "MUTED" : "ON"} | Screen: ${existing.screenSource}`,
+			);
+		}
+		return;
+	}
+
+	if (existing?.isRunning) {
+		await emit(
+			`Gemini Live is already running (${existing.currentState}, ${existing.activeBackend}, screen=${existing.screenSource}). Use /live mute, /live screen <full|window|camera|off>, /live say <msg>, or /live stop.`,
+		);
+		return;
+	}
+
+	const controller = new LiveSessionController({
+		authStorage,
+		source: "full",
+		fps: 1.0,
+		enableTools: true,
+	});
+
+	let activeRole: "user" | "model" | undefined;
+	let transcriptBuffer = "";
+
+	controller.on("transcript", ev => {
+		if (activeRole !== ev.role) {
+			activeRole = ev.role;
+			transcriptBuffer = ev.text;
+		} else {
+			transcriptBuffer += ev.text;
+		}
+		const prefix = ev.role === "user" ? "[Live You]" : "[Live Aery]";
+		void emit(`${prefix} ${transcriptBuffer.trim()}`);
+	});
+	controller.on("turnComplete", () => {
+		activeRole = undefined;
+		transcriptBuffer = "";
+	});
+	controller.on("interrupted", () => {
+		activeRole = undefined;
+		transcriptBuffer = "";
+		void emit("[Live] Interrupted - listening...");
+	});
+	controller.on("toolStart", info => {
+		void emit(`[Live Tool] ${info.name}(${JSON.stringify(info.args)})`);
+	});
+	controller.on("toolEnd", info => {
+		if (info.error) {
+			void emit(`[Live Tool Error] ${info.name}: ${info.error}`);
+		}
+	});
+	controller.on("error", err => {
+		void emit(`[Live Error] ${err instanceof Error ? err.message : String(err)}`);
+	});
+	controller.on("close", () => {
+		if (getActiveTuiLiveSession() === controller) {
+			setActiveTuiLiveSession(undefined);
+		}
+	});
+
+	try {
+		await controller.start();
+		setActiveTuiLiveSession(controller);
+		await emit(
+			`Gemini Live started (${controller.activeBackend} | Mic: ON | Screen: full @ 1fps | Tools: ON). Speak naturally, or use /live say <msg>, /live mute, /live screen, /live stop.`,
+		);
+	} catch (err) {
+		await emit(`Failed to start Gemini Live: ${err instanceof Error ? err.message : String(err)}`);
+	}
+}
+
 const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	pluginCommand,
 	skillCommand,
@@ -472,114 +613,33 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "live",
 		description: "Start or control a real-time Gemini Multimodal Live voice + screen share session",
-		inlineHint: "[start|stop|mute|screen <full|window|camera|off>|status]",
+		inlineHint: "[start|stop|mute|screen <full|window|camera|off>|say <msg>|status]",
 		allowArgs: true,
 		subcommands: [
 			{ name: "start", description: "Start live voice + screen share session" },
 			{ name: "stop", description: "Stop active live session" },
 			{ name: "mute", description: "Toggle microphone mute" },
 			{ name: "screen", description: "Switch visual source (full|window|camera|off)" },
+			{ name: "say", description: "Send a text message with the current screen frame", usage: "<message>" },
 			{ name: "status", description: "Show live session status" },
 		],
 		handle: async (command, runtime) => {
-			const {
-				LiveSessionController,
-				getActiveTuiLiveSession,
-				setActiveTuiLiveSession,
-			} = await import("../voice/live-session");
-			const parts = command.args.trim().split(/\s+/).filter(Boolean);
-			const sub = (parts[0] ?? "start").toLowerCase();
-			const existing = getActiveTuiLiveSession();
-
-			if (sub === "stop" || sub === "off") {
-				if (!existing?.isRunning) {
-					await runtime.output("No active Gemini Live session.");
-					return commandConsumed();
-				}
-				existing.stop();
-				setActiveTuiLiveSession(undefined);
-				await runtime.output("Gemini Live session stopped.");
-				return commandConsumed();
-			}
-
-			if (sub === "mute") {
-				if (!existing?.isRunning) {
-					await runtime.output("No active Gemini Live session. Run /live to start one.");
-					return commandConsumed();
-				}
-				const muted = existing.toggleMute();
-				await runtime.output(`Gemini Live mic ${muted ? "muted" : "unmuted"}.`);
-				return commandConsumed();
-			}
-
-			if (sub === "screen") {
-				if (!existing?.isRunning) {
-					await runtime.output("No active Gemini Live session. Run /live to start one.");
-					return commandConsumed();
-				}
-				const target = (parts[1] ?? "").toLowerCase();
-				if (target === "full" || target === "window" || target === "camera" || target === "off") {
-					existing.setScreenSource(target);
-					await runtime.output(`Gemini Live visual source set to: ${target}`);
-				} else {
-					const next = existing.cycleScreenSource();
-					await runtime.output(`Gemini Live visual source switched to: ${next}`);
-				}
-				return commandConsumed();
-			}
-
-			if (sub === "status") {
-				if (!existing?.isRunning) {
-					await runtime.output("Gemini Live: inactive. Run /live to start.");
-				} else {
-					await runtime.output(
-						`Gemini Live: ${existing.currentState} | Mic: ${existing.isMuted ? "MUTED" : "ON"} | Screen: ${existing.screenSource}`,
-					);
-				}
-				return commandConsumed();
-			}
-
-			if (existing?.isRunning) {
-				await runtime.output(
-					`Gemini Live is already running (${existing.currentState}, screen=${existing.screenSource}). Use /live mute, /live screen <full|window|camera|off>, or /live stop.`,
-				);
-				return commandConsumed();
-			}
-
-			const controller = new LiveSessionController({
-				authStorage: runtime.session.modelRegistry.authStorage,
-				source: "full",
-				fps: 1.0,
-				enableTools: true,
-			});
-
-			controller.on("transcript", ev => {
-				const prefix = ev.role === "user" ? "[Live You]" : "[Live Aery]";
-				void runtime.output(`${prefix} ${ev.text}`);
-			});
-			controller.on("toolStart", info => {
-				void runtime.output(`[Live Tool] ${info.name}(${JSON.stringify(info.args)})`);
-			});
-			controller.on("error", err => {
-				void runtime.output(`[Live Error] ${err instanceof Error ? err.message : String(err)}`);
-			});
-			controller.on("close", () => {
-				if (getActiveTuiLiveSession() === controller) {
-					setActiveTuiLiveSession(undefined);
-				}
-			});
-
-			try {
-				await controller.start();
-				setActiveTuiLiveSession(controller);
-				await runtime.output(
-					"Gemini Live started (Mic: ON, Screen: full @ 1fps, Tools: ON). Use /live mute, /live screen <full|window|camera|off>, or /live stop.",
-				);
-			} catch (err) {
-				await runtime.output(
-					`Failed to start Gemini Live: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
+			await runLiveSlashCommand(
+				command,
+				runtime.session.modelRegistry.authStorage,
+				text => runtime.output(text),
+			);
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			await runLiveSlashCommand(
+				command,
+				runtime.ctx.session.modelRegistry.authStorage,
+				text => {
+					runtime.ctx.showStatus(text, { dim: false });
+				},
+			);
 			return commandConsumed();
 		},
 	},
