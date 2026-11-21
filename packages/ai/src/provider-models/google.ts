@@ -28,6 +28,7 @@ export interface GoogleGeminiCliModelManagerConfig {
 }
 
 const CLOUD_CODE_ASSIST_ENDPOINT = "https://cloudcode-pa.googleapis.com";
+const AICODE_ENDPOINT = "https://aicode.googleapis.com";
 
 export function googleModelManagerOptions(
 	config?: GoogleModelManagerConfig,
@@ -62,8 +63,7 @@ export function googleAntigravityModelManagerOptions(
 						}
 						return fetchAntigravityDiscoveryModels({
 							token,
-							endpoint: config?.endpoint,
-							includeDefaultModels: true,
+							endpoint: config?.endpoint ?? AICODE_ENDPOINT,
 						});
 					},
 				}

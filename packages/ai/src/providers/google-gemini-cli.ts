@@ -71,13 +71,69 @@ export interface GoogleGeminiCliOptions extends StreamOptions {
 }
 
 const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_SANDBOX_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
-const ANTIGRAVITY_ENDPOINT_FALLBACKS = [
-	DEFAULT_ENDPOINT,
-	ANTIGRAVITY_DAILY_ENDPOINT,
-	ANTIGRAVITY_SANDBOX_ENDPOINT,
-] as const;
+const AICODE_ENDPOINT = "https://aicode.googleapis.com";
+const AICODE_STREAM_PATH = "/v1alpha:streamGenerateContent?alt=sse";
+const AICODE_USER_INFO_PATH = "/v1alpha/userInfo";
+
+/** In-memory cache of resolved `entitlement.userTier` keyed by token fingerprint. */
+const aicodeResolvedTierCache = new Map<string, string>();
+
+function aicodeTokenCacheKey(accessToken: string): string {
+	return createHash("sha256").update(accessToken).digest("hex").slice(0, 16);
+}
+
+function extractResolvedTierFromError(errorText: string): string | undefined {
+	try {
+		const parsed = JSON.parse(errorText) as {
+			error?: {
+				details?: Array<{
+					reason?: string;
+					metadata?: { resolved_tier?: string };
+				}>;
+			};
+		};
+		for (const detail of parsed.error?.details ?? []) {
+			if (detail.reason === "USER_TIER_NOT_ENTITLED" && typeof detail.metadata?.resolved_tier === "string") {
+				const tier = detail.metadata.resolved_tier.trim();
+				if (tier.length > 0) return tier;
+			}
+		}
+	} catch {}
+	return undefined;
+}
+
+async function resolveAicodeUserTier(
+	endpoint: string,
+	accessToken: string,
+	userAgent: string,
+	fetcher: typeof fetch = fetch,
+	signal?: AbortSignal,
+): Promise<string> {
+	const cacheKey = aicodeTokenCacheKey(accessToken);
+	const cached = aicodeResolvedTierCache.get(cacheKey);
+	if (cached) return cached;
+
+	try {
+		const res = await fetcher(`${endpoint}${AICODE_USER_INFO_PATH}`, {
+			method: "GET",
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				"User-Agent": userAgent,
+			},
+			signal,
+		});
+		if (res.ok) {
+			const data = (await res.json()) as { legacyTier?: { id?: string } };
+			const tier = data.legacyTier?.id?.trim();
+			if (tier) {
+				aicodeResolvedTierCache.set(cacheKey, tier);
+				return tier;
+			}
+		}
+	} catch {}
+
+	return "standard-tier";
+}
 
 export {
 	ANTIGRAVITY_SYSTEM_INSTRUCTION,
@@ -102,6 +158,7 @@ export function prewarmCloudCodeConnection(): void {
 	if (hasPrewarmed) return;
 	hasPrewarmed = true;
 	try {
+		fetch(AICODE_ENDPOINT, { method: "HEAD", signal: AbortSignal.timeout(3000) }).catch(() => {});
 		fetch(DEFAULT_ENDPOINT, { method: "HEAD", signal: AbortSignal.timeout(3000) }).catch(() => {});
 	} catch {}
 }
@@ -262,34 +319,51 @@ interface CloudCodeAssistRequest {
 	requestId?: string;
 }
 
-interface CloudCodeAssistResponseChunk {
-	response?: {
-		candidates?: Array<{
-			content?: {
-				role: string;
-				parts?: Array<{
-					text?: string;
-					thought?: boolean;
-					thoughtSignature?: string;
-					functionCall?: {
-						name: string;
-						args: Record<string, unknown>;
-						id?: string;
-					};
-				}>;
-			};
-			finishReason?: string;
-		}>;
-		usageMetadata?: {
-			promptTokenCount?: number;
-			candidatesTokenCount?: number;
-			thoughtsTokenCount?: number;
-			totalTokenCount?: number;
-			cachedContentTokenCount?: number;
-		};
-		modelVersion?: string;
-		responseId?: string;
+interface AicodeGenerateContentRequest {
+	aicode: {
+		experience: string;
 	};
+	entitlement: {
+		userTier: string;
+	};
+	sessionId?: string;
+	contents: Content[];
+	systemInstruction?: { role?: string; parts: { text: string }[] };
+	generationConfig?: CloudCodeAssistRequest["request"]["generationConfig"];
+	tools?: { functionDeclarations: Record<string, unknown>[] }[] | undefined;
+	toolConfig?: CloudCodeAssistRequest["request"]["toolConfig"];
+}
+
+interface CloudCodeAssistResponsePayload {
+	candidates?: Array<{
+		content?: {
+			role: string;
+			parts?: Array<{
+				text?: string;
+				thought?: boolean;
+				thoughtSignature?: string;
+				functionCall?: {
+					name: string;
+					args: Record<string, unknown>;
+					id?: string;
+				};
+			}>;
+		};
+		finishReason?: string;
+	}>;
+	usageMetadata?: {
+		promptTokenCount?: number;
+		candidatesTokenCount?: number;
+		thoughtsTokenCount?: number;
+		totalTokenCount?: number;
+		cachedContentTokenCount?: number;
+	};
+	modelVersion?: string;
+	responseId?: string;
+}
+
+interface CloudCodeAssistResponseChunk extends CloudCodeAssistResponsePayload {
+	response?: CloudCodeAssistResponsePayload;
 	traceId?: string;
 }
 
@@ -374,17 +448,14 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			}
 
 			const baseUrl = model.baseUrl?.trim();
-			const endpoints = baseUrl && !baseUrl.includes("daily-cloudcode-pa")
-				? [baseUrl, ...ANTIGRAVITY_ENDPOINT_FALLBACKS.filter(e => e !== baseUrl)]
-				: isAntigravity
-					? ANTIGRAVITY_ENDPOINT_FALLBACKS
-					: [DEFAULT_ENDPOINT];
+			const aicodeBaseUrl =
+				baseUrl && !baseUrl.includes("cloudcode-pa.googleapis.com")
+					? baseUrl.replace(/\/+$/, "")
+					: AICODE_ENDPOINT;
+			const endpoints = isAntigravity
+				? [aicodeBaseUrl]
+				: [baseUrl && !baseUrl.includes("aicode.googleapis.com") ? baseUrl.replace(/\/+$/, "") : DEFAULT_ENDPOINT];
 
-			let requestBody = buildRequest(model, context, projectId, options, isAntigravity);
-			const replacementPayload = await options?.onPayload?.(requestBody, model);
-			if (replacementPayload !== undefined) {
-				requestBody = replacementPayload as typeof requestBody;
-			}
 			const headers = isAntigravity ? { "User-Agent": getAntigravityUserAgent() } : getGeminiCliHeaders(model.id);
 
 			const requestHeaders = {
@@ -396,7 +467,26 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				...(needsClaudeThinkingBetaHeader(model) ? { "anthropic-beta": CLAUDE_THINKING_BETA_HEADER } : {}),
 				...(options?.headers ?? {}),
 			};
-			const requestBodyJson = JSON.stringify(requestBody);
+
+			let requestBody: CloudCodeAssistRequest | AicodeGenerateContentRequest;
+			if (isAntigravity) {
+				const userTier = await resolveAicodeUserTier(
+					aicodeBaseUrl,
+					accessToken,
+					headers["User-Agent"],
+					options?.fetch ?? fetch,
+					options?.signal,
+				);
+				requestBody = buildAicodeRequest(model, context, userTier, options);
+			} else {
+				requestBody = buildRequest(model, context, projectId, options, false);
+			}
+
+			const replacementPayload = await options?.onPayload?.(requestBody, model);
+			if (replacementPayload !== undefined) {
+				requestBody = replacementPayload as typeof requestBody;
+			}
+			let requestBodyJson = JSON.stringify(requestBody);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -406,8 +496,9 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				headers: requestHeaders,
 			};
 
-			const response = await fetchWithRetry(
-				attempt => `${endpoints[Math.min(attempt, endpoints.length - 1)]}/v1internal:streamGenerateContent?alt=sse`,
+			const streamPath = isAntigravity ? AICODE_STREAM_PATH : "/v1internal:streamGenerateContent?alt=sse";
+			let response = await fetchWithRetry(
+				attempt => `${endpoints[Math.min(attempt, endpoints.length - 1)]}${streamPath}`,
 				{
 					method: "POST",
 					headers: requestHeaders,
@@ -419,10 +510,42 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					fetch: options?.fetch,
 				},
 			);
+			if (!response.ok && isAntigravity && response.status === 403) {
+				const errorText = await response.text();
+				const resolvedTier = extractResolvedTierFromError(errorText);
+				if (resolvedTier && "entitlement" in requestBody && requestBody.entitlement.userTier !== resolvedTier) {
+					aicodeResolvedTierCache.set(aicodeTokenCacheKey(accessToken), resolvedTier);
+					requestBody = {
+						...requestBody,
+						entitlement: { userTier: resolvedTier },
+					};
+					requestBodyJson = JSON.stringify(requestBody);
+					rawRequestDump.body = requestBody;
+					response = await fetchWithRetry(
+						attempt => `${endpoints[Math.min(attempt, endpoints.length - 1)]}${streamPath}`,
+						{
+							method: "POST",
+							headers: requestHeaders,
+							body: requestBodyJson,
+							signal: options?.signal,
+							maxAttempts: MAX_RETRIES + 1,
+							defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
+							maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
+							fetch: options?.fetch,
+						},
+					);
+				} else {
+					throw withHttpStatus(
+						new Error(`Antigravity AI Code API error (${response.status}): ${extractErrorMessage(errorText)}`),
+						response.status,
+					);
+				}
+			}
 			if (!response.ok) {
 				const errorText = await response.text();
+				const apiLabel = isAntigravity ? "Antigravity AI Code API" : "Cloud Code Assist API";
 				throw withHttpStatus(
-					new Error(`Cloud Code Assist API error (${response.status}): ${extractErrorMessage(errorText)}`),
+					new Error(`${apiLabel} error (${response.status}): ${extractErrorMessage(errorText)}`),
 					response.status,
 				);
 			}
@@ -468,8 +591,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					options?.signal,
 					event => options?.onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, model),
 				)) {
-					const responseData = chunk.response;
-					if (!responseData) continue;
+					const responseData = chunk.response ?? chunk;
+					if (!responseData || (!responseData.candidates && !responseData.usageMetadata)) continue;
 
 					const candidate = responseData.candidates?.[0];
 					if (candidate?.content?.parts) {
@@ -878,5 +1001,38 @@ export function buildRequest(
 					requestId: `agent-${randomUUID()}`,
 				}
 			: {}),
+	};
+}
+
+/**
+ * Builds a `google.gca.aicode.v1main.GenerateContentRequest` payload for
+ * `https://aicode.googleapis.com/v1alpha:streamGenerateContent?alt=sse`.
+ */
+export function buildAicodeRequest(
+	model: Model<"google-gemini-cli">,
+	context: Context,
+	userTier: string,
+	options: GoogleGeminiCliOptions = {},
+): AicodeGenerateContentRequest {
+	const legacy = buildRequest(model, context, "", options, true);
+	const req = legacy.request;
+	// aicode.googleapis.com/v1alpha rejects legacy cloudcode-pa's "VALIDATED" mode.
+	const toolConfig =
+		req.toolConfig && (req.toolConfig.functionCallingConfig.mode as string) === "VALIDATED"
+			? undefined
+			: req.toolConfig;
+	return {
+		aicode: {
+			experience: model.id,
+		},
+		entitlement: {
+			userTier,
+		},
+		...(req.sessionId ? { sessionId: req.sessionId } : {}),
+		contents: req.contents,
+		...(req.systemInstruction ? { systemInstruction: req.systemInstruction } : {}),
+		...(req.generationConfig ? { generationConfig: req.generationConfig } : {}),
+		...(req.tools ? { tools: req.tools } : {}),
+		...(toolConfig ? { toolConfig } : {}),
 	};
 }
