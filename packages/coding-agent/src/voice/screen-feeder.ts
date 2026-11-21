@@ -128,6 +128,12 @@ export class LiveScreenFeeder extends EventEmitter {
 		await this.sampleTick();
 	}
 
+	/** Capture a raw PNG/image buffer from the current source (for Set-of-Mark scanning). */
+	async captureRawBuffer(): Promise<Buffer | null> {
+		const targetSource = this.source === "off" ? "full" : this.source;
+		return this.captureSourceBuffer(targetSource);
+	}
+
 	/** Public single-tick trigger (also useful in tests). */
 	async sampleTick(): Promise<void> {
 		if (!this.running || this.inFlight || this.source === "off") return;

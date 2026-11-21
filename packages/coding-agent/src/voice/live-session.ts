@@ -18,6 +18,12 @@ import {
 } from "@aryee337/aery-ai";
 import type { FunctionCallPart, ToolDeclaration } from "@aryee337/aery-ai/providers/google-types";
 import { readAgyKeyringAccessToken } from "@aryee337/aery-ai/utils/oauth/agy-keyring";
+import {
+	type CompressedSomScreen,
+	getHyprlandActiveWindow,
+	paintSetOfMarkJpeg,
+	scanLinuxSomScreen,
+} from "../desktop/set-of-mark";
 import type { AuthStorage } from "../session/auth-storage";
 import { AntigravityLiveTransport, DEFAULT_ANTIGRAVITY_LIVE_MODEL } from "./antigravity-live-transport";
 import { LiveAudioIO, type LiveAudioIOOptions } from "./live-audio-io";
@@ -60,11 +66,10 @@ export const DEFAULT_LIVE_SYSTEM_INSTRUCTION =
 	"You are watching the user's screen in real time while conversing naturally via voice. " +
 	"Be concise, natural, and proactive. " +
 	"DESKTOP CONTROL RULES: " +
-	"1. Prefer deterministic actions over blind clicking: use list_windows, focus_window, switch_workspace, launch_app (with command/url), system_control, and keyboard shortcuts (press_key: ctrl+l, ctrl+t, ctrl+w, Return, Escape, alt+F4) whenever possible. " +
-	"2. For clicking visible text labels/buttons, call live_eye first or pass target='<visible text>' to click_at so OCR resolves the exact center automatically. " +
-	"3. ALL x, y, from_x, from_y, to_x, to_y coordinates MUST be on a 0..1000 normalized grid where (0,0) is top-left and (1000,1000) is bottom-right of the screen image (NEVER raw pixel values). " +
-	"4. For multi-step flows (focus -> click -> type with press_enter:true), prefer a single 'run' call with an 'actions' array for fast execution. " +
-	"5. After every tool call, inspect the fresh post-action screenshot attached to the tool response to verify your action succeeded before telling the user it is done; self-correct if it missed.";
+	"1. Prefer deterministic OS actions first: list_windows, focus_window, switch_workspace, launch_app (with command/url), system_control, and keyboard shortcuts (press_key: ctrl+l, ctrl+t, ctrl+w, Return, Escape, alt+F4). " +
+	"2. NEVER guess raw click coordinates on buttons, links, tabs, or text boxes! Call scan_screen first to get a numbered Set-of-Mark screenshot ([1], [2], [3]...) and element list, then call click_mark(mark_id) or type_mark(mark_id, text, press_enter). " +
+	"3. If you must use raw coordinates (click_at, drag_and_drop_at, scroll_at), ALL x/y values MUST be on a 0..1000 normalized grid where (0,0) is top-left and (1000,1000) is bottom-right. " +
+	"4. After every tool call, inspect the fresh post-action screenshot attached to the tool response to verify your action succeeded before telling the user it is done; self-correct if it missed.";
 
 export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 	{
@@ -72,14 +77,26 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 			{
 				name: "desktop_control",
 				description:
-					"Control the user's Linux desktop with sub-second precision. Actions: live_eye (OCR + UI layout + exact clickable word targets), list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run (fast multi-step batch), system_control (volume/media/brightness/lock/web_search). All x/y coordinates use a 0..1000 normalized grid.",
+					"Control the user's Linux desktop with Set-of-Mark precision. Actions: scan_screen (returns numbered [1]..[N] interactive elements + marked screenshot), click_mark (click exact element by mark_id), type_mark (click mark_id and type text), list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run (multi-step batch), system_control.",
 				parameters: {
 					type: "OBJECT",
 					properties: {
 						action: {
 							type: "STRING",
 							description:
-								"Action: live_eye, list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run, system_control",
+								"Action: scan_screen, click_mark, type_mark, list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run, system_control",
+						},
+						mark_id: {
+							type: "NUMBER",
+							description: "Numbered Set-of-Mark element ID from scan_screen (for click_mark / type_mark)",
+						},
+						double_click: {
+							type: "BOOLEAN",
+							description: "When true with click_mark, performs a double click",
+						},
+						button: {
+							type: "STRING",
+							description: "Mouse button for click_mark / click_at: left, right, middle",
 						},
 						x: { type: "NUMBER", description: "Normalized X coordinate (0..1000, left to right)" },
 						y: { type: "NUMBER", description: "Normalized Y coordinate (0..1000, top to bottom)" },
@@ -96,7 +113,7 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 							description: "Binary/command to launch for launch_app (e.g. 'brave', 'code', 'kitty', 'nautilus')",
 						},
 						url: { type: "STRING", description: "Optional URL to open with launch_app" },
-						text: { type: "STRING", description: "Text string to type for type_text" },
+						text: { type: "STRING", description: "Text string to type for type_mark / type_text" },
 						press_enter: { type: "BOOLEAN", description: "Press Return after typing text" },
 						key: { type: "STRING", description: "Key or combo for press_key (e.g. Return, Escape, ctrl+l, ctrl+t, Super+2)" },
 						direction: { type: "STRING", description: "Scroll direction for scroll_at: up, down, left, right" },
@@ -178,6 +195,7 @@ export class LiveSessionController extends EventEmitter {
 	private inFlightTools = new Map<string, AbortController>();
 	private backendMode: "gemini-bidi" | "antigravity-live" = "gemini-bidi";
 	private desktopTool?: { execute: (id: string, params: any, signal?: AbortSignal) => Promise<any> };
+	private lastSomScreen?: CompressedSomScreen;
 
 	constructor(options: LiveSessionOptions = {}) {
 		super();
@@ -458,6 +476,114 @@ export class LiveSessionController extends EventEmitter {
 				const { DesktopControlTool } = await import("../tools/desktop-control");
 				this.desktopTool = new DesktopControlTool();
 			}
+
+			const rawAction = typeof args.action === "string" ? args.action.trim() : "";
+
+			// 1. Set-of-Mark visual scan: AT-SPI2 + OCR + numbered corner badges painted onto the live JPEG
+			if (rawAction === "scan_screen") {
+				const rawBuf = await this.screen?.captureRawBuffer();
+				if (!rawBuf || rawBuf.length === 0) {
+					return { ok: false, error: "capture_failed", output: "Could not capture screen for scan_screen." };
+				}
+				const som = await scanLinuxSomScreen(rawBuf);
+				this.lastSomScreen = som;
+				try {
+					const markedJpeg = await paintSetOfMarkJpeg(rawBuf, som, 1280, 720, 74);
+					if (this.client?.ready) {
+						this.client.sendRealtimeVideo(markedJpeg.toString("base64"), "image/jpeg");
+					}
+				} catch {
+					// Keep going with text list + regular screen frame even if Pillow fails
+				}
+				return {
+					ok: true,
+					marks_count: som.ordered.length,
+					window: som.activeWindow?.title ?? "desktop",
+					output: som.text,
+				};
+			}
+
+			// 2. Set-of-Mark exact element click / type with Hyprland live focus gate
+			if (rawAction === "click_mark" || rawAction === "type_mark") {
+				const markId = Number(args.mark_id ?? args.index);
+				if (!Number.isFinite(markId) || markId < 1) {
+					return { ok: false, error: "missing_mark_id", output: "Provide a valid numeric mark_id from scan_screen." };
+				}
+				if (!this.lastSomScreen) {
+					return { ok: false, error: "no_scan", output: "No active scan_screen snapshot. Call scan_screen first." };
+				}
+				const el = this.lastSomScreen.elements.get(markId);
+				if (!el) {
+					return {
+						ok: false,
+						error: "mark_not_found",
+						output: `Mark [${markId}] not found (available: 1..${this.lastSomScreen.ordered.length}). Call scan_screen again.`,
+					};
+				}
+
+				// CUA-style live focus gate: refuse to click if the active window unexpectedly changed
+				const expectedAddr = this.lastSomScreen.activeWindow?.address;
+				if (expectedAddr) {
+					const liveWin = await getHyprlandActiveWindow();
+					if (liveWin?.address && liveWin.address !== expectedAddr) {
+						await this.screen?.captureNow().catch(() => {});
+						return {
+							ok: false,
+							error: "window_changed",
+							output: `Active window changed from "${this.lastSomScreen.activeWindow?.title}" to "${liveWin.title}". Call scan_screen again before clicking.`,
+						};
+					}
+				}
+
+				const clickAction = args.double_click
+					? "double_click"
+					: args.button === "right"
+						? "right_click"
+						: "click_at";
+				const clickParams = normalizeLiveDesktopArgs({
+					action: clickAction,
+					x: el.normX,
+					y: el.normY,
+					fast: true,
+				});
+				const clickRes = await this.desktopTool.execute(`live-mark-${Date.now()}`, clickParams, signal);
+				const clickErr = clickRes.details?.error && clickRes.details.error !== "none" ? String(clickRes.details.error) : null;
+				if (clickErr) {
+					await this.screen?.captureNow().catch(() => {});
+					return { ok: false, error: clickErr, output: `Failed to click [${markId}] "${el.label}": ${clickErr}` };
+				}
+
+				if (rawAction === "type_mark") {
+					const text = typeof args.text === "string" ? args.text : "";
+					if (text) {
+						await Bun.sleep(80);
+						const typeParams = normalizeLiveDesktopArgs({
+							action: "type_text",
+							text,
+							press_enter: Boolean(args.press_enter),
+							fast: true,
+						});
+						const typeRes = await this.desktopTool.execute(`live-type-${Date.now()}`, typeParams, signal);
+						const typeErr = typeRes.details?.error && typeRes.details.error !== "none" ? String(typeRes.details.error) : null;
+						if (typeErr) {
+							await this.screen?.captureNow().catch(() => {});
+							return { ok: false, error: typeErr, output: `Clicked [${markId}] but typing failed: ${typeErr}` };
+						}
+					}
+				}
+
+				// Smart post-action settle + fresh screenshot
+				await Bun.sleep(160);
+				await this.screen?.captureNow().catch(() => {});
+				return {
+					ok: true,
+					output:
+						rawAction === "type_mark"
+							? `Clicked [${markId}] "${el.label}" and typed "${String(args.text ?? "")}"${args.press_enter ? " + Enter" : ""}.`
+							: `Clicked [${markId}] "${el.label}" at (${el.normX}, ${el.normY}).`,
+				};
+			}
+
 			const normalized = normalizeLiveDesktopArgs(args);
 			const res = await this.desktopTool.execute(`live-${Date.now()}`, normalized, signal);
 			const textParts = (res.content ?? [])
@@ -470,7 +596,7 @@ export class LiveSessionController extends EventEmitter {
 			// Capture a fresh post-action screenshot for mutating actions so Gemini immediately sees the result
 			const action = String(normalized.action ?? "");
 			if (action !== "list_windows" && action !== "live_eye" && action !== "cursor_pos" && action !== "display_info") {
-				await Bun.sleep(220);
+				await Bun.sleep(180);
 				await this.screen?.captureNow().catch(() => {});
 			}
 
