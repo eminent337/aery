@@ -470,6 +470,120 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "live",
+		description: "Start or control a real-time Gemini Multimodal Live voice + screen share session",
+		inlineHint: "[start|stop|mute|screen <full|window|camera|off>|status]",
+		allowArgs: true,
+		subcommands: [
+			{ name: "start", description: "Start live voice + screen share session" },
+			{ name: "stop", description: "Stop active live session" },
+			{ name: "mute", description: "Toggle microphone mute" },
+			{ name: "screen", description: "Switch visual source (full|window|camera|off)" },
+			{ name: "status", description: "Show live session status" },
+		],
+		handle: async (command, runtime) => {
+			const {
+				LiveSessionController,
+				getActiveTuiLiveSession,
+				setActiveTuiLiveSession,
+			} = await import("../voice/live-session");
+			const parts = command.args.trim().split(/\s+/).filter(Boolean);
+			const sub = (parts[0] ?? "start").toLowerCase();
+			const existing = getActiveTuiLiveSession();
+
+			if (sub === "stop" || sub === "off") {
+				if (!existing?.isRunning) {
+					await runtime.output("No active Gemini Live session.");
+					return commandConsumed();
+				}
+				existing.stop();
+				setActiveTuiLiveSession(undefined);
+				await runtime.output("Gemini Live session stopped.");
+				return commandConsumed();
+			}
+
+			if (sub === "mute") {
+				if (!existing?.isRunning) {
+					await runtime.output("No active Gemini Live session. Run /live to start one.");
+					return commandConsumed();
+				}
+				const muted = existing.toggleMute();
+				await runtime.output(`Gemini Live mic ${muted ? "muted" : "unmuted"}.`);
+				return commandConsumed();
+			}
+
+			if (sub === "screen") {
+				if (!existing?.isRunning) {
+					await runtime.output("No active Gemini Live session. Run /live to start one.");
+					return commandConsumed();
+				}
+				const target = (parts[1] ?? "").toLowerCase();
+				if (target === "full" || target === "window" || target === "camera" || target === "off") {
+					existing.setScreenSource(target);
+					await runtime.output(`Gemini Live visual source set to: ${target}`);
+				} else {
+					const next = existing.cycleScreenSource();
+					await runtime.output(`Gemini Live visual source switched to: ${next}`);
+				}
+				return commandConsumed();
+			}
+
+			if (sub === "status") {
+				if (!existing?.isRunning) {
+					await runtime.output("Gemini Live: inactive. Run /live to start.");
+				} else {
+					await runtime.output(
+						`Gemini Live: ${existing.currentState} | Mic: ${existing.isMuted ? "MUTED" : "ON"} | Screen: ${existing.screenSource}`,
+					);
+				}
+				return commandConsumed();
+			}
+
+			if (existing?.isRunning) {
+				await runtime.output(
+					`Gemini Live is already running (${existing.currentState}, screen=${existing.screenSource}). Use /live mute, /live screen <full|window|camera|off>, or /live stop.`,
+				);
+				return commandConsumed();
+			}
+
+			const controller = new LiveSessionController({
+				authStorage: runtime.session.modelRegistry.authStorage,
+				source: "full",
+				fps: 1.0,
+				enableTools: true,
+			});
+
+			controller.on("transcript", ev => {
+				const prefix = ev.role === "user" ? "[Live You]" : "[Live Aery]";
+				void runtime.output(`${prefix} ${ev.text}`);
+			});
+			controller.on("toolStart", info => {
+				void runtime.output(`[Live Tool] ${info.name}(${JSON.stringify(info.args)})`);
+			});
+			controller.on("error", err => {
+				void runtime.output(`[Live Error] ${err instanceof Error ? err.message : String(err)}`);
+			});
+			controller.on("close", () => {
+				if (getActiveTuiLiveSession() === controller) {
+					setActiveTuiLiveSession(undefined);
+				}
+			});
+
+			try {
+				await controller.start();
+				setActiveTuiLiveSession(controller);
+				await runtime.output(
+					"Gemini Live started (Mic: ON, Screen: full @ 1fps, Tools: ON). Use /live mute, /live screen <full|window|camera|off>, or /live stop.",
+				);
+			} catch (err) {
+				await runtime.output(
+					`Failed to start Gemini Live: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+			return commandConsumed();
+		},
+	},
+	{
 		name: "loop",
 		description:
 			"Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Esc cancels the current iteration; /loop again to disable.",

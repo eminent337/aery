@@ -3,7 +3,7 @@
  *
  * Models the bidirectional WebSocket streaming protocol used for low-latency
  * audio, vision, and tool interaction:
- *   wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent
+ *   wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent
  */
 
 import type { Content, FunctionCallPart, FunctionResponsePart, ToolDeclaration } from "./google-types";
@@ -45,6 +45,8 @@ export interface BidiSetupConfig {
 	generationConfig?: LiveGenerationConfig;
 	systemInstruction?: Content | { role?: string; parts: { text: string }[] };
 	tools?: ToolDeclaration[];
+	inputAudioTranscription?: Record<string, unknown>;
+	outputAudioTranscription?: Record<string, unknown>;
 }
 
 export interface BidiSetupMessage {
@@ -63,7 +65,10 @@ export interface RealtimeMediaChunk {
 
 export interface BidiRealtimeInputMessage {
 	realtimeInput: {
-		mediaChunks: RealtimeMediaChunk[];
+		mediaChunks?: RealtimeMediaChunk[];
+		audio?: RealtimeMediaChunk;
+		video?: RealtimeMediaChunk;
+		text?: string;
 	};
 }
 
@@ -95,6 +100,10 @@ export interface BidiSetupCompleteMessage {
 	setupComplete: Record<string, unknown>;
 }
 
+export interface BidiTranscription {
+	text?: string;
+}
+
 export interface BidiServerContentMessage {
 	serverContent: {
 		modelTurn?: {
@@ -107,6 +116,8 @@ export interface BidiServerContentMessage {
 				};
 			}>;
 		};
+		inputTranscription?: BidiTranscription;
+		outputTranscription?: BidiTranscription;
 		turnComplete?: boolean;
 		interrupted?: boolean;
 	};
