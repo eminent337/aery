@@ -70,8 +70,14 @@ describe("encodeJpegBuffer & LiveScreenFeeder", () => {
 		});
 		feeder.on("frame", f => frames.push(f));
 
+		const waitForFrames = async (target: number) => {
+			for (let i = 0; i < 40 && frames.length < target; i++) {
+				await Bun.sleep(50);
+			}
+		};
+
 		feeder.start();
-		await Bun.sleep(250);
+		await waitForFrames(1);
 		const countAfterFirst = frames.length;
 		expect(countAfterFirst).toBe(1);
 		const decoded = Buffer.from(frames[0]!.data, "base64");
@@ -84,7 +90,7 @@ describe("encodeJpegBuffer & LiveScreenFeeder", () => {
 
 		// Switching source clears gate and emits a new frame
 		feeder.setSource("window");
-		await Bun.sleep(250);
+		await waitForFrames(2);
 		expect(frames.length).toBe(2);
 		expect(frames[1]!.source).toBe("window");
 

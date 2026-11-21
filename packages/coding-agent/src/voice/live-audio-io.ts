@@ -136,7 +136,8 @@ export class LiveAudioIO extends EventEmitter {
 
 	private resolveMicCommand(): [string, string[]] {
 		if (this.hasCommand("pw-record")) {
-			const args = ["--rate", "16000", "--channels", "1", "--format", "s16"];
+			// --raw is critical: without it, pw-record outputs big-endian Sun .snd (AU) to stdout!
+			const args = ["--raw", "--rate", "16000", "--channels", "1", "--format", "s16"];
 			if (this.inputDevice) args.push("--target", this.inputDevice);
 			args.push("-");
 			return ["pw-record", args];
@@ -172,7 +173,7 @@ export class LiveAudioIO extends EventEmitter {
 
 	private resolvePlayCommand(): [string, string[]] {
 		if (this.hasCommand("pw-play")) {
-			return ["pw-play", ["--rate", "24000", "--channels", "1", "--format", "s16", "-"]];
+			return ["pw-play", ["--raw", "--rate", "24000", "--channels", "1", "--format", "s16", "-"]];
 		}
 		if (this.hasCommand("paplay")) {
 			return ["paplay", ["--raw", "--format=s16le", "--rate=24000", "--channels=1", "--latency-msec=60"]];
