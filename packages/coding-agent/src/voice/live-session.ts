@@ -17,7 +17,9 @@ import {
 	type GeminiLiveClientOptions,
 } from "@aryee337/aery-ai";
 import type { FunctionCallPart, ToolDeclaration } from "@aryee337/aery-ai/providers/google-types";
+import { readAgyKeyringAccessToken } from "@aryee337/aery-ai/utils/oauth/agy-keyring";
 import type { AuthStorage } from "../session/auth-storage";
+import { AntigravityLiveTransport, DEFAULT_ANTIGRAVITY_LIVE_MODEL } from "./antigravity-live-transport";
 import { LiveAudioIO, type LiveAudioIOOptions } from "./live-audio-io";
 import { LiveScreenFeeder, type LiveScreenSource, type ScreenFeederOptions } from "./screen-feeder";
 
@@ -119,17 +121,24 @@ export async function resolveGeminiLiveCredentials(options: {
 	return {};
 }
 
+export type LiveTransportLike = GeminiLiveClient | AntigravityLiveTransport;
+
 export class LiveSessionController extends EventEmitter {
 	private options: LiveSessionOptions;
-	private client?: GeminiLiveClient;
+	private client?: LiveTransportLike;
 	private audio?: LiveAudioIO;
 	private screen?: LiveScreenFeeder;
 	private state: LiveSessionState = "idle";
 	private inFlightTools = new Map<string, AbortController>();
+	private backendMode: "gemini-bidi" | "antigravity-live" = "gemini-bidi";
 
 	constructor(options: LiveSessionOptions = {}) {
 		super();
 		this.options = options;
+	}
+
+	get activeBackend(): "gemini-bidi" | "antigravity-live" {
+		return this.backendMode;
 	}
 
 	get currentState(): LiveSessionState {
@@ -163,41 +172,61 @@ export class LiveSessionController extends EventEmitter {
 			accessToken: this.options.accessToken,
 			authStorage: this.options.authStorage,
 		});
-		if (!creds.apiKey && !creds.accessToken) {
-			this.setState("stopped");
-			throw new Error(
-				"Gemini Live requires GEMINI_API_KEY (or a logged-in google / google-aistudio credential in Aery).",
-			);
-		}
 
-		const model = this.options.model ?? DEFAULT_GEMINI_LIVE_MODEL;
-		const voice = this.options.voice ?? "Aoede";
 		const enableTools = this.options.enableTools ?? true;
 		const tools = enableTools ? (this.options.toolDeclarations ?? DEFAULT_LIVE_TOOL_DECLARATIONS) : undefined;
+		const systemInstructionText = this.options.systemInstruction ?? DEFAULT_LIVE_SYSTEM_INSTRUCTION;
 
-		const clientOpts: GeminiLiveClientOptions = {
-			...creds,
-			model,
-			setupConfig: {
-				generationConfig: {
-					responseModalities: ["AUDIO"],
-					speechConfig: {
-						voiceConfig: {
-							prebuiltVoiceConfig: { voiceName: voice },
+		if (creds.apiKey || creds.accessToken) {
+			this.backendMode = "gemini-bidi";
+			const model = this.options.model ?? DEFAULT_GEMINI_LIVE_MODEL;
+			const voice = this.options.voice ?? "Aoede";
+			const clientOpts: GeminiLiveClientOptions = {
+				...creds,
+				model,
+				setupConfig: {
+					generationConfig: {
+						responseModalities: ["AUDIO"],
+						speechConfig: {
+							voiceConfig: {
+								prebuiltVoiceConfig: { voiceName: voice },
+							},
 						},
 					},
+					systemInstruction: {
+						role: "system",
+						parts: [{ text: systemInstructionText }],
+					},
+					...(tools && tools.length > 0 ? { tools } : {}),
+					inputAudioTranscription: {},
+					outputAudioTranscription: {},
 				},
-				systemInstruction: {
-					role: "system",
-					parts: [{ text: this.options.systemInstruction ?? DEFAULT_LIVE_SYSTEM_INSTRUCTION }],
-				},
-				...(tools && tools.length > 0 ? { tools } : {}),
-				inputAudioTranscription: {},
-				outputAudioTranscription: {},
-			},
-		};
-
-		this.client = this.options.createClient ? this.options.createClient(clientOpts) : new GeminiLiveClient(clientOpts);
+			};
+			this.client = this.options.createClient
+				? this.options.createClient(clientOpts)
+				: new GeminiLiveClient(clientOpts);
+		} else {
+			// Zero-API-key path: automatically use your existing Antigravity / agy OAuth login
+			// with Gemini 4 Neon multimodal audio+image + local Piper neural TTS.
+			const agyToken = await readAgyKeyringAccessToken();
+			if (!agyToken) {
+				this.setState("stopped");
+				throw new Error(
+					"No Gemini API key or Antigravity login found. Sign in with `agy` or set GEMINI_API_KEY.",
+				);
+			}
+			this.backendMode = "antigravity-live";
+			const agyModel =
+				this.options.model && !this.options.model.includes("native-audio") && !this.options.model.includes("2.0-flash-exp")
+					? this.options.model
+					: DEFAULT_ANTIGRAVITY_LIVE_MODEL;
+			this.client = new AntigravityLiveTransport({
+				accessToken: agyToken,
+				model: agyModel,
+				systemInstruction: systemInstructionText,
+				tools,
+			});
+		}
 		this.audio = this.options.createAudio
 			? this.options.createAudio({ muted: this.options.muted })
 			: new LiveAudioIO({ muted: this.options.muted });
