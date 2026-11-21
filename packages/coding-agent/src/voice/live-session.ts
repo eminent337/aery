@@ -66,19 +66,25 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 			{
 				name: "desktop_control",
 				description:
-					"Inspect or interact with the user's Linux desktop (list_windows, focus_window, click_at, type_text, press_key, scroll, screenshot, launch_app).",
+					"Control the user's Linux desktop: list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, scroll, type_text, press_key, read_ui_tree, click_element, batch.",
 				parameters: {
 					type: "OBJECT",
 					properties: {
 						action: {
 							type: "STRING",
 							description:
-								"Action to run: list_windows, focus_window, click_at, type_text, press_key, scroll, screenshot, launch_app",
+								"Action: list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, scroll, type_text, press_key, read_ui_tree, click_element, batch",
 						},
-						x: { type: "NUMBER", description: "X pixel coordinate for click_at or scroll" },
-						y: { type: "NUMBER", description: "Y pixel coordinate for click_at or scroll" },
-						text: { type: "STRING", description: "Text to type or window title/app name" },
-						key: { type: "STRING", description: "Key combo to press (e.g. Return, ctrl+l)" },
+						x: { type: "NUMBER", description: "X pixel coordinate" },
+						y: { type: "NUMBER", description: "Y pixel coordinate" },
+						text: { type: "STRING", description: "Text to type, window title, app name, or UI element name" },
+						key: { type: "STRING", description: "Key combo to press (e.g. Return, ctrl+l, Super+2)" },
+						direction: { type: "STRING", description: "Scroll direction: up, down, left, right" },
+						count: { type: "NUMBER", description: "Scroll tick count (1-20)" },
+						workspace: { type: "NUMBER", description: "Workspace number for switch_workspace (1-based)" },
+						window_id: { type: "STRING", description: "Window ID from list_windows" },
+						app: { type: "STRING", description: "Application command/name for launch_app or focus_window" },
+						element_name: { type: "STRING", description: "Accessible UI element name for click_element" },
 					},
 					required: ["action"],
 				},
@@ -407,33 +413,28 @@ export class LiveSessionController extends EventEmitter {
 			return this.options.toolExecutor(name, args, signal);
 		}
 		if (name === "desktop_control") {
-			const { detectPlatformDriver } = await import("../tools/desktop-drivers");
-			const driver = detectPlatformDriver();
-			const action = String(args.action ?? "");
-			if (action === "list_windows") {
-				const windows = await driver.windows.listWindows();
-				return { windows };
+			const { DesktopControlTool } = await import("../tools/desktop-control");
+			const tool = new DesktopControlTool();
+			const normalized: Record<string, unknown> = { ...args };
+			// Map convenient voice aliases to DesktopControlTool's schema fields
+			if (normalized.action === "launch_app" && !normalized.app && typeof normalized.text === "string") {
+				normalized.app = normalized.text;
 			}
-			if (action === "focus_window" && typeof args.text === "string") {
-				const windows = await driver.windows.listWindows();
-				const match = windows.find(w => w.title.toLowerCase().includes(String(args.text).toLowerCase()));
-				if (!match) return { error: `No window matching "${args.text}"` };
-				await driver.windows.focusWindow(match.id);
-				return { ok: true, focused: match.title };
+			if (normalized.action === "focus_window" && !normalized.title && typeof normalized.text === "string") {
+				normalized.title = normalized.text;
 			}
-			if (action === "click_at" && typeof args.x === "number" && typeof args.y === "number") {
-				await driver.input.clickAt(args.x, args.y);
-				return { ok: true, x: args.x, y: args.y };
+			if (normalized.action === "click_element" && !normalized.element_name && typeof normalized.text === "string") {
+				normalized.element_name = normalized.text;
 			}
-			if (action === "type_text" && typeof args.text === "string") {
-				await driver.input.typeText(args.text);
-				return { ok: true };
-			}
-			if (action === "press_key" && typeof args.key === "string") {
-				await driver.input.pressKey(args.key);
-				return { ok: true, key: args.key };
-			}
-			return { error: `Unsupported desktop_control action "${action}" in standalone live mode.` };
+			const res = await tool.execute(`live-${Date.now()}`, normalized as any, signal);
+			const textParts = (res.content ?? [])
+				.filter((c): c is { type: "text"; text: string } => c.type === "text")
+				.map(c => c.text)
+				.join("\n");
+			return {
+				ok: true,
+				output: textParts || "Action completed.",
+			};
 		}
 		return { error: `Unknown tool "${name}"` };
 	}

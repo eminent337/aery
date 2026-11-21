@@ -6,6 +6,7 @@ import {
 	GeminiLiveClient,
 	type GeminiLiveWebSocketLike,
 } from "@aryee337/aery-ai";
+import { buildAeryLiveServiceUnit } from "../src/commands/live";
 import { encodeJpegBuffer } from "../src/tools/screen-buffer";
 import { LIVE_MIC_CHUNK_BYTES, LiveAudioIO } from "../src/voice/live-audio-io";
 import { LiveSessionController } from "../src/voice/live-session";
@@ -232,5 +233,15 @@ describe("LiveSessionController", () => {
 
 		controller.stop();
 		expect(controller.currentState).toBe("stopped");
+	});
+});
+
+describe("buildAeryLiveServiceUnit", () => {
+	it("generates a hardened systemd --user unit with graphical + PipeWire ordering", () => {
+		const unit = buildAeryLiveServiceUnit({ execPath: "/usr/local/bin/aery", source: "full", fps: 1.0 });
+		expect(unit).toContain("ExecStart=/usr/local/bin/aery live --source full --fps 1 --voice Aoede");
+		expect(unit).toContain("After=graphical-session.target pipewire.service pipewire-pulse.service");
+		expect(unit).toContain("NoNewPrivileges=true");
+		expect(unit).toContain("PassEnvironment=");
 	});
 });
