@@ -72,6 +72,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 	private inSpeech = false;
 	private silenceMs = 0;
 	private bargeInHits = 0;
+	private ambientRms = 0.008;
 	private turnInFlight = false;
 	private activeAbort?: AbortController;
 
@@ -134,13 +135,18 @@ export class AntigravityLiveTransport extends EventEmitter {
 		const pcm = Buffer.from(base64Pcm16k, "base64");
 		if (pcm.length === 0) return;
 
-		const rms = computeRms(pcm);
+		// computeRms returns int16 scale (0..32767); normalize to 0..1
+		const rms = computeRms(pcm) / 32768;
 		const speakingNow = this.voiceEngine?.isSpeaking ?? false;
 
+		// Adaptive thresholds above ambient room floor
+		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 2.5);
+		const effectiveBargeInThreshold = Math.max(this.bargeInRmsThreshold, this.ambientRms * 5.0);
+
 		if (speakingNow) {
-			if (rms >= this.bargeInRmsThreshold) {
+			if (rms >= effectiveBargeInThreshold) {
 				this.bargeInHits++;
-				if (this.bargeInHits >= 2) {
+				if (this.bargeInHits >= 3) {
 					this.bargeInHits = 0;
 					this.voiceEngine?.stopSpeaking();
 					this.activeAbort?.abort();
@@ -158,9 +164,13 @@ export class AntigravityLiveTransport extends EventEmitter {
 		this.bargeInHits = 0;
 
 		if (!this.inSpeech) {
+			// Track ambient noise floor slowly when idle
+			if (rms < effectiveSpeechThreshold) {
+				this.ambientRms = this.ambientRms * 0.92 + rms * 0.08;
+			}
 			this.preRollChunks.push(pcm);
-			if (this.preRollChunks.length > 2) this.preRollChunks.shift();
-			if (rms >= this.speechRmsThreshold) {
+			if (this.preRollChunks.length > 3) this.preRollChunks.shift();
+			if (rms >= effectiveSpeechThreshold) {
 				this.inSpeech = true;
 				this.silenceMs = 0;
 				this.speechChunks = [...this.preRollChunks];
@@ -171,7 +181,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 
 		// Currently inside a spoken utterance
 		this.speechChunks.push(pcm);
-		if (rms < this.speechRmsThreshold) {
+		if (rms < effectiveSpeechThreshold * 0.75) {
 			this.silenceMs += 100;
 		} else {
 			this.silenceMs = 0;
@@ -183,7 +193,8 @@ export class AntigravityLiveTransport extends EventEmitter {
 			this.speechChunks = [];
 			this.inSpeech = false;
 			this.silenceMs = 0;
-			if (utterance.length >= 6400) {
+			// Require at least 400ms of audio so brief clicks/taps don't trigger turns
+			if (utterance.length >= 12800) {
 				void this.sendAudioTurn(utterance);
 			}
 		}
