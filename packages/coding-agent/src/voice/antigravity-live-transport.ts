@@ -211,7 +211,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 		void this.runModelTurn({ role: "user", parts });
 	}
 
-	/** Return tool execution results back to Gemini 4 Neon to continue the turn. */
+	/** Return tool execution results back to Gemini 4 Neon (with a fresh post-action screen frame) to continue the turn. */
 	sendToolResponse(responses: FunctionResponsePart[]): void {
 		if (!this.connected || responses.length === 0) return;
 		const parts: ConversationPart[] = responses.map(r => ({
@@ -221,6 +221,9 @@ export class AntigravityLiveTransport extends EventEmitter {
 				response: r.response,
 			},
 		}));
+		if (this.latestScreenJpeg) {
+			parts.push({ inlineData: { mimeType: "image/jpeg", data: this.latestScreenJpeg } });
+		}
 		void this.runModelTurn({ role: "user", parts });
 	}
 

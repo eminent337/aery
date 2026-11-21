@@ -9,7 +9,7 @@ import {
 import { buildAeryLiveServiceUnit } from "../src/commands/live";
 import { encodeJpegBuffer } from "../src/tools/screen-buffer";
 import { LIVE_MIC_CHUNK_BYTES, LiveAudioIO } from "../src/voice/live-audio-io";
-import { LiveSessionController } from "../src/voice/live-session";
+import { LiveSessionController, normalizeLiveDesktopArgs } from "../src/voice/live-session";
 import { LiveScreenFeeder } from "../src/voice/screen-feeder";
 
 class FakeChildProcess extends EventEmitter {
@@ -243,5 +243,71 @@ describe("buildAeryLiveServiceUnit", () => {
 		expect(unit).toContain("After=graphical-session.target pipewire.service pipewire-pulse.service");
 		expect(unit).toContain("NoNewPrivileges=true");
 		expect(unit).toContain("PassEnvironment=");
+	});
+});
+
+describe("normalizeLiveDesktopArgs", () => {
+	it("forces normalized_1000 and fast:true on pointer actions and maps aliases cleanly", () => {
+		expect(normalizeLiveDesktopArgs({ action: "click_at", x: 500, y: 250 })).toEqual({
+			action: "click_at",
+			x: 500,
+			y: 250,
+			fast: true,
+			coordinate_system: "normalized_1000",
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "double_click", x: 300, y: 400 })).toEqual({
+			action: "double_click",
+			x: 300,
+			y: 400,
+			fast: true,
+			coordinate_system: "normalized_1000",
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "launch_app", app: "brave", url: "https://example.com" })).toMatchObject({
+			action: "launch_app",
+			command: "brave https://example.com",
+			fast: true,
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "focus_window", text: "Brave" })).toMatchObject({
+			action: "focus_window",
+			app: "Brave",
+			query: "Brave",
+			target: "Brave",
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "switch_workspace", workspace: 2 })).toMatchObject({
+			action: "switch_workspace",
+			workspace: "2",
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "read_ui_tree" })).toMatchObject({
+			action: "live_eye",
+			fast: true,
+		});
+
+		expect(normalizeLiveDesktopArgs({ action: "click_element", element_name: "Submit" })).toMatchObject({
+			action: "click_at",
+			target: "Submit",
+			fast: true,
+		});
+
+		expect(
+			normalizeLiveDesktopArgs({
+				action: "run",
+				actions: [
+					{ action: "click_at", x: 100, y: 200 },
+					{ action: "type_text", text: "hi", press_enter: true },
+				],
+			}),
+		).toMatchObject({
+			action: "run",
+			fast: true,
+			actions: [
+				{ action: "click_at", x: 100, y: 200, coordinate_system: "normalized_1000", fast: true },
+				{ action: "type_text", text: "hi", press_enter: true, fast: true },
+			],
+		});
 	});
 });

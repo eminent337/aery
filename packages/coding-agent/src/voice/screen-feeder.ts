@@ -121,6 +121,13 @@ export class LiveScreenFeeder extends EventEmitter {
 		return next;
 	}
 
+	/** Immediately capture and emit a fresh frame (bypassing the duplicate-frame gate). */
+	async captureNow(): Promise<void> {
+		if (!this.running || this.source === "off") return;
+		this.lastFrameHash = undefined;
+		await this.sampleTick();
+	}
+
 	/** Public single-tick trigger (also useful in tests). */
 	async sampleTick(): Promise<void> {
 		if (!this.running || this.inFlight || this.source === "off") return;

@@ -56,9 +56,15 @@ export interface LiveSessionOptions {
 }
 
 export const DEFAULT_LIVE_SYSTEM_INSTRUCTION =
-	"You are Aery's real-time multimodal desktop assistant (like Gemini Live). " +
+	"You are Aery's real-time multimodal desktop assistant (like Gemini Live) controlling the user's Linux desktop. " +
 	"You are watching the user's screen in real time while conversing naturally via voice. " +
-	"Be concise, natural, and proactive. When the user asks you to interact with their desktop or run actions, call the available tools.";
+	"Be concise, natural, and proactive. " +
+	"DESKTOP CONTROL RULES: " +
+	"1. Prefer deterministic actions over blind clicking: use list_windows, focus_window, switch_workspace, launch_app (with command/url), system_control, and keyboard shortcuts (press_key: ctrl+l, ctrl+t, ctrl+w, Return, Escape, alt+F4) whenever possible. " +
+	"2. For clicking visible text labels/buttons, call live_eye first or pass target='<visible text>' to click_at so OCR resolves the exact center automatically. " +
+	"3. ALL x, y, from_x, from_y, to_x, to_y coordinates MUST be on a 0..1000 normalized grid where (0,0) is top-left and (1000,1000) is bottom-right of the screen image (NEVER raw pixel values). " +
+	"4. For multi-step flows (focus -> click -> type with press_enter:true), prefer a single 'run' call with an 'actions' array for fast execution. " +
+	"5. After every tool call, inspect the fresh post-action screenshot attached to the tool response to verify your action succeeded before telling the user it is done; self-correct if it missed.";
 
 export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 	{
@@ -66,25 +72,59 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 			{
 				name: "desktop_control",
 				description:
-					"Control the user's Linux desktop: list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, scroll, type_text, press_key, read_ui_tree, click_element, batch.",
+					"Control the user's Linux desktop with sub-second precision. Actions: live_eye (OCR + UI layout + exact clickable word targets), list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run (fast multi-step batch), system_control (volume/media/brightness/lock/web_search). All x/y coordinates use a 0..1000 normalized grid.",
 				parameters: {
 					type: "OBJECT",
 					properties: {
 						action: {
 							type: "STRING",
 							description:
-								"Action: list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, scroll, type_text, press_key, read_ui_tree, click_element, batch",
+								"Action: live_eye, list_windows, focus_window, close_window, launch_app, switch_workspace, click_at, double_click, right_click, move_cursor, drag_and_drop_at, scroll_at, type_text, press_key, run, system_control",
 						},
-						x: { type: "NUMBER", description: "X pixel coordinate" },
-						y: { type: "NUMBER", description: "Y pixel coordinate" },
-						text: { type: "STRING", description: "Text to type, window title, app name, or UI element name" },
-						key: { type: "STRING", description: "Key combo to press (e.g. Return, ctrl+l, Super+2)" },
-						direction: { type: "STRING", description: "Scroll direction: up, down, left, right" },
-						count: { type: "NUMBER", description: "Scroll tick count (1-20)" },
-						workspace: { type: "NUMBER", description: "Workspace number for switch_workspace (1-based)" },
-						window_id: { type: "STRING", description: "Window ID from list_windows" },
-						app: { type: "STRING", description: "Application command/name for launch_app or focus_window" },
-						element_name: { type: "STRING", description: "Accessible UI element name for click_element" },
+						x: { type: "NUMBER", description: "Normalized X coordinate (0..1000, left to right)" },
+						y: { type: "NUMBER", description: "Normalized Y coordinate (0..1000, top to bottom)" },
+						from_x: { type: "NUMBER", description: "Drag start normalized X (0..1000)" },
+						from_y: { type: "NUMBER", description: "Drag start normalized Y (0..1000)" },
+						to_x: { type: "NUMBER", description: "Drag end normalized X (0..1000)" },
+						to_y: { type: "NUMBER", description: "Drag end normalized Y (0..1000)" },
+						target: {
+							type: "STRING",
+							description: "Window title/class for focus_window/close_window, or exact visible OCR word/button label for click_at",
+						},
+						command: {
+							type: "STRING",
+							description: "Binary/command to launch for launch_app (e.g. 'brave', 'code', 'kitty', 'nautilus')",
+						},
+						url: { type: "STRING", description: "Optional URL to open with launch_app" },
+						text: { type: "STRING", description: "Text string to type for type_text" },
+						press_enter: { type: "BOOLEAN", description: "Press Return after typing text" },
+						key: { type: "STRING", description: "Key or combo for press_key (e.g. Return, Escape, ctrl+l, ctrl+t, Super+2)" },
+						direction: { type: "STRING", description: "Scroll direction for scroll_at: up, down, left, right" },
+						count: { type: "NUMBER", description: "Scroll tick count (1-20) or repeat count" },
+						workspace: { type: "STRING", description: "Workspace number or name for switch_workspace (e.g. '1', '2')" },
+						subAction: {
+							type: "STRING",
+							description: "For system_control: volume, media, brightness, lock, web_search",
+						},
+						actions: {
+							type: "ARRAY",
+							description: "For action='run': array of sequential action step objects to execute at native speed",
+							items: {
+								type: "OBJECT",
+								properties: {
+									action: { type: "STRING" },
+									target: { type: "STRING" },
+									x: { type: "NUMBER" },
+									y: { type: "NUMBER" },
+									text: { type: "STRING" },
+									key: { type: "STRING" },
+									press_enter: { type: "BOOLEAN" },
+									direction: { type: "STRING" },
+									count: { type: "NUMBER" },
+									wait_ms: { type: "NUMBER" },
+								},
+							},
+						},
 					},
 					required: ["action"],
 				},
@@ -137,6 +177,7 @@ export class LiveSessionController extends EventEmitter {
 	private state: LiveSessionState = "idle";
 	private inFlightTools = new Map<string, AbortController>();
 	private backendMode: "gemini-bidi" | "antigravity-live" = "gemini-bidi";
+	private desktopTool?: { execute: (id: string, params: any, signal?: AbortSignal) => Promise<any> };
 
 	constructor(options: LiveSessionOptions = {}) {
 		super();
@@ -413,31 +454,133 @@ export class LiveSessionController extends EventEmitter {
 			return this.options.toolExecutor(name, args, signal);
 		}
 		if (name === "desktop_control") {
-			const { DesktopControlTool } = await import("../tools/desktop-control");
-			const tool = new DesktopControlTool();
-			const normalized: Record<string, unknown> = { ...args };
-			// Map convenient voice aliases to DesktopControlTool's schema fields
-			if (normalized.action === "launch_app" && !normalized.app && typeof normalized.text === "string") {
-				normalized.app = normalized.text;
+			if (!this.desktopTool) {
+				const { DesktopControlTool } = await import("../tools/desktop-control");
+				this.desktopTool = new DesktopControlTool();
 			}
-			if (normalized.action === "focus_window" && !normalized.title && typeof normalized.text === "string") {
-				normalized.title = normalized.text;
-			}
-			if (normalized.action === "click_element" && !normalized.element_name && typeof normalized.text === "string") {
-				normalized.element_name = normalized.text;
-			}
-			const res = await tool.execute(`live-${Date.now()}`, normalized as any, signal);
+			const normalized = normalizeLiveDesktopArgs(args);
+			const res = await this.desktopTool.execute(`live-${Date.now()}`, normalized, signal);
 			const textParts = (res.content ?? [])
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
+				.filter((c: unknown): c is { type: "text"; text: string } => {
+					return typeof c === "object" && c !== null && (c as { type?: string }).type === "text";
+				})
+				.map((c: { text: string }) => c.text)
 				.join("\n");
+
+			// Capture a fresh post-action screenshot for mutating actions so Gemini immediately sees the result
+			const action = String(normalized.action ?? "");
+			if (action !== "list_windows" && action !== "live_eye" && action !== "cursor_pos" && action !== "display_info") {
+				await Bun.sleep(220);
+				await this.screen?.captureNow().catch(() => {});
+			}
+
+			const hasError = Boolean(res.details?.error && res.details.error !== "none");
 			return {
-				ok: true,
+				ok: !hasError,
+				...(hasError ? { error: String(res.details.error) } : {}),
 				output: textParts || "Action completed.",
 			};
 		}
 		return { error: `Unknown tool "${name}"` };
 	}
+}
+
+const POINTER_ACTIONS = new Set([
+	"click_at",
+	"click",
+	"double_click",
+	"right_click",
+	"middle_click",
+	"move_cursor",
+	"drag_and_drop_at",
+	"scroll_at",
+	"scroll",
+]);
+
+/** Normalize Live voice/vision desktop_control arguments to DesktopControlTool's exact schema. */
+export function normalizeLiveDesktopArgs(args: Record<string, unknown>): Record<string, unknown> {
+	const normalized: Record<string, unknown> = { ...args };
+	let action = typeof normalized.action === "string" ? normalized.action.trim() : "";
+
+	if (action === "read_ui_tree") {
+		action = "live_eye";
+	} else if (action === "click_element") {
+		action = "click_at";
+		if (!normalized.target && typeof normalized.element_name === "string") {
+			normalized.target = normalized.element_name;
+		}
+	} else if (action === "scroll") {
+		action = "scroll_at";
+	}
+	normalized.action = action;
+
+	// Default to native compositor speed (fast: true) unless explicitly disabled
+	if (normalized.fast === undefined) {
+		normalized.fast = true;
+	}
+
+	// Ensure ALL pointer actions consistently use 0..1000 normalized coordinates
+	if (
+		POINTER_ACTIONS.has(action) &&
+		normalized.coordinate_system === undefined &&
+		(normalized.x !== undefined ||
+			normalized.y !== undefined ||
+			normalized.from_x !== undefined ||
+			normalized.to_x !== undefined)
+	) {
+		normalized.coordinate_system = "normalized_1000";
+	}
+
+	if (action === "launch_app") {
+		const cmd =
+			(typeof normalized.command === "string" && normalized.command.trim()) ||
+			(typeof normalized.app === "string" && normalized.app.trim()) ||
+			(typeof normalized.text === "string" && normalized.text.trim()) ||
+			(typeof normalized.target === "string" && normalized.target.trim()) ||
+			"";
+		if (cmd) {
+			const url = typeof normalized.url === "string" ? normalized.url.trim() : "";
+			normalized.command = url && !cmd.includes(url) ? `${cmd} ${url}` : cmd;
+		}
+	}
+
+	if (action === "focus_window" || action === "close_window") {
+		const target =
+			(typeof normalized.target === "string" && normalized.target.trim()) ||
+			(typeof normalized.app === "string" && normalized.app.trim()) ||
+			(typeof normalized.query === "string" && normalized.query.trim()) ||
+			(typeof normalized.window_id === "string" && normalized.window_id.trim()) ||
+			(typeof normalized.text === "string" && normalized.text.trim()) ||
+			"";
+		if (target) {
+			normalized.app = target;
+			normalized.query = target;
+			normalized.target = target;
+		}
+	}
+
+	if (action === "switch_workspace" && normalized.workspace !== undefined) {
+		normalized.workspace = String(normalized.workspace);
+	}
+
+	if ((action === "run" || action === "batch") && Array.isArray(normalized.actions)) {
+		normalized.actions = normalized.actions.map(step => {
+			if (!step || typeof step !== "object") return step;
+			const s = { ...(step as Record<string, unknown>) };
+			const sa = typeof s.action === "string" ? s.action : "";
+			if (
+				POINTER_ACTIONS.has(sa) &&
+				s.coordinate_system === undefined &&
+				(s.x !== undefined || s.y !== undefined)
+			) {
+				s.coordinate_system = "normalized_1000";
+			}
+			if (s.fast === undefined) s.fast = true;
+			return s;
+		});
+	}
+
+	return normalized;
 }
 
 /** Singleton active TUI live session so `/live stop`, `/live mute`, `/live screen` control it. */
