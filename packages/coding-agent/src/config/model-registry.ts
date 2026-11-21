@@ -1601,12 +1601,12 @@ export class ModelRegistry {
 					googleAntigravityModelManagerOptions({
 						oauthToken,
 						resolveToken: async () => {
-							// 1. Try Aery's own stored credential (SQLite)
+							// 1. Prefer agy's OS keyring token (includes https://www.googleapis.com/auth/aicode scope)
+							const fromKeyring = await readAgyKeyringAccessToken();
+							if (fromKeyring) return fromKeyring;
+							// 2. Fall back to Aery's own stored credential (SQLite)
 							const key = await this.authStorage.getApiKey("google-antigravity");
-							const fromStorage = extractGoogleOAuthToken(key);
-							if (fromStorage) return fromStorage;
-							// 2. Fall back to agy's OS keyring token (auto-refreshed by agy)
-							return readAgyKeyringAccessToken();
+							return extractGoogleOAuthToken(key);
 						},
 						endpoint: this.getProviderBaseUrl("google-antigravity"),
 					}),
@@ -2448,20 +2448,22 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(model.provider) && !this.authStorage.hasAuth(model.provider)) {
 			return kNoAuth;
 		}
+		if (model.provider === "google-antigravity") {
+			const keyringToken = await readAgyKeyringToken();
+			if (keyringToken?.accessToken) {
+				return JSON.stringify({
+					token: keyringToken.accessToken,
+					projectId: "aicode-consumers",
+					refreshToken: keyringToken.refreshToken,
+					expiresAt: keyringToken.expiresAt,
+				});
+			}
+		}
 		let key = await this.authStorage.getApiKey(model.provider, sessionId, { baseUrl: model.baseUrl, modelId: model.id });
 		if (!key && model.provider === "google") {
 			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id });
 		}
 		if (!key && model.provider === "google-antigravity") {
-			const keyringToken = await readAgyKeyringToken();
-			if (keyringToken?.accessToken) {
-				return JSON.stringify({
-					token: keyringToken.accessToken,
-					projectId: "default-cli-project",
-					refreshToken: keyringToken.refreshToken,
-					expiresAt: keyringToken.expiresAt,
-				});
-			}
 			key = (await this.authStorage.getApiKey("google", sessionId, { baseUrl: model.baseUrl, modelId: model.id })) ??
 				(await this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id }));
 		}
@@ -2475,20 +2477,22 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {
 			return kNoAuth;
 		}
+		if (provider === "google-antigravity") {
+			const keyringToken = await readAgyKeyringToken();
+			if (keyringToken?.accessToken) {
+				return JSON.stringify({
+					token: keyringToken.accessToken,
+					projectId: "aicode-consumers",
+					refreshToken: keyringToken.refreshToken,
+					expiresAt: keyringToken.expiresAt,
+				});
+			}
+		}
 		let key = await this.authStorage.getApiKey(provider, sessionId, { baseUrl });
 		if (!key && provider === "google") {
 			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl });
 		}
 		if (!key && provider === "google-antigravity") {
-			const keyringToken = await readAgyKeyringToken();
-			if (keyringToken?.accessToken) {
-				return JSON.stringify({
-					token: keyringToken.accessToken,
-					projectId: "default-cli-project",
-					refreshToken: keyringToken.refreshToken,
-					expiresAt: keyringToken.expiresAt,
-				});
-			}
 			key = (await this.authStorage.getApiKey("google", sessionId, { baseUrl })) ??
 				(await this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl }));
 		}
@@ -2499,15 +2503,17 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {
 			return kNoAuth;
 		}
+		if (provider === "google-antigravity") {
+			const keyringToken = await readAgyKeyringToken();
+			if (keyringToken?.accessToken) {
+				return keyringToken.accessToken;
+			}
+		}
 		let key = await this.authStorage.peekApiKey(provider);
 		if (!key && provider === "google") {
 			return this.authStorage.peekApiKey("google-aistudio");
 		}
 		if (!key && provider === "google-antigravity") {
-			const keyringToken = await readAgyKeyringToken();
-			if (keyringToken?.accessToken) {
-				return keyringToken.accessToken;
-			}
 			key = (await this.authStorage.peekApiKey("google")) ??
 				(await this.authStorage.peekApiKey("google-aistudio"));
 		}

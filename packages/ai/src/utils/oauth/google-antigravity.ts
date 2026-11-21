@@ -15,6 +15,7 @@ const CALLBACK_PORT = 51121;
 const CALLBACK_PATH = "/oauth-callback";
 
 const SCOPES = [
+	"https://www.googleapis.com/auth/aicode",
 	"https://www.googleapis.com/auth/cloud-platform",
 	"https://www.googleapis.com/auth/userinfo.email",
 	"https://www.googleapis.com/auth/userinfo.profile",
