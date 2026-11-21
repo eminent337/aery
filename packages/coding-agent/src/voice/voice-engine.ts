@@ -150,6 +150,9 @@ export class VoiceEngine {
 			});
 			this.#activePlaybackProcess = player;
 
+			piper.stdin.on("error", () => {});
+			piper.stdout.on("error", () => {});
+			player.stdin.on("error", () => {});
 			piper.stdout.pipe(player.stdin);
 
 			piper.on("error", () => {
