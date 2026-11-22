@@ -7514,7 +7514,7 @@ export class AgentSession {
 			await this.compactBackgroundPrefix();
 			return;
 		}
-		await this.#runAutoCompaction("threshold", false, false, false, { autoContinue: false });
+		await this.#runAutoCompaction("threshold", false, false, false, { autoContinue: false, contextTokens });
 	}
 
 	/**
@@ -7653,7 +7653,10 @@ export class AgentSession {
 					});
 					return false;
 				}
-				return await this.#runAutoCompaction("threshold", false, false, allowDefer, { autoContinue });
+				return await this.#runAutoCompaction("threshold", false, false, allowDefer, {
+					autoContinue,
+					contextTokens,
+				});
 			}
 		}
 		return false;
@@ -8492,7 +8495,7 @@ export class AgentSession {
 		willRetry: boolean,
 		deferred = false,
 		allowDefer = true,
-		options: { autoContinue?: boolean; background?: boolean } = {},
+		options: { autoContinue?: boolean; background?: boolean; contextTokens?: number } = {},
 	): Promise<boolean> {
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (compactionSettings.strategy === "off") return false;
@@ -8520,7 +8523,13 @@ export class AgentSession {
 		// reclaims nothing we fall through to the summary-compaction body below so
 		// the oversized input still gets resolved.
 		if (compactionSettings.strategy === "shake") {
-			const outcome = await this.#runAutoShake(reason, willRetry, generation, shouldAutoContinue);
+			const outcome = await this.#runAutoShake(
+				reason,
+				willRetry,
+				generation,
+				shouldAutoContinue,
+				options.contextTokens,
+			);
 			if (outcome !== "fallback") return false;
 		}
 		// "overflow" and "incomplete" force inline execution because they are recovery
@@ -8929,6 +8938,7 @@ export class AgentSession {
 		willRetry: boolean,
 		generation: number,
 		autoContinue: boolean,
+		triggerContextTokens?: number,
 	): Promise<"handled" | "fallback"> {
 		const action = "shake";
 		await this.#emitSessionEvent({ type: "auto_compaction_start", reason, action });
@@ -8949,21 +8959,35 @@ export class AgentSession {
 				return "handled";
 			}
 			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
-			// Check whether shake actually brought context back below the compaction threshold.
-			// If shake reclaimed nothing on overflow/threshold, or if context is still above the
-			// threshold after shaking, fall back to context-full summarization so auto-compaction
-			// actually reduces context size instead of silently skipping.
+			// Two-stage ladder for 1M+ models: shake runs at ~15%, while full context-full
+			// summarization fallback kicks in once context reaches 20% (and remains >= 20%
+			// after shaking). For smaller models (<1M), fall back whenever shake reclaims
+			// nothing or leaves context above the compaction threshold.
 			const postShakeContextWindow = this.model?.contextWindow ?? 0;
-			const stillOverThreshold =
-				reason === "threshold" &&
-				postShakeContextWindow > 0 &&
-				shouldCompact(
-					this.#estimatePendingPromptTokens(this.agent.state.messages),
-					postShakeContextWindow,
-					this.settings.getGroup("compaction"),
-					this.model?.id,
-				);
-			if (((reason === "overflow" || reason === "threshold") && !reclaimed) || stillOverThreshold) {
+			const estimatedPostShakeTokens = Math.max(
+				this.#estimatePendingPromptTokens(this.agent.state.messages),
+				triggerContextTokens !== undefined ? Math.max(0, triggerContextTokens - result.tokensFreed) : 0,
+			);
+			let shouldFallbackToSummary = false;
+			if (reason === "overflow") {
+				shouldFallbackToSummary = !reclaimed;
+			} else if (reason === "threshold") {
+				if (postShakeContextWindow >= 1_000_000) {
+					const twentyPercentTokens = Math.floor(postShakeContextWindow * 0.2);
+					shouldFallbackToSummary = estimatedPostShakeTokens >= twentyPercentTokens;
+				} else {
+					const stillOverThreshold =
+						postShakeContextWindow > 0 &&
+						shouldCompact(
+							this.#estimatePendingPromptTokens(this.agent.state.messages),
+							postShakeContextWindow,
+							this.settings.getGroup("compaction"),
+							this.model?.id,
+						);
+					shouldFallbackToSummary = !reclaimed || stillOverThreshold;
+				}
+			}
+			if (shouldFallbackToSummary) {
 				await this.#emitSessionEvent({
 					type: "auto_compaction_end",
 					action,

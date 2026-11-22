@@ -223,5 +223,63 @@ describe("AgentSession shake", () => {
 			const starts = events.filter(e => e.type === "auto_compaction_start");
 			expect(starts.map(e => (e as { action?: string }).action)).toEqual(["shake", "context-full"]);
 		});
+
+		it("keeps shake at ~15% and triggers context-full fallback at 20% on 1M-context models", async () => {
+			session.settings.set("compaction.strategy", "shake");
+			session.settings.set("compaction.thresholdPercent", 45);
+			session.settings.set("contextPromotion.enabled", false);
+
+			// Simulate a 1M-token Gemini model
+			if (session.model) {
+				(session.model as { contextWindow: number }).contextWindow = 1_048_576;
+			}
+
+			vi.spyOn(session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: 0,
+				blocksDropped: 0,
+				tokensFreed: 0,
+			});
+
+			// At ~16% (170K / 1M): shake runs, does NOT trigger full summarization yet
+			const msg16: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "16%" }],
+				...apiInfo,
+				stopReason: "stop",
+				usage: {
+					input: 169_000,
+					output: 1_000,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 170_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: Date.now(),
+			};
+			session.agent.emitExternalEvent({ type: "message_end", message: msg16 });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [msg16] });
+			await Bun.sleep(40);
+
+			expect(
+				events.filter(e => e.type === "auto_compaction_start").map(e => (e as { action?: string }).action),
+			).toEqual(["shake"]);
+
+			// At ~21% (220K / 1M): shake runs and falls back to context-full summarization
+			events.length = 0;
+			const msg21: AssistantMessage = {
+				...msg16,
+				content: [{ type: "text", text: "21%" }],
+				usage: { ...msg16.usage, input: 219_000, totalTokens: 220_000 },
+				timestamp: Date.now() + 10,
+			};
+			session.agent.emitExternalEvent({ type: "message_end", message: msg21 });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [msg21] });
+			await Bun.sleep(40);
+
+			expect(
+				events.filter(e => e.type === "auto_compaction_start").map(e => (e as { action?: string }).action),
+			).toEqual(["shake", "context-full"]);
+		});
 	});
 });
