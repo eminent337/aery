@@ -389,6 +389,9 @@ export class ToolExecutionComponent extends Container {
 	 */
 	#getAllImageBlocks(): Array<{ data?: string; mimeType?: string }> {
 		if (!this.#result) return [];
+		// Ephemeral Live Eye frames are for the model's vision only (like /live screen
+		// sharing), so keep the terminal clean instead of rendering screenshots inline.
+		if (this.#result.details?.liveEye) return [];
 		const contentImages = this.#result.content?.filter((c: any) => c.type === "image") || [];
 		const detailImages = this.#result.details?.images || [];
 		return [...contentImages, ...detailImages];
