@@ -332,6 +332,15 @@ export class LiveSessionController extends EventEmitter {
 					...(tools && tools.length > 0 ? { tools } : {}),
 					inputAudioTranscription: {},
 					outputAudioTranscription: {},
+					realtimeInputConfig: {
+						automaticActivityDetection: {
+							disabled: false,
+							startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+							endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+							prefixPaddingMs: 300,
+							silenceDurationMs: 550,
+						},
+					},
 					sessionResumption: {},
 				},
 			};
@@ -431,12 +440,12 @@ export class LiveSessionController extends EventEmitter {
 				const inPlaybackGate = this.state === "speaking" || Date.now() < this.bidiPlaybackDrainUntil;
 				if (inPlaybackGate) {
 					// Barge-in gate (matching Google GeminiMacOS consecutiveBargeInFrames + pendingBargeInOnsetChunks):
-					// Do NOT stream speaker echo back to server VAD; only break through on sustained user speech.
-					const bargeInThresh = Math.max(0.045, this.bidiAmbientRms * 3.0);
+					// Do NOT stream speaker echo back to server VAD; break through cleanly on normal-volume user speech.
+					const bargeInThresh = Math.max(0.025, this.bidiAmbientRms * 2.5);
 					if (rms >= bargeInThresh) {
 						this.consecutiveBargeInFrames++;
 						this.pendingBargeInOnsetChunks.push(chunk);
-						if (this.consecutiveBargeInFrames >= 3) {
+						if (this.consecutiveBargeInFrames >= 2) {
 							this.consecutiveBargeInFrames = 0;
 							this.bidiPlaybackDrainUntil = 0;
 							audio.flushPlayback();

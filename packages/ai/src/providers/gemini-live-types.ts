@@ -40,6 +40,18 @@ export interface LiveGenerationConfig {
 	candidateCount?: number;
 }
 
+export interface AutomaticActivityDetectionConfig {
+	disabled?: boolean;
+	startOfSpeechSensitivity?: "START_SENSITIVITY_UNSPECIFIED" | "START_SENSITIVITY_HIGH" | "START_SENSITIVITY_LOW";
+	endOfSpeechSensitivity?: "END_SENSITIVITY_UNSPECIFIED" | "END_SENSITIVITY_HIGH" | "END_SENSITIVITY_LOW";
+	prefixPaddingMs?: number;
+	silenceDurationMs?: number;
+}
+
+export interface RealtimeInputConfig {
+	automaticActivityDetection?: AutomaticActivityDetectionConfig;
+}
+
 export interface BidiSetupConfig {
 	model: string;
 	generationConfig?: LiveGenerationConfig;
@@ -47,6 +59,8 @@ export interface BidiSetupConfig {
 	tools?: ToolDeclaration[];
 	inputAudioTranscription?: Record<string, unknown>;
 	outputAudioTranscription?: Record<string, unknown>;
+	/** Server-side VAD sensitivity and silence tuning. */
+	realtimeInputConfig?: RealtimeInputConfig;
 	/** Enable session resumption so long Live sessions can reconnect seamlessly. */
 	sessionResumption?: { handle?: string };
 }
