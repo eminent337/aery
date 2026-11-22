@@ -6,6 +6,7 @@ import { writeModelCache } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { Effort } from "../src/model-thinking";
 import { googleAntigravityModelManagerOptions } from "../src/provider-models/google";
+import { resolveWireModelId } from "../src/providers/google-gemini-cli";
 import { fetchAntigravityDiscoveryModels } from "../src/utils/discovery/antigravity";
 
 const ENDPOINT = "https://antigravity-test.example.com";
@@ -148,6 +149,115 @@ describe("antigravity discovery via daily-cloudcode-pa fetchAvailableModels", ()
 		const gpt = models!.find(m => m.id === "gpt-oss-120b-medium");
 		expect(gpt?.input).toEqual(["text"]);
 		expect(gpt?.thinking?.mode).toBe("budget");
+	});
+
+	it("synthesizes Gemini 3.8 Flash tiered models and resolves wire model IDs", async () => {
+		const payloadWith38 = {
+			models: {
+				"gemini-3.8-flash-tiered": {
+					displayName: "undefined",
+					supportsImages: true,
+					supportsThinking: true,
+					recommended: true,
+					maxTokens: 1_048_576,
+					maxOutputTokens: 65_535,
+				},
+				"claude-sonnet-4-6": {
+					displayName: "Claude Sonnet 4.6 (Thinking)",
+					supportsImages: true,
+					supportsThinking: true,
+					recommended: true,
+					maxTokens: 1_000_000,
+					maxOutputTokens: 128_000,
+				},
+				"gpt-oss-120b-medium": {
+					displayName: "GPT-OSS 120B (Medium)",
+					supportsThinking: true,
+					recommended: true,
+					maxTokens: 131_072,
+					maxOutputTokens: 32_768,
+				},
+				"gemini-4-carbon-disabled": {
+					displayName: "Gemini 4 Carbon",
+				},
+			},
+			agentModelSorts: [
+				{
+					groups: [
+						{
+							modelIds: [
+								"claude-sonnet-4-6",
+								"gpt-oss-120b-medium",
+								"gemini-4-carbon-disabled",
+							],
+						},
+					],
+				},
+			],
+			defaultAgentModelId: "claude-sonnet-4-6",
+			deprecatedModelIds: {},
+		};
+
+		const mockFetcher = (async (url: string) => {
+			if (url.includes("loadCodeAssist")) {
+				return new Response(JSON.stringify({ cloudaicompanionProject: "aicode-consumers" }), { status: 200 });
+			}
+			return new Response(JSON.stringify(payloadWith38), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const models = await fetchAntigravityDiscoveryModels({
+			token: "test-token",
+			endpoint: ENDPOINT,
+			fetcher: mockFetcher,
+		});
+
+		expect(models).not.toBeNull();
+		const ids = models!.map(m => m.id);
+
+		// Verifies tiered variants are prioritized at the top (matching `agy models`)
+		expect(ids.slice(0, 5)).toEqual([
+			"gemini-3.8-flash-high",
+			"gemini-3.8-flash-medium",
+			"gemini-3.8-flash-low",
+			"claude-sonnet-4-6",
+			"gpt-oss-120b-medium",
+		]);
+		expect(ids).toContain("gemini-3.8-flash");
+		expect(ids).toContain("gemini-3.8-flash-tiered");
+
+		// Verifies thinking levels
+		const high = models!.find(m => m.id === "gemini-3.8-flash-high");
+		expect(high?.name).toBe("Gemini 3.8 Flash (High) (Antigravity)");
+		expect(high?.contextWindow).toBe(1_048_576);
+		expect(high?.maxTokens).toBe(65_535);
+		expect(high?.input).toEqual(["text", "image"]);
+		expect(high?.thinking).toEqual({
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		});
+
+		const medium = models!.find(m => m.id === "gemini-3.8-flash-medium");
+		expect(medium?.thinking).toEqual({
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		});
+
+		const low = models!.find(m => m.id === "gemini-3.8-flash-low");
+		expect(low?.thinking).toEqual({
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		});
+
+		// Verifies wire model mapping
+		expect(resolveWireModelId("gemini-3.8-flash-high")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("gemini-3.8-flash-medium")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("gemini-3.8-flash-low")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("gemini-3.8-flash")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("gemini-3.8-flash-tiered")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
 	});
 });
 

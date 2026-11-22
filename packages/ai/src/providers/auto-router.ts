@@ -25,6 +25,12 @@ export interface CandidateModelSpec {
 const FAST_TIER_CANDIDATES: CandidateModelSpec[] = [
 	{
 		provider: "google-antigravity",
+		id: "gemini-3.8-flash-high",
+		api: "google-gemini-cli",
+		contextWindow: 1048576,
+	},
+	{
+		provider: "google-antigravity",
 		id: "gemini-3.6-flash-high",
 		api: "google-gemini-cli",
 		contextWindow: 1048576,
@@ -111,6 +117,12 @@ const REASONING_TIER_CANDIDATES: CandidateModelSpec[] = [
 	},
 ];
 const LONG_CONTEXT_TIER_CANDIDATES: CandidateModelSpec[] = [
+	{
+		provider: "google-antigravity",
+		id: "gemini-3.8-flash-high",
+		api: "google-gemini-cli",
+		contextWindow: 1048576,
+	},
 	{
 		provider: "google-antigravity",
 		id: "gemini-3.6-flash-high",

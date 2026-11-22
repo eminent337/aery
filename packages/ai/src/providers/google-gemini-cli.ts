@@ -81,6 +81,20 @@ export {
 	getGeminiCliUserAgent,
 } from "./google-gemini-headers";
 
+/**
+ * Maps user/client-facing model IDs to the exact wire model ID expected by
+ * the upstream Cloud Code Assist API.
+ * For instance, Antigravity tiered reasoning variants (gemini-3.8-flash-high,
+ * gemini-3.8-flash-medium, gemini-3.8-flash-low, gemini-3.8-flash) route to
+ * the underlying wire model `gemini-3.8-flash-tiered`.
+ */
+export function resolveWireModelId(modelId: string): string {
+	if (modelId.startsWith("gemini-3.8-flash")) {
+		return "gemini-3.8-flash-tiered";
+	}
+	return modelId;
+}
+
 // Retry configuration
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
@@ -808,6 +822,29 @@ export function buildRequest(
 			generationConfig.thinkingConfig.thinkingLevel = options.thinking.level as any;
 		} else if (options.thinking.budgetTokens !== undefined) {
 			generationConfig.thinkingConfig.thinkingBudget = options.thinking.budgetTokens;
+		} else if (model.id.endsWith("-high") || model.id.endsWith("-xhigh")) {
+			generationConfig.thinkingConfig.thinkingLevel = "HIGH" as any;
+		} else if (model.id.endsWith("-medium")) {
+			generationConfig.thinkingConfig.thinkingLevel = "MEDIUM" as any;
+		} else if (model.id.endsWith("-low")) {
+			generationConfig.thinkingConfig.thinkingLevel = "LOW" as any;
+		}
+	} else if (isAntigravity && model.reasoning) {
+		if (model.id.endsWith("-high") || model.id.endsWith("-xhigh")) {
+			generationConfig.thinkingConfig = {
+				includeThoughts: true,
+				thinkingLevel: "HIGH" as any,
+			};
+		} else if (model.id.endsWith("-medium")) {
+			generationConfig.thinkingConfig = {
+				includeThoughts: true,
+				thinkingLevel: "MEDIUM" as any,
+			};
+		} else if (model.id.endsWith("-low")) {
+			generationConfig.thinkingConfig = {
+				includeThoughts: true,
+				thinkingLevel: "LOW" as any,
+			};
 		}
 	}
 
@@ -882,7 +919,7 @@ export function buildRequest(
 
 	return {
 		project: projectId,
-		model: model.id,
+		model: resolveWireModelId(model.id),
 		request,
 		...(isAntigravity
 			? {

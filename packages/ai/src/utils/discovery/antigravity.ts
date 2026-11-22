@@ -186,10 +186,17 @@ function inferThinkingConfig(modelId: string, model: AntigravityDiscoveryApiMode
 	return { mode: "budget", minLevel: Effort.Low, maxLevel: Effort.High };
 }
 
+function formatTitleFromModelId(id: string): string {
+	return id
+		.split("-")
+		.map(part => (part.length > 0 ? part.charAt(0).toUpperCase() + part.slice(1) : part))
+		.join(" ");
+}
+
 /**
  * Fetches discoverable Antigravity models from `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
  * using the exact `agy` `aidev_client` User-Agent header, returning the active recommended models
- * (Gemini 4 Neon, Argon, Hydrogen, Orchestrator, Claude 5.5, GPT-OSS) in `agy`'s exact order.
+ * (Gemini 3.8 Flash tiered variants, Claude, GPT-OSS, etc.) in `agy`'s exact order.
  */
 export async function fetchAntigravityDiscoveryModels(
 	options: FetchAntigravityDiscoveryModelsOptions,
@@ -273,33 +280,96 @@ export async function fetchAntigravityDiscoveryModels(
 			(sort.groups ?? []).flatMap(group => group.modelIds ?? []),
 		);
 
+		// Synthesize tiered models (e.g. gemini-3.8-flash-tiered -> high, medium, low, base, tiered)
+		// matching how agy expands tiered reasoning models in `agy models`.
+		const synthesizedModels: Record<string, AntigravityDiscoveryApiModel> = {};
+		for (const [id, meta] of Object.entries(allModels)) {
+			if (id.endsWith("-tiered")) {
+				const basePrefix = id.slice(0, -"-tiered".length);
+				const baseTitle = formatTitleFromModelId(basePrefix);
+
+				synthesizedModels[`${basePrefix}-high`] = {
+					...meta,
+					displayName: `${baseTitle} (High)`,
+					supportsThinking: true,
+				};
+				synthesizedModels[`${basePrefix}-medium`] = {
+					...meta,
+					displayName: `${baseTitle} (Medium)`,
+					supportsThinking: true,
+				};
+				synthesizedModels[`${basePrefix}-low`] = {
+					...meta,
+					displayName: `${baseTitle} (Low)`,
+					supportsThinking: true,
+				};
+				synthesizedModels[basePrefix] = {
+					...meta,
+					displayName: baseTitle,
+					supportsThinking: true,
+				};
+				synthesizedModels[id] = {
+					...meta,
+					displayName: `${baseTitle} (Tiered)`,
+					supportsThinking: true,
+				};
+			}
+		}
+
+		const effectiveModels: Record<string, AntigravityDiscoveryApiModel> = {
+			...synthesizedModels,
+			...allModels,
+			...synthesizedModels,
+		};
+
 		const orderedIds: string[] = [];
 		const seen = new Set<string>();
 		const pushIfUsable = (modelId: string) => {
 			if (seen.has(modelId)) return;
 			if (deprecatedIds.has(modelId)) return;
 			if (modelId.endsWith("-disabled")) return;
-			const meta = allModels[modelId];
+			if (modelId.startsWith("tab_")) return;
+			const meta = effectiveModels[modelId];
 			if (!meta || meta.isInternal === true) return;
 			seen.add(modelId);
 			orderedIds.push(modelId);
 		};
 
+		// 1. Tiered models first (high, medium, low) matching `agy models`
+		for (const id of Object.keys(synthesizedModels)) {
+			if (id.endsWith("-high") || id.endsWith("-medium") || id.endsWith("-low")) {
+				pushIfUsable(id);
+			}
+		}
+
+		// 2. Models from agentModelSorts (e.g. Claude, GPT-OSS)
 		if (sortedIds.length > 0) {
 			for (const id of sortedIds) pushIfUsable(id);
 			if (parsed.data.defaultAgentModelId) pushIfUsable(parsed.data.defaultAgentModelId);
-		} else {
-			for (const id of Object.keys(allModels)) pushIfUsable(id);
+		}
+
+		// 3. Any remaining synthesized tiered models (base prefix, -tiered)
+		for (const id of Object.keys(synthesizedModels)) {
+			pushIfUsable(id);
+		}
+
+		// 4. Any remaining usable models from allModels
+		for (const id of Object.keys(allModels)) {
+			pushIfUsable(id);
 		}
 
 		const models: Model<"google-gemini-cli">[] = [];
 		for (const modelId of orderedIds) {
-			const meta = allModels[modelId]!;
+			const meta = effectiveModels[modelId]!;
 			const supportsImages = meta.supportsImages === true;
 			const thinking = inferThinkingConfig(modelId, meta);
+			const displayName =
+				meta.displayName && meta.displayName !== "undefined"
+					? meta.displayName
+					: formatTitleFromModelId(modelId);
 			models.push({
 				id: modelId,
-				name: meta.displayName ? `${meta.displayName} (Antigravity)` : `${modelId} (Antigravity)`,
+				name: `${displayName} (Antigravity)`,
 				api: "google-gemini-cli",
 				provider: "google-antigravity",
 				baseUrl: endpoint,
