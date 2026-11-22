@@ -403,6 +403,14 @@ export class LiveSessionController extends EventEmitter {
 			this.emit("transcript", { role: "model", text } satisfies LiveTranscriptEvent);
 		});
 
+		client.on("speechStart", () => {
+			this.emit("speechStart");
+		});
+
+		client.on("speechEnd", () => {
+			this.emit("speechEnd");
+		});
+
 		client.on("toolCall", (calls: FunctionCallPart[]) => {
 			void this.handleToolCalls(calls);
 		});

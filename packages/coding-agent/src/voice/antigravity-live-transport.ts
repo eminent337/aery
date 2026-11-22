@@ -83,9 +83,9 @@ export class AntigravityLiveTransport extends EventEmitter {
 		this.model = options.model ?? DEFAULT_ANTIGRAVITY_LIVE_MODEL;
 		this.systemInstruction = options.systemInstruction;
 		this.tools = options.tools;
-		this.speechRmsThreshold = options.speechRmsThreshold ?? 0.022;
-		this.bargeInRmsThreshold = options.bargeInRmsThreshold ?? 0.065;
-		this.silenceEndMs = options.silenceEndMs ?? 700;
+		this.speechRmsThreshold = options.speechRmsThreshold ?? 0.009;
+		this.bargeInRmsThreshold = options.bargeInRmsThreshold ?? 0.035;
+		this.silenceEndMs = options.silenceEndMs ?? 650;
 		this.voiceEngine = options.voiceEngine === undefined ? defaultVoiceEngine : options.voiceEngine;
 		this.fetcher = options.fetcher ?? fetch;
 		this.sessionId = `aery-live-${randomUUID()}`;
@@ -140,7 +140,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 		const speakingNow = this.voiceEngine?.isSpeaking ?? false;
 
 		// Adaptive thresholds above ambient room floor
-		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 2.5);
+		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 3.0);
 		const effectiveBargeInThreshold = Math.max(this.bargeInRmsThreshold, this.ambientRms * 5.0);
 
 		if (speakingNow) {
@@ -175,6 +175,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 				this.silenceMs = 0;
 				this.speechChunks = [...this.preRollChunks];
 				this.preRollChunks = [];
+				this.emit("speechStart");
 			}
 			return;
 		}
@@ -193,8 +194,9 @@ export class AntigravityLiveTransport extends EventEmitter {
 			this.speechChunks = [];
 			this.inSpeech = false;
 			this.silenceMs = 0;
-			// Require at least 400ms of audio so brief clicks/taps don't trigger turns
-			if (utterance.length >= 12800) {
+			// Require at least 300ms of audio so brief clicks/taps don't trigger turns, while short words ("yes", "stop") do
+			if (utterance.length >= 9600) {
+				this.emit("speechEnd");
 				void this.sendAudioTurn(utterance);
 			}
 		}

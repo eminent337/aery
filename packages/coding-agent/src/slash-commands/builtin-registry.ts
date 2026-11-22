@@ -195,6 +195,12 @@ async function runLiveSlashCommand(
 		transcriptBuffer = "";
 		void emit("[Live] Interrupted - listening...");
 	});
+	controller.on("speechStart", () => {
+		void emit("[Live] Hearing you...");
+	});
+	controller.on("speechEnd", () => {
+		void emit("[Live] Thinking...");
+	});
 	controller.on("toolStart", info => {
 		void emit(`[Live Tool] ${info.name}(${JSON.stringify(info.args)})`);
 	});
