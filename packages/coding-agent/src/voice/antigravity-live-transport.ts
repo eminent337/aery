@@ -70,6 +70,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 	private preRollChunks: Buffer[] = [];
 	private speechChunks: Buffer[] = [];
 	private inSpeech = false;
+	private speechOnsetHits = 0;
 	private silenceMs = 0;
 	private bargeInHits = 0;
 	private ambientRms = 0.002;
@@ -98,7 +99,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 			rms: this.lastRms,
 			peakRms: this.peakRms,
 			ambientRms: this.ambientRms,
-			threshold: Math.max(this.speechRmsThreshold, this.ambientRms * 3.2),
+			threshold: Math.max(this.speechRmsThreshold, this.ambientRms * 1.9),
 			inSpeech: this.inSpeech,
 		};
 	}
@@ -153,9 +154,9 @@ export class AntigravityLiveTransport extends EventEmitter {
 		if (rms > this.peakRms) this.peakRms = rms;
 		const speakingNow = this.voiceEngine?.isSpeaking ?? false;
 
-		// Adaptive thresholds above ambient room floor
-		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 3.2);
-		const effectiveBargeInThreshold = Math.max(this.bargeInRmsThreshold, this.ambientRms * 5.0);
+		// Adaptive thresholds above ambient room floor (1.9x lets normal desk-distance speech trigger cleanly)
+		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 1.9);
+		const effectiveBargeInThreshold = Math.max(this.bargeInRmsThreshold, this.ambientRms * 4.0);
 
 		if (speakingNow) {
 			if (rms >= effectiveBargeInThreshold) {
@@ -181,15 +182,21 @@ export class AntigravityLiveTransport extends EventEmitter {
 			// Track ambient noise floor slowly when idle
 			if (rms < effectiveSpeechThreshold) {
 				this.ambientRms = this.ambientRms * 0.92 + rms * 0.08;
+				this.speechOnsetHits = 0;
 			}
 			this.preRollChunks.push(pcm);
-			if (this.preRollChunks.length > 3) this.preRollChunks.shift();
+			if (this.preRollChunks.length > 4) this.preRollChunks.shift();
 			if (rms >= effectiveSpeechThreshold) {
-				this.inSpeech = true;
-				this.silenceMs = 0;
-				this.speechChunks = [...this.preRollChunks];
-				this.preRollChunks = [];
-				this.emit("speechStart");
+				this.speechOnsetHits++;
+				// Require 2 consecutive 100ms chunks above threshold to ignore single clicks/taps
+				if (this.speechOnsetHits >= 2) {
+					this.speechOnsetHits = 0;
+					this.inSpeech = true;
+					this.silenceMs = 0;
+					this.speechChunks = [...this.preRollChunks];
+					this.preRollChunks = [];
+					this.emit("speechStart");
+				}
 			}
 			return;
 		}
