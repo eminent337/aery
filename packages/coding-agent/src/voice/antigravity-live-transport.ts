@@ -286,7 +286,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 		}
 
 		try {
-			const token = (await readAgyKeyringAccessToken()) || this.accessToken;
+			const token = this.accessToken || (await readAgyKeyringAccessToken());
 			if (!token) throw new Error("Antigravity OAuth token unavailable.");
 			this.accessToken = token;
 

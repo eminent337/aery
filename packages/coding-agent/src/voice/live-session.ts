@@ -18,6 +18,7 @@ import {
 } from "@aryee337/aery-ai";
 import type { FunctionCallPart, ToolDeclaration } from "@aryee337/aery-ai/providers/google-types";
 import { readAgyKeyringAccessToken } from "@aryee337/aery-ai/utils/oauth/agy-keyring";
+import { extractGoogleOAuthToken } from "../config/model-registry";
 import {
 	type CompressedSomScreen,
 	getHyprlandActiveWindow,
@@ -348,9 +349,17 @@ export class LiveSessionController extends EventEmitter {
 				? this.options.createClient(clientOpts)
 				: new GeminiLiveClient(clientOpts);
 		} else {
-			// Zero-API-key path: automatically use your existing Antigravity / agy OAuth login
+			// Zero-API-key path: automatically use your existing Antigravity login
+			// (preferring Aery's own stored credential, falling back to agy OS keyring)
 			// with Gemini 4 Neon multimodal audio+image + local Piper neural TTS.
-			const agyToken = await readAgyKeyringAccessToken();
+			let agyToken = this.options.accessToken;
+			if (!agyToken && this.options.authStorage) {
+				const key = await this.options.authStorage.getApiKey("google-antigravity");
+				agyToken = extractGoogleOAuthToken(key);
+			}
+			if (!agyToken) {
+				agyToken = await readAgyKeyringAccessToken();
+			}
 			if (!agyToken) {
 				this.setState("stopped");
 				throw new Error(

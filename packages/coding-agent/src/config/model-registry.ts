@@ -494,7 +494,7 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
-function extractGoogleOAuthToken(value: string | undefined): string | undefined {
+export function extractGoogleOAuthToken(value: string | undefined): string | undefined {
 	if (!isAuthenticated(value)) return undefined;
 	try {
 		const parsed = JSON.parse(value) as { token?: unknown; access?: unknown };
@@ -1602,12 +1602,12 @@ export class ModelRegistry {
 					googleAntigravityModelManagerOptions({
 						oauthToken,
 						resolveToken: async () => {
-							// 1. Prefer agy's OS keyring token (includes https://www.googleapis.com/auth/aicode scope)
-							const fromKeyring = await readAgyKeyringAccessToken();
-							if (fromKeyring) return fromKeyring;
-							// 2. Fall back to Aery's own stored credential (SQLite)
+							// 1. Prefer Aery's own stored credential (SQLite) - freshest when user logs in or switches accounts
 							const key = await this.authStorage.getApiKey("google-antigravity");
-							return extractGoogleOAuthToken(key);
+							const fromStorage = extractGoogleOAuthToken(key);
+							if (fromStorage) return fromStorage;
+							// 2. Fall back to agy's OS keyring token (auto-refreshed by agy)
+							return readAgyKeyringAccessToken();
 						},
 						endpoint: this.getProviderBaseUrl("google-antigravity"),
 					}),
@@ -2449,7 +2449,11 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(model.provider) && !this.authStorage.hasAuth(model.provider)) {
 			return kNoAuth;
 		}
-		if (model.provider === "google-antigravity") {
+		let key = await this.authStorage.getApiKey(model.provider, sessionId, { baseUrl: model.baseUrl, modelId: model.id });
+		if (!key && model.provider === "google") {
+			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id });
+		}
+		if (!key && model.provider === "google-antigravity") {
 			const keyringToken = await readAgyKeyringToken();
 			if (keyringToken?.accessToken) {
 				return JSON.stringify({
@@ -2459,12 +2463,6 @@ export class ModelRegistry {
 					expiresAt: keyringToken.expiresAt,
 				});
 			}
-		}
-		let key = await this.authStorage.getApiKey(model.provider, sessionId, { baseUrl: model.baseUrl, modelId: model.id });
-		if (!key && model.provider === "google") {
-			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id });
-		}
-		if (!key && model.provider === "google-antigravity") {
 			key = (await this.authStorage.getApiKey("google", sessionId, { baseUrl: model.baseUrl, modelId: model.id })) ??
 				(await this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id }));
 		}
@@ -2478,7 +2476,11 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {
 			return kNoAuth;
 		}
-		if (provider === "google-antigravity") {
+		let key = await this.authStorage.getApiKey(provider, sessionId, { baseUrl });
+		if (!key && provider === "google") {
+			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl });
+		}
+		if (!key && provider === "google-antigravity") {
 			const keyringToken = await readAgyKeyringToken();
 			if (keyringToken?.accessToken) {
 				return JSON.stringify({
@@ -2488,12 +2490,6 @@ export class ModelRegistry {
 					expiresAt: keyringToken.expiresAt,
 				});
 			}
-		}
-		let key = await this.authStorage.getApiKey(provider, sessionId, { baseUrl });
-		if (!key && provider === "google") {
-			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl });
-		}
-		if (!key && provider === "google-antigravity") {
 			key = (await this.authStorage.getApiKey("google", sessionId, { baseUrl })) ??
 				(await this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl }));
 		}
@@ -2504,17 +2500,15 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {
 			return kNoAuth;
 		}
-		if (provider === "google-antigravity") {
-			const keyringToken = await readAgyKeyringToken();
-			if (keyringToken?.accessToken) {
-				return keyringToken.accessToken;
-			}
-		}
 		let key = await this.authStorage.peekApiKey(provider);
 		if (!key && provider === "google") {
 			return this.authStorage.peekApiKey("google-aistudio");
 		}
 		if (!key && provider === "google-antigravity") {
+			const keyringToken = await readAgyKeyringToken();
+			if (keyringToken?.accessToken) {
+				return keyringToken.accessToken;
+			}
 			key = (await this.authStorage.peekApiKey("google")) ??
 				(await this.authStorage.peekApiKey("google-aistudio"));
 		}
@@ -2527,7 +2521,8 @@ export class ModelRegistry {
 	isUsingOAuth(model: Model<Api>): boolean {
 		return (
 			this.authStorage.hasOAuth(model.provider) ||
-			(model.provider === "google" && this.authStorage.hasOAuth("google-aistudio"))
+			(model.provider === "google" && this.authStorage.hasOAuth("google-aistudio")) ||
+			model.provider === "google-antigravity"
 		);
 	}
 
