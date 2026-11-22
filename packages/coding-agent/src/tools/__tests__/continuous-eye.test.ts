@@ -7,9 +7,11 @@ import {
 import {
 	attachContinuousEyeFrame,
 	ContinuousEyeSession,
+	formatEyeFrameSummary,
 	shouldAttachContinuousEyeForBrowser,
 	shouldAttachContinuousEyeForDesktop,
 } from "../continuous-eye";
+import type { CompressedSomScreen } from "../../desktop/set-of-mark";
 
 // Minimal valid JPEG SOI + EOI marker bytes so LiveScreenFeeder treats buffer as JPEG directly.
 function makeFakeJpeg(tag: number): Buffer {
@@ -65,6 +67,7 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 		let seq = 10;
 		const eye = new ContinuousEyeSession({
 			idleTimeoutMs: 60_000,
+			defaultMarks: false,
 			createFeeder: opts =>
 				new LiveScreenFeeder({
 					...opts,
@@ -99,6 +102,7 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 		let seq = 1;
 		const eye = new ContinuousEyeSession({
 			idleTimeoutMs: 40,
+			defaultMarks: false,
 			createFeeder: opts =>
 				new LiveScreenFeeder({
 					...opts,
@@ -116,6 +120,7 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 		let seq = 100;
 		const eye = new ContinuousEyeSession({
 			idleTimeoutMs: 60_000,
+			defaultMarks: false,
 			createFeeder: opts =>
 				new LiveScreenFeeder({
 					...opts,
@@ -137,8 +142,111 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 		expect(untouched.content.some(p => p.type === "image")).toBe(false);
 	});
 
+	it("paints Set-of-Mark badges, resolves mark_id to exact pixels, and guards against window switch", async () => {
+		let activeAddr = "0xaaa";
+		const fakeSom: CompressedSomScreen = {
+			screenWidth: 1920,
+			screenHeight: 1080,
+			activeWindow: { address: "0xaaa", title: "Browser", class: "firefox", x: 0, y: 0, width: 1920, height: 1080 },
+			elements: new Map([
+				[
+					1,
+					{
+						index: 1,
+						role: "button",
+						label: "Submit",
+						box: { left: 400, top: 200, right: 500, bottom: 240 },
+						centerX: 450,
+						centerY: 220,
+						normX: 234,
+						normY: 204,
+						clickable: true,
+						editable: false,
+						scrollable: false,
+						focused: false,
+						source: "atspi",
+					},
+				],
+			]),
+			ordered: [
+				{
+					index: 1,
+					role: "button",
+					label: "Submit",
+					box: { left: 400, top: 200, right: 500, bottom: 240 },
+					centerX: 450,
+					centerY: 220,
+					normX: 234,
+					normY: 204,
+					clickable: true,
+					editable: false,
+					scrollable: false,
+					focused: false,
+					source: "atspi",
+				},
+			],
+			text: '[1] button "Submit" clickable (450, 220)',
+			stabilityHash: "abc123",
+		};
+
+		const paintedJpeg = makeFakeJpeg(999);
+		const eye = new ContinuousEyeSession({
+			idleTimeoutMs: 60_000,
+			defaultMarks: true,
+			createFeeder: opts =>
+				new LiveScreenFeeder({
+					...opts,
+					captureFrame: async () => makeFakeJpeg(1),
+				}),
+			scanSom: async () => fakeSom,
+			paintMarks: async () => paintedJpeg,
+			getActiveWindow: async () => ({ address: activeAddr, title: activeAddr === "0xaaa" ? "Browser" : "Other" }),
+		});
+
+		const frame = await eye.start({ target: "full", marks: true });
+		expect(frame?.marksCount).toBe(1);
+		expect(frame?.marksText).toContain('[1] button "Submit"');
+		expect(frame?.image.data).toBe(paintedJpeg.toString("base64"));
+
+		const summary = formatEyeFrameSummary({
+			...frame!,
+			originX: 100,
+			originY: 50,
+			captureWidth: 800,
+			captureHeight: 600,
+		});
+		expect(summary).toContain("origin=(100,50) size=800x600");
+		expect(summary).toContain("click_mark(mark_id)");
+
+		// Exact hit
+		const hit = await eye.resolveMark(1);
+		expect(hit.ok).toBe(true);
+		if (hit.ok) {
+			expect(hit.element.centerX).toBe(450);
+			expect(hit.element.centerY).toBe(220);
+		}
+
+		// Out-of-range mark
+		const miss = await eye.resolveMark(99);
+		expect(miss.ok).toBe(false);
+		if (!miss.ok) expect(miss.error).toBe("mark_not_found");
+
+		// Focus guard refuses if active window changed
+		activeAddr = "0xbbb";
+		const drifted = await eye.resolveMark(1);
+		expect(drifted.ok).toBe(false);
+		if (!drifted.ok) expect(drifted.error).toBe("window_changed");
+
+		eye.stop();
+		const afterStop = await eye.resolveMark(1);
+		expect(afterStop.ok).toBe(false);
+		if (!afterStop.ok) expect(afterStop.error).toBe("no_scan");
+	});
+
 	it("classifies mutating vs read-only desktop and browser actions accurately", () => {
 		expect(shouldAttachContinuousEyeForDesktop("click_at")).toBe(true);
+		expect(shouldAttachContinuousEyeForDesktop("click_mark")).toBe(true);
+		expect(shouldAttachContinuousEyeForDesktop("type_mark")).toBe(true);
 		expect(shouldAttachContinuousEyeForDesktop("type_text")).toBe(true);
 		expect(shouldAttachContinuousEyeForDesktop("run")).toBe(true);
 		expect(shouldAttachContinuousEyeForDesktop("live_click")).toBe(true);

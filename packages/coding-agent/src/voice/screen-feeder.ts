@@ -61,6 +61,14 @@ export interface ScreenFrameChunk {
 	viewDesc?: string;
 	/** True when a requested windowQuery was not found and capture fell back to full desktop. */
 	fallbackToFull?: boolean;
+	/** Physical screen X origin of the captured rectangle (0 for full display). */
+	originX?: number;
+	/** Physical screen Y origin of the captured rectangle (0 for full display). */
+	originY?: number;
+	/** Physical pixel width of the captured rectangle before downscaling. */
+	captureWidth?: number;
+	/** Physical pixel height of the captured rectangle before downscaling. */
+	captureHeight?: number;
 }
 
 export class LiveScreenFeeder extends EventEmitter {
@@ -81,6 +89,10 @@ export class LiveScreenFeeder extends EventEmitter {
 	private lastFrame?: ScreenFrameChunk;
 	private lastViewDesc = "full display";
 	private lastFallbackToFull = false;
+	private lastOriginX = 0;
+	private lastOriginY = 0;
+	private lastCaptureWidth?: number;
+	private lastCaptureHeight?: number;
 	private inFlightPromise?: Promise<ScreenFrameChunk | null>;
 
 	constructor(options: ScreenFeederOptions = {}) {
@@ -212,6 +224,10 @@ export class LiveScreenFeeder extends EventEmitter {
 			try {
 				this.lastFallbackToFull = false;
 				this.lastViewDesc = this.currentViewDesc;
+				this.lastOriginX = 0;
+				this.lastOriginY = 0;
+				this.lastCaptureWidth = undefined;
+				this.lastCaptureHeight = undefined;
 				const rawBuf = await this.captureSourceBuffer(this.source);
 				if (!rawBuf || rawBuf.length === 0) return null;
 
@@ -234,6 +250,10 @@ export class LiveScreenFeeder extends EventEmitter {
 					timestamp: Date.now(),
 					source: this.source,
 					viewDesc: this.lastViewDesc,
+					originX: this.lastOriginX,
+					originY: this.lastOriginY,
+					...(this.lastCaptureWidth !== undefined ? { captureWidth: this.lastCaptureWidth } : {}),
+					...(this.lastCaptureHeight !== undefined ? { captureHeight: this.lastCaptureHeight } : {}),
 					...(this.lastFallbackToFull ? { fallbackToFull: true } : {}),
 				};
 
@@ -264,6 +284,10 @@ export class LiveScreenFeeder extends EventEmitter {
 		if (this.region && this.region.w > 0 && this.region.h > 0) {
 			geometry = `${this.region.x},${this.region.y} ${this.region.w}x${this.region.h}`;
 			this.lastViewDesc = `region ${geometry}`;
+			this.lastOriginX = this.region.x;
+			this.lastOriginY = this.region.y;
+			this.lastCaptureWidth = this.region.w;
+			this.lastCaptureHeight = this.region.h;
 		} else if (source === "window") {
 			if (this.geometry) {
 				geometry = this.geometry;
@@ -272,6 +296,10 @@ export class LiveScreenFeeder extends EventEmitter {
 				if (resolved) {
 					geometry = resolved.geometry;
 					this.lastViewDesc = `window "${resolved.title}" (${resolved.appClass})`;
+					this.lastOriginX = resolved.x;
+					this.lastOriginY = resolved.y;
+					this.lastCaptureWidth = resolved.w;
+					this.lastCaptureHeight = resolved.h;
 				} else {
 					geometry = undefined;
 					this.lastFallbackToFull = true;
@@ -282,6 +310,10 @@ export class LiveScreenFeeder extends EventEmitter {
 				if (resolved) {
 					geometry = resolved.geometry;
 					this.lastViewDesc = resolved.desc;
+					this.lastOriginX = resolved.x;
+					this.lastOriginY = resolved.y;
+					this.lastCaptureWidth = resolved.w;
+					this.lastCaptureHeight = resolved.h;
 				}
 			}
 		}
@@ -292,7 +324,7 @@ export class LiveScreenFeeder extends EventEmitter {
 
 	private async resolveWindowQueryGeometry(
 		query: string,
-	): Promise<{ geometry: string; title: string; appClass: string } | undefined> {
+	): Promise<{ geometry: string; title: string; appClass: string; x: number; y: number; w: number; h: number } | undefined> {
 		try {
 			const driver = detectPlatformDriver();
 			const windows = await driver.windows.listWindows();
@@ -311,6 +343,10 @@ export class LiveScreenFeeder extends EventEmitter {
 						geometry: `${x},${y} ${w}x${h}`,
 						title: match.title || match.class || query,
 						appClass: match.class || "unknown",
+						x,
+						y,
+						w,
+						h,
 					};
 				}
 			}
@@ -318,7 +354,9 @@ export class LiveScreenFeeder extends EventEmitter {
 		return undefined;
 	}
 
-	private async resolveActiveWindowGeometry(): Promise<{ geometry: string; desc: string } | undefined> {
+	private async resolveActiveWindowGeometry(): Promise<
+		{ geometry: string; desc: string; x: number; y: number; w: number; h: number } | undefined
+	> {
 		try {
 			const driver = detectPlatformDriver();
 			const windows = await driver.windows.listWindows();
@@ -332,6 +370,10 @@ export class LiveScreenFeeder extends EventEmitter {
 					return {
 						geometry: `${x},${y} ${w}x${h}`,
 						desc: active.title ? `window "${active.title}" (${active.class || "unknown"})` : "active window",
+						x,
+						y,
+						w,
+						h,
 					};
 				}
 			}

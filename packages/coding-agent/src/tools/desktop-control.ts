@@ -20,6 +20,7 @@ import {
 } from "./eye-highlight";
 import {
 	attachContinuousEyeFrame,
+	formatEyeFrameSummary,
 	getContinuousEyeSession,
 	shouldAttachContinuousEyeForDesktop,
 } from "./continuous-eye";
@@ -169,6 +170,8 @@ export const desktopControlSchema = z
 				"batch",
 				// Visual Perception & Inspection
 				"live_eye",
+				"click_mark",
+				"type_mark",
 				"screenshot",
 				"list_windows",
 				"cursor_pos",
@@ -449,8 +452,22 @@ export const desktopControlSchema = z
 			.enum(["start", "set_view", "stop", "glance"])
 			.optional()
 			.describe(
-				"For 'live_eye': 'start' turns ON continuous vision (auto-attaching fresh JPEG frames after every desktop/browser action), 'set_view' switches view ('full', 'active_window', app/window name, or 'region'), 'stop' turns OFF continuous vision, 'glance' (default) performs a single glance.",
+				"For 'live_eye': 'start' turns ON continuous vision (auto-attaching fresh JPEG frames + Set-of-Mark badges after every desktop/browser action), 'set_view' switches view ('full', 'active_window', app/window name, or 'region'), 'stop' turns OFF continuous vision, 'glance' (default) performs a single glance.",
 			),
+		marks: z
+			.boolean()
+			.optional()
+			.describe("For continuous 'live_eye': paint numbered Set-of-Mark [1]..[N] badges for click_mark/type_mark (default: true)."),
+		mark_id: z
+			.number()
+			.int()
+			.min(1)
+			.optional()
+			.describe("For 'click_mark' / 'type_mark': numbered Set-of-Mark element ID [1]..[N] from the latest Live Eye frame."),
+		double_click: z
+			.boolean()
+			.optional()
+			.describe("For 'click_mark': perform a double click on the marked element."),
 		focusFirst: z
 			.boolean()
 			.optional()
@@ -8241,6 +8258,104 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				};
 			}
 
+			case "click_mark":
+			case "type_mark": {
+				const markId = Number(params.mark_id);
+				if (!Number.isFinite(markId) || markId < 1) {
+					return {
+						content: [{ type: "text", text: "Provide a valid numeric mark_id (1..N) from the latest Live Eye frame." }],
+						details: { action: params.action, error: "missing_mark_id" },
+					};
+				}
+				const eye = getContinuousEyeSession(this.session);
+				if (!eye) {
+					return {
+						content: [{ type: "text", text: "No active tool session for click_mark/type_mark." }],
+						details: { action: params.action, error: "no_session" },
+					};
+				}
+				const resolved = await eye.resolveMark(markId);
+				if (!resolved.ok) {
+					return {
+						content: [{ type: "text", text: resolved.message }],
+						details: { action: params.action, error: resolved.error },
+					};
+				}
+				const el = resolved.element;
+				const clickAction = params.double_click
+					? "double_click"
+					: params.button === "right"
+						? "right_click"
+						: "click_at";
+				const clickRes = await executeLiveAction(
+					clickAction,
+					{
+						...params,
+						action: clickAction,
+						x: el.centerX,
+						y: el.centerY,
+						fast: true,
+					} as DesktopControlParams,
+					this.session,
+					signal,
+					onUpdate,
+				);
+				const clickErr =
+					clickRes.details && typeof clickRes.details === "object" && "error" in clickRes.details && clickRes.details.error
+						? String(clickRes.details.error)
+						: null;
+				if (clickErr && clickErr !== "none") {
+					return {
+						content: [{ type: "text", text: `Failed to click [${markId}] "${el.label}": ${clickErr}` }],
+						details: { action: params.action, mark_id: markId, error: clickErr },
+					};
+				}
+				if (params.action === "type_mark" && typeof params.text === "string" && params.text.length > 0) {
+					await Bun.sleep(80);
+					const typeRes = await executeLiveAction(
+						"type_text",
+						{
+							...params,
+							action: "type_text",
+							text: params.text,
+							press_enter: Boolean(params.press_enter),
+							fast: true,
+						} as DesktopControlParams,
+						this.session,
+						signal,
+						onUpdate,
+					);
+					const typeErr =
+						typeRes.details && typeof typeRes.details === "object" && "error" in typeRes.details && typeRes.details.error
+							? String(typeRes.details.error)
+							: null;
+					if (typeErr && typeErr !== "none") {
+						return {
+							content: [{ type: "text", text: `Clicked [${markId}] "${el.label}" but typing failed: ${typeErr}` }],
+							details: { action: params.action, mark_id: markId, error: typeErr },
+						};
+					}
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								params.action === "type_mark"
+									? `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY}) and typed "${params.text ?? ""}"${params.press_enter ? " + Enter" : ""}.`
+									: `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY}).`,
+						},
+					],
+					details: {
+						action: params.action,
+						mark_id: markId,
+						label: el.label,
+						x: el.centerX,
+						y: el.centerY,
+					},
+				};
+			}
+
 			case "live_eye": {
 				// Fast glance or continuous live eye session (powered by LiveScreenFeeder).
 				resetDriveLoop();
@@ -8263,6 +8378,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					const view = {
 						target: params.target ?? params.window ?? "full",
 						region: params.region,
+						marks: params.marks,
 					};
 					const frame = eyeAction === "start" ? await eye.start(view) : await eye.setView(view);
 					const verb = eyeAction === "start" ? "Continuous Live Eye turned ON" : "Continuous Live Eye view updated";
@@ -8277,11 +8393,12 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							details: { action: "live_eye", eye_action: eyeAction, active: eye.isActive },
 						};
 					}
+					const summary = formatEyeFrameSummary(frame);
 					return {
 						content: [
 							{
 								type: "text",
-								text: `${verb} (${frame.viewDesc}). Fresh visual frames will now attach automatically after every desktop and browser action until you call live_eye with eye_action="stop".`,
+								text: `${verb} (${frame.viewDesc}). Fresh visual frames will now attach automatically after every desktop and browser action until you call live_eye with eye_action="stop".\n\n${summary}`,
 							},
 							frame.image,
 						],
@@ -8289,7 +8406,12 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							action: "live_eye",
 							eye_action: eyeAction,
 							active: true,
-							liveEye: { at: frame.timestamp, continuous: true, viewDesc: frame.viewDesc },
+							liveEye: {
+								at: frame.timestamp,
+								continuous: true,
+								viewDesc: frame.viewDesc,
+								...(frame.marksCount !== undefined ? { marksCount: frame.marksCount } : {}),
+							},
 						},
 					};
 				}

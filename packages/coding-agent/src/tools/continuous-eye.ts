@@ -2,17 +2,26 @@
  * Continuous Live Eye Session Controller.
  *
  * Gives Aery's normal agent (desktop_control + browser) the continuous visual
- * eye from `/live` (`LiveScreenFeeder`) with zero audio/speech dependencies.
+ * eye from `/live` (`LiveScreenFeeder`) + Set-of-Mark (`[1]..[N]` badges) with
+ * zero audio/speech dependencies.
  *
  * The agent can:
  * - start(view): Turn on continuous vision (`full`, `active_window`, app/window query, or `region`)
  * - setView(view): Switch views on the fly without restarting
- * - capturePostAction(): Automatically grab a fresh JPEG frame after mutating desktop/browser actions
+ * - capturePostAction(): Automatically grab a fresh JPEG frame (and Set-of-Mark badges when enabled)
+ * - resolveMark(markId): Map a numbered badge `[1]..[N]` to exact screen coordinates with focus guard
  * - stop(): Turn off continuous vision when done (also auto-stops on idle timeout or session dispose)
  */
 
 import type { ImageContent } from "@aryee337/aery-ai";
 import type { AgentToolResult } from "@aryee337/aery-core";
+import {
+	type CompressedSomScreen,
+	getHyprlandActiveWindow,
+	paintSetOfMarkJpeg,
+	scanLinuxSomScreen,
+	type SomElement,
+} from "../desktop/set-of-mark";
 import {
 	LiveScreenFeeder,
 	type LiveScreenSource,
@@ -29,6 +38,8 @@ export interface ContinuousEyeView {
 	target?: string;
 	/** Optional explicit physical-pixel crop rectangle. */
 	region?: ScreenRegion;
+	/** Paint numbered Set-of-Mark badges `[1]..[N]` for effortless `click_mark` / `type_mark` (default: true). */
+	marks?: boolean;
 }
 
 export interface ContinuousEyeFrame {
@@ -36,7 +47,18 @@ export interface ContinuousEyeFrame {
 	viewDesc: string;
 	timestamp: number;
 	fallbackToFull?: boolean;
+	originX?: number;
+	originY?: number;
+	captureWidth?: number;
+	captureHeight?: number;
+	/** Numbered `[1]..[N]` interactive elements list when Set-of-Mark is active. */
+	marksText?: string;
+	marksCount?: number;
 }
+
+export type ResolveMarkResult =
+	| { ok: true; element: SomElement }
+	| { ok: false; error: "no_scan" | "mark_not_found" | "window_changed"; message: string };
 
 export interface ContinuousEyeOptions {
 	idleTimeoutMs?: number;
@@ -44,10 +66,22 @@ export interface ContinuousEyeOptions {
 	maxWidth?: number;
 	maxHeight?: number;
 	quality?: number;
+	/** Default Set-of-Mark toggle (default: true). */
+	defaultMarks?: boolean;
 	createFeeder?: (options: ScreenFeederOptions) => LiveScreenFeeder;
+	/** Injectable Set-of-Mark hooks for deterministic unit tests. */
+	scanSom?: (rawBuf: Buffer) => Promise<CompressedSomScreen>;
+	paintMarks?: (
+		rawBuf: Buffer,
+		som: CompressedSomScreen,
+		maxW: number,
+		maxH: number,
+		quality: number,
+	) => Promise<Buffer>;
+	getActiveWindow?: () => Promise<{ address?: string; title?: string } | null>;
 }
 
-/** Mutating desktop_control actions that should auto-attach a fresh continuous eye frame when active. */
+/** Read-only desktop_control actions that skip duplicate post-action capture. */
 const READ_ONLY_DESKTOP_ACTIONS = new Set([
 	"live_eye",
 	"screenshot",
@@ -102,27 +136,65 @@ function chunkToEyeFrame(chunk: ScreenFrameChunk): ContinuousEyeFrame {
 		},
 		viewDesc: chunk.viewDesc ?? chunk.source,
 		timestamp: chunk.timestamp,
+		originX: chunk.originX,
+		originY: chunk.originY,
+		captureWidth: chunk.captureWidth,
+		captureHeight: chunk.captureHeight,
 		...(chunk.fallbackToFull ? { fallbackToFull: true } : {}),
 	};
+}
+
+/** Formats coordinate origin/size metadata + optional Set-of-Mark list for the LLM. */
+export function formatEyeFrameSummary(frame: ContinuousEyeFrame): string {
+	const coords =
+		frame.captureWidth && frame.captureHeight
+			? ` | origin=(${frame.originX ?? 0},${frame.originY ?? 0}) size=${frame.captureWidth}x${frame.captureHeight}`
+			: "";
+	const header = `[Live Eye: ${frame.viewDesc}${coords}]`;
+	if (frame.marksText && (frame.marksCount ?? 0) > 0) {
+		return `${header}\nInteractive marks (${frame.marksCount}) - use click_mark(mark_id) or type_mark(mark_id, text):\n${frame.marksText}`;
+	}
+	return header;
 }
 
 export class ContinuousEyeSession {
 	private feeder?: LiveScreenFeeder;
 	private idleTimer?: NodeJS.Timeout;
+	private marksEnabled: boolean;
+	private lastSomScreen?: CompressedSomScreen;
 	private readonly idleTimeoutMs: number;
+	private readonly maxWidth: number;
+	private readonly maxHeight: number;
+	private readonly quality: number;
 	private readonly feederDefaults: ScreenFeederOptions;
 	private readonly createFeeder: (options: ScreenFeederOptions) => LiveScreenFeeder;
+	private readonly scanSom: (rawBuf: Buffer) => Promise<CompressedSomScreen>;
+	private readonly paintMarks: (
+		rawBuf: Buffer,
+		som: CompressedSomScreen,
+		maxW: number,
+		maxH: number,
+		quality: number,
+	) => Promise<Buffer>;
+	private readonly getActiveWindowFn: () => Promise<{ address?: string; title?: string } | null>;
 
 	constructor(options: ContinuousEyeOptions = {}) {
 		this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CONTINUOUS_EYE_IDLE_MS;
+		this.maxWidth = options.maxWidth ?? 1280;
+		this.maxHeight = options.maxHeight ?? 720;
+		this.quality = options.quality ?? 74;
+		this.marksEnabled = options.defaultMarks ?? true;
 		this.feederDefaults = {
 			fps: options.fps ?? 1.0,
-			maxWidth: options.maxWidth ?? 1280,
-			maxHeight: options.maxHeight ?? 720,
-			quality: options.quality ?? 72,
+			maxWidth: this.maxWidth,
+			maxHeight: this.maxHeight,
+			quality: this.quality,
 			enableChangeGate: true,
 		};
 		this.createFeeder = options.createFeeder ?? (opts => new LiveScreenFeeder(opts));
+		this.scanSom = options.scanSom ?? scanLinuxSomScreen;
+		this.paintMarks = options.paintMarks ?? paintSetOfMarkJpeg;
+		this.getActiveWindowFn = options.getActiveWindow ?? getHyprlandActiveWindow;
 	}
 
 	get isActive(): boolean {
@@ -133,8 +205,19 @@ export class ContinuousEyeSession {
 		return this.feeder?.currentViewDesc ?? "off";
 	}
 
-	/** Start continuous vision on the requested view and return the initial JPEG frame. */
+	get isMarksEnabled(): boolean {
+		return this.marksEnabled;
+	}
+
+	get latestSom(): CompressedSomScreen | undefined {
+		return this.lastSomScreen;
+	}
+
+	/** Start continuous vision on the requested view and return the initial JPEG frame (with marks if enabled). */
 	async start(view: ContinuousEyeView = {}): Promise<ContinuousEyeFrame | null> {
+		if (view.marks !== undefined) {
+			this.marksEnabled = view.marks;
+		}
 		const target = resolveViewToFeederTarget(view);
 		if (!this.feeder) {
 			this.feeder = this.createFeeder({
@@ -152,8 +235,7 @@ export class ContinuousEyeSession {
 			}
 		}
 		this.bumpIdleTimer();
-		const chunk = (await this.feeder.captureNow()) ?? this.feeder.latestFrame;
-		return chunk ? chunkToEyeFrame(chunk) : null;
+		return this.captureFrameWithOptionalMarks();
 	}
 
 	/** Switch active view live (`full`, `active_window`, app/window query, or `region`) and return fresh frame. */
@@ -169,11 +251,44 @@ export class ContinuousEyeSession {
 			await new Promise(resolve => setTimeout(resolve, settleMs));
 		}
 		if (!this.isActive || !this.feeder) return null;
-		const chunk = (await this.feeder.captureNow()) ?? this.feeder.latestFrame;
-		return chunk ? chunkToEyeFrame(chunk) : null;
+		return this.captureFrameWithOptionalMarks();
 	}
 
-	/** Stop continuous vision and clear timers. */
+	/** Resolve a Set-of-Mark badge ID `[1]..[N]` to its exact screen element with a live active-window check. */
+	async resolveMark(markId: number): Promise<ResolveMarkResult> {
+		if (!this.lastSomScreen) {
+			return {
+				ok: false,
+				error: "no_scan",
+				message:
+					'No active Set-of-Mark snapshot. Turn on continuous vision with live_eye {"eye_action":"start","marks":true} first.',
+			};
+		}
+		const el = this.lastSomScreen.elements.get(markId);
+		if (!el) {
+			return {
+				ok: false,
+				error: "mark_not_found",
+				message: `Mark [${markId}] not found (available: 1..${this.lastSomScreen.ordered.length}). Re-check the latest Live Eye frame.`,
+			};
+		}
+		const expectedAddr = this.lastSomScreen.activeWindow?.address;
+		if (expectedAddr) {
+			try {
+				const liveWin = await this.getActiveWindowFn();
+				if (liveWin?.address && liveWin.address !== expectedAddr) {
+					return {
+						ok: false,
+						error: "window_changed",
+						message: `Active window changed from "${this.lastSomScreen.activeWindow?.title ?? "unknown"}" to "${liveWin.title ?? "unknown"}". Check the refreshed Live Eye frame before clicking.`,
+					};
+				}
+			} catch {}
+		}
+		return { ok: true, element: el };
+	}
+
+	/** Stop continuous vision and clear timers/state. */
 	stop(): void {
 		if (this.idleTimer) {
 			clearTimeout(this.idleTimer);
@@ -183,6 +298,46 @@ export class ContinuousEyeSession {
 			this.feeder.stop();
 			this.feeder = undefined;
 		}
+		this.lastSomScreen = undefined;
+	}
+
+	private async captureFrameWithOptionalMarks(): Promise<ContinuousEyeFrame | null> {
+		if (!this.feeder) return null;
+		const chunk = (await this.feeder.captureNow()) ?? this.feeder.latestFrame;
+		if (!chunk) return null;
+
+		const baseFrame = chunkToEyeFrame(chunk);
+		if (!this.marksEnabled || chunk.source === "camera") {
+			return baseFrame;
+		}
+
+		try {
+			const rawBuf = await this.feeder.captureRawBuffer();
+			if (rawBuf && rawBuf.length > 0) {
+				const som = await this.scanSom(rawBuf);
+				this.lastSomScreen = som;
+				if (som.ordered.length > 0) {
+					try {
+						const painted = await this.paintMarks(rawBuf, som, this.maxWidth, this.maxHeight, this.quality);
+						if (painted && painted.length > 0) {
+							baseFrame.image = {
+								type: "image",
+								data: painted.toString("base64"),
+								mimeType: "image/jpeg",
+							};
+						}
+					} catch {
+						// Keep unpainted JPEG + numbered marks text if Pillow fails
+					}
+					baseFrame.marksText = som.text;
+					baseFrame.marksCount = som.ordered.length;
+				}
+			}
+		} catch {
+			// Best-effort Set-of-Mark; never block returning the visual frame
+		}
+
+		return baseFrame;
 	}
 
 	private bumpIdleTimer(): void {
@@ -201,8 +356,9 @@ export class ContinuousEyeSession {
 }
 
 /**
- * Append a fresh continuous eye JPEG frame onto an existing tool result
- * (tagging `details.liveEye` so AgentSession's sweeper keeps only the newest frame).
+ * Append a fresh continuous eye JPEG frame (plus origin/size metadata and Set-of-Mark list)
+ * onto an existing tool result, tagging `details.liveEye` so AgentSession's sweeper keeps
+ * only the newest frame in context.
  */
 export async function attachContinuousEyeFrame<TDetails extends Record<string, unknown> | undefined>(
 	result: AgentToolResult<TDetails>,
@@ -215,17 +371,20 @@ export async function attachContinuousEyeFrame<TDetails extends Record<string, u
 
 	const existingContent = Array.isArray(result.content) ? result.content : [];
 	const alreadyHasImage = existingContent.some(part => part.type === "image");
-	const note = frame.fallbackToFull
-		? `[Live Eye (${frame.viewDesc})]`
-		: `[Live Eye: ${frame.viewDesc}]`;
+	const summary = formatEyeFrameSummary(frame);
 
 	const nextContent = alreadyHasImage
 		? existingContent
-		: [...existingContent, { type: "text" as const, text: note }, frame.image];
+		: [...existingContent, { type: "text" as const, text: summary }, frame.image];
 
 	const nextDetails = {
 		...(result.details && typeof result.details === "object" ? result.details : {}),
-		liveEye: { at: frame.timestamp, continuous: true, viewDesc: frame.viewDesc },
+		liveEye: {
+			at: frame.timestamp,
+			continuous: true,
+			viewDesc: frame.viewDesc,
+			...(frame.marksCount !== undefined ? { marksCount: frame.marksCount } : {}),
+		},
 	} as TDetails;
 
 	return {
