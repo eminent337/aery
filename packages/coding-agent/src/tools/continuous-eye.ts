@@ -317,6 +317,7 @@ export class ContinuousEyeSession {
 				const som = await this.scanSom(rawBuf);
 				this.lastSomScreen = som;
 				if (som.ordered.length > 0) {
+					// Paint badges while boxes are still in rawBuf's local crop coordinate space
 					try {
 						const painted = await this.paintMarks(rawBuf, som, this.maxWidth, this.maxHeight, this.quality);
 						if (painted && painted.length > 0) {
@@ -328,6 +329,17 @@ export class ContinuousEyeSession {
 						}
 					} catch {
 						// Keep unpainted JPEG + numbered marks text if Pillow fails
+					}
+					// Shift OCR click centers into full-screen physical pixels when viewing a cropped window/region
+					const offsetX = chunk.originX ?? 0;
+					const offsetY = chunk.originY ?? 0;
+					if (offsetX !== 0 || offsetY !== 0) {
+						for (const el of som.ordered) {
+							if (el.source === "ocr") {
+								el.centerX += offsetX;
+								el.centerY += offsetY;
+							}
+						}
 					}
 					baseFrame.marksText = som.text;
 					baseFrame.marksCount = som.ordered.length;
