@@ -8757,57 +8757,20 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				}
 				const reading = sections.join("\n\n");
 
-				let attached = false;
-				const eyeSession = this.session;
-				if (eyeSession && "sendCustomMessage" in eyeSession) {
-					try {
-						await eyeSession.sendCustomMessage?.(
-							{
-								customType: "eye-glance",
-								content: steerContent,
-								display: false,
-								details: {
-									liveEye: { at: timestamp },
-									// Primary file path stays the first successful view
-									// (back-compat); every view is listed in views[].
-									filePath: readings.find(r => r.filePath)?.filePath,
-									targetDesc: multi ? `${readings.length} views` : readings[0]?.desc,
-									...(multi
-										? {
-												views: readings.map(r => ({
-													label: r.label,
-													desc: r.desc,
-													filePath: r.filePath,
-													frame: r.frame,
-													...(r.windowRect ? { windowRect: r.windowRect } : {}),
-													error: r.error ?? undefined,
-												})),
-											}
-										: {}),
-									...(allTargets.length > 0 ? { clickTargets: allTargets } : {}),
-								},
-								attribution: "agent",
-							},
-							{ deliverAs: "nextTurn", triggerTurn: false },
-						);
-						attached = true;
-					} catch {
-						// Fire-and-forget; if the session is shutting down we
-						// just fall back to returning the text inline below.
-					}
-				}
-
+				// Return the captured reading and image(s) directly inside the tool result so the
+				// model immediately sees the pixels and OCR text on THIS turn (instead of queuing
+				// a deferred nextTurn custom message). `details.liveEye` still marks the result
+				// ephemeral so AgentSession.sweepLiveEyeImages() prunes older eye frames.
 				return {
-					content: [
-						{
-							type: "text",
-							text: attached
-								? multi
-									? `Eye glance at ${readings.length} views (${viewSpecs.map(v => v.label).join(", ")}) — readings attached for the model (ephemeral — replaced next glance; swept ${swept}).`
-									: `Eye glance at ${readings[0]?.desc} — reading attached for the model (ephemeral — replaced next glance; swept ${swept}).`
-								: reading,
-						},
-					],
+					content:
+						steerContent.length > 0
+							? steerContent
+							: [
+									{
+										type: "text",
+										text: reading || `Eye glance at ${readings[0]?.desc ?? "display"} completed.`,
+									},
+								],
 					details: {
 						action: "live_eye",
 						liveEye: { at: timestamp },
