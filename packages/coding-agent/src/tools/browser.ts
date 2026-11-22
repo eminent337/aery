@@ -8,6 +8,11 @@ import { truncateForPrompt } from "./approval";
 import { acquireBrowser, type BrowserHandle, type BrowserKind, type BrowserKindTag } from "./browser/registry";
 import type { Observation, ScreenshotResult } from "./browser/tab-protocol";
 import { acquireTab, dropHeadlessTabs, getTab, releaseAllTabs, releaseTab, runInTab } from "./browser/tab-supervisor";
+import {
+	attachContinuousEyeFrame,
+	getContinuousEyeSession,
+	shouldAttachContinuousEyeForBrowser,
+} from "./continuous-eye";
 import type { OutputMeta } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
@@ -66,6 +71,7 @@ export interface BrowserToolDetails {
 	screenshots?: ScreenshotResult[];
 	result?: string;
 	meta?: OutputMeta;
+	liveEye?: { at?: number; continuous?: boolean; viewDesc?: string };
 }
 
 function resolveBrowserKind(params: BrowserParams, session: ToolSession): BrowserKind {
@@ -135,16 +141,29 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 			const name = params.name ?? DEFAULT_TAB_NAME;
 			const details: BrowserToolDetails = { action: params.action, name };
 
+			let result: AgentToolResult<BrowserToolDetails>;
 			switch (params.action) {
 				case "open":
-					return await this.#open(name, params, details, timeoutMs, signal);
+					result = await this.#open(name, params, details, timeoutMs, signal);
+					break;
 				case "close":
 					return await this.#close(name, params, details, signal);
 				case "run":
-					return await this.#run(name, params, details, timeoutMs, signal);
+					result = await this.#run(name, params, details, timeoutMs, signal);
+					break;
 				default:
 					throw new ToolError(`Unsupported action: ${(params as BrowserParams).action}`);
 			}
+			if (shouldAttachContinuousEyeForBrowser(params.action)) {
+				const eye = getContinuousEyeSession(this.session);
+				if (eye?.isActive) {
+					return await attachContinuousEyeFrame(
+						result as AgentToolResult<BrowserToolDetails & Record<string, unknown>>,
+						eye,
+					);
+				}
+			}
+			return result;
 		} catch (error) {
 			if (error instanceof ToolAbortError) throw error;
 			if (error instanceof Error && error.name === "AbortError") {

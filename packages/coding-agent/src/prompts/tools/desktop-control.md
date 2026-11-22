@@ -2,7 +2,7 @@ Desktop vision perception and action tool. Glance at the screen instantly with '
 
 <instruction>
 - Preferred interaction model:
-  1. PERCEPTION: 'live_eye' is your PRIMARY visual perception (sub-second glance + OCR + AT-SPI layout). Glance freely. NEVER call 'screenshot' to inspect the screen or check window content — 'screenshot' is reserved solely for saving permanent image files to disk when explicitly asked.
+  1. PERCEPTION: 'live_eye' is your PRIMARY visual perception (sub-second glance + OCR + AT-SPI layout). For multi-step desktop or browser work, turn ON continuous vision with `live_eye {"eye_action":"start","target":"full"}` (or target an app/window name, `"active_window"`, or `region`) so fresh JPEG frames attach automatically after every desktop/browser action without repeated `live_eye` calls; switch views anytime with `live_eye {"eye_action":"set_view","target":"..."}`, and turn it off when done with `live_eye {"eye_action":"stop"}`. NEVER call 'screenshot' to inspect the screen or check window content - 'screenshot' is reserved solely for saving permanent image files to disk when explicitly asked.
   2. ACTION: 'run' (or 'batch') is your primary action runner. Instead of firing individual
      actions across multiple LLM turns, pass an array of actions ('focus', 'click', 'type',
      'key', 'scroll', 'wait') in ONE call. It executes at native compositor speed with zero

@@ -18,6 +18,11 @@ import {
 	mergeBands,
 	toBands,
 } from "./eye-highlight";
+import {
+	attachContinuousEyeFrame,
+	getContinuousEyeSession,
+	shouldAttachContinuousEyeForDesktop,
+} from "./continuous-eye";
 import { buildEyeGeometry, describeEyeTarget, type EyeRegion, shouldUseFocusedFrame } from "./live-eye";
 import { ObservationController, type ObservationSnapshot, type WindowRect } from "./live-observe";
 import { type OcrWordBox, ocrFrame } from "./screen-ocr";
@@ -440,6 +445,12 @@ export const desktopControlSchema = z
 			.boolean()
 			.optional()
 			.describe("For 'live_eye': return only OCR text + click targets without image data."),
+		eye_action: z
+			.enum(["start", "set_view", "stop", "glance"])
+			.optional()
+			.describe(
+				"For 'live_eye': 'start' turns ON continuous vision (auto-attaching fresh JPEG frames after every desktop/browser action), 'set_view' switches view ('full', 'active_window', app/window name, or 'region'), 'stop' turns OFF continuous vision, 'glance' (default) performs a single glance.",
+			),
 		focusFirst: z
 			.boolean()
 			.optional()
@@ -6772,6 +6783,25 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 	): Promise<AgentToolResult> {
+		const result = await this.#executeInternal(_id, params, signal, onUpdate);
+		if (shouldAttachContinuousEyeForDesktop(params.action)) {
+			const eye = getContinuousEyeSession(this.session);
+			if (eye?.isActive) {
+				return attachContinuousEyeFrame(
+					result as AgentToolResult<Record<string, unknown> | undefined>,
+					eye,
+				);
+			}
+		}
+		return result;
+	}
+
+	async #executeInternal(
+		_id: string,
+		params: DesktopControlParams,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback,
+	): Promise<AgentToolResult> {
 		const modifiersError = modifierRefusal(params.action, params.modifiers);
 		if (modifiersError) {
 			return { content: [{ type: "text", text: modifiersError }], details: { error: "invalid_modifiers" } };
@@ -8212,13 +8242,58 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			}
 
 			case "live_eye": {
-				// Fast glance. Ephemeral by design: each eye view is marked
-				// details.liveEye so the session can sweep old eye images from
-				// context at the next user prompt (steady state: ~1 eye image).
-				// A glance is also a re-plan, which is the drive loop's recovery
-				// path ("re-eye and re-plan") — clear the counters so the model
-				// can act on what it sees instead of staying locked out.
+				// Fast glance or continuous live eye session (powered by LiveScreenFeeder).
 				resetDriveLoop();
+				const eyeAction = params.eye_action;
+				if (eyeAction === "start" || eyeAction === "set_view" || eyeAction === "stop") {
+					const eye = getContinuousEyeSession(this.session);
+					if (!eye) {
+						return {
+							content: [{ type: "text", text: "Continuous live eye unavailable: no active tool session." }],
+							details: { action: "live_eye", eye_action: eyeAction, error: "no_session" },
+						};
+					}
+					if (eyeAction === "stop") {
+						eye.stop();
+						return {
+							content: [{ type: "text", text: "Continuous Live Eye turned OFF." }],
+							details: { action: "live_eye", eye_action: "stop", active: false },
+						};
+					}
+					const view = {
+						target: params.target ?? params.window ?? "full",
+						region: params.region,
+					};
+					const frame = eyeAction === "start" ? await eye.start(view) : await eye.setView(view);
+					const verb = eyeAction === "start" ? "Continuous Live Eye turned ON" : "Continuous Live Eye view updated";
+					if (!frame) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `${verb} (${eye.currentViewDesc}), but initial frame capture returned empty.`,
+								},
+							],
+							details: { action: "live_eye", eye_action: eyeAction, active: eye.isActive },
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: `${verb} (${frame.viewDesc}). Fresh visual frames will now attach automatically after every desktop and browser action until you call live_eye with eye_action="stop".`,
+							},
+							frame.image,
+						],
+						details: {
+							action: "live_eye",
+							eye_action: eyeAction,
+							active: true,
+							liveEye: { at: frame.timestamp, continuous: true, viewDesc: frame.viewDesc },
+						},
+					};
+				}
+
 				const includeBase64 = params.include_base64 ?? params.includeBase64 ?? true;
 				const textOnly = params.textOnly ?? false;
 				const focusFirst = params.focusFirst ?? true;

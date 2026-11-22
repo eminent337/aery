@@ -20,6 +20,13 @@ export type LiveScreenSource = "full" | "window" | "camera" | "off";
 
 export const LIVE_SCREEN_SOURCE_ORDER: readonly LiveScreenSource[] = ["full", "window", "camera", "off"];
 
+export interface ScreenRegion {
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+}
+
 export interface ScreenFeederOptions {
 	/** Frames per second to target (default: 1.0, range: 0.2 - 5.0). */
 	fps?: number;
@@ -33,6 +40,10 @@ export interface ScreenFeederOptions {
 	source?: LiveScreenSource;
 	/** Optional explicit crop geometry (overrides active-window detection when source="window"). */
 	geometry?: string;
+	/** Optional app/window title or class substring to lock onto when source="window". */
+	windowQuery?: string;
+	/** Optional explicit screen crop rectangle (overrides source geometry when set). */
+	region?: ScreenRegion;
 	/** V4L2 device path when source="camera" (default: "/dev/video0"). */
 	cameraDevice?: string;
 	/** Skip duplicate frames when the screen has zero visual changes (default: true). */
@@ -46,6 +57,10 @@ export interface ScreenFrameChunk {
 	data: string; // Base64 true JPEG
 	timestamp: number;
 	source: LiveScreenSource;
+	/** Human-readable description of what was captured (e.g. full, window title, region). */
+	viewDesc?: string;
+	/** True when a requested windowQuery was not found and capture fell back to full desktop. */
+	fallbackToFull?: boolean;
 }
 
 export class LiveScreenFeeder extends EventEmitter {
@@ -57,11 +72,16 @@ export class LiveScreenFeeder extends EventEmitter {
 	private quality: number;
 	private source: LiveScreenSource;
 	private geometry?: string;
+	private windowQuery?: string;
+	private region?: ScreenRegion;
 	private cameraDevice: string;
 	private enableChangeGate: boolean;
 	private captureFrameOverride?: (source: LiveScreenSource) => Promise<Buffer | null>;
 	private lastFrameHash?: string;
-	private inFlight = false;
+	private lastFrame?: ScreenFrameChunk;
+	private lastViewDesc = "full display";
+	private lastFallbackToFull = false;
+	private inFlightPromise?: Promise<ScreenFrameChunk | null>;
 
 	constructor(options: ScreenFeederOptions = {}) {
 		super();
@@ -71,6 +91,8 @@ export class LiveScreenFeeder extends EventEmitter {
 		this.quality = options.quality ?? 70;
 		this.source = options.source ?? "full";
 		this.geometry = options.geometry;
+		this.windowQuery = options.windowQuery;
+		this.region = options.region;
 		this.cameraDevice = options.cameraDevice ?? "/dev/video0";
 		this.enableChangeGate = options.enableChangeGate ?? true;
 		this.captureFrameOverride = options.captureFrame;
@@ -102,6 +124,29 @@ export class LiveScreenFeeder extends EventEmitter {
 		return this.source;
 	}
 
+	get latestFrame(): ScreenFrameChunk | undefined {
+		return this.lastFrame;
+	}
+
+	get currentViewDesc(): string {
+		if (this.region) {
+			return `region ${this.region.x},${this.region.y} ${this.region.w}x${this.region.h}`;
+		}
+		if (this.source === "window" && this.windowQuery) {
+			return `window "${this.windowQuery}"`;
+		}
+		if (this.source === "window") {
+			return "active window";
+		}
+		if (this.source === "camera") {
+			return `camera (${this.cameraDevice})`;
+		}
+		if (this.source === "off") {
+			return "off";
+		}
+		return "full display";
+	}
+
 	/** Switch visual source at runtime without reconnecting. */
 	setSource(source: LiveScreenSource): void {
 		if (this.source === source) return;
@@ -109,6 +154,26 @@ export class LiveScreenFeeder extends EventEmitter {
 		this.lastFrameHash = undefined;
 		this.emit("sourceChanged", source);
 		if (this.running && source !== "off") {
+			void this.sampleTick();
+		}
+	}
+
+	/** Switch visual source, window/app query, and/or region crop atomically. */
+	setTarget(target: {
+		source?: LiveScreenSource;
+		windowQuery?: string;
+		region?: ScreenRegion;
+		geometry?: string;
+	}): void {
+		if (target.source !== undefined) {
+			this.source = target.source;
+		}
+		this.windowQuery = target.windowQuery;
+		this.region = target.region;
+		this.geometry = target.geometry;
+		this.lastFrameHash = undefined;
+		this.emit("sourceChanged", this.source);
+		if (this.running && this.source !== "off") {
 			void this.sampleTick();
 		}
 	}
@@ -122,10 +187,14 @@ export class LiveScreenFeeder extends EventEmitter {
 	}
 
 	/** Immediately capture and emit a fresh frame (bypassing the duplicate-frame gate). */
-	async captureNow(): Promise<void> {
-		if (!this.running || this.source === "off") return;
+	async captureNow(): Promise<ScreenFrameChunk | null> {
+		if (!this.running || this.source === "off") return null;
+		if (this.inFlightPromise) {
+			await this.inFlightPromise;
+		}
+		if (!this.running || this.source === "off") return null;
 		this.lastFrameHash = undefined;
-		await this.sampleTick();
+		return this.sampleTick();
 	}
 
 	/** Capture a raw PNG/image buffer from the current source (for Set-of-Mark scanning). */
@@ -135,40 +204,52 @@ export class LiveScreenFeeder extends EventEmitter {
 	}
 
 	/** Public single-tick trigger (also useful in tests). */
-	async sampleTick(): Promise<void> {
-		if (!this.running || this.inFlight || this.source === "off") return;
-		this.inFlight = true;
+	async sampleTick(): Promise<ScreenFrameChunk | null> {
+		if (!this.running || this.source === "off") return null;
+		if (this.inFlightPromise) return this.inFlightPromise;
 
-		try {
-			const rawBuf = await this.captureSourceBuffer(this.source);
-			if (!rawBuf || rawBuf.length === 0) return;
+		const run = (async (): Promise<ScreenFrameChunk | null> => {
+			try {
+				this.lastFallbackToFull = false;
+				this.lastViewDesc = this.currentViewDesc;
+				const rawBuf = await this.captureSourceBuffer(this.source);
+				if (!rawBuf || rawBuf.length === 0) return null;
 
-			if (this.enableChangeGate) {
-				const sampleHash = this.computeSampleHash(rawBuf);
-				if (this.lastFrameHash && this.lastFrameHash === sampleHash) {
-					return;
+				if (this.enableChangeGate) {
+					const sampleHash = this.computeSampleHash(rawBuf);
+					if (this.lastFrameHash && this.lastFrameHash === sampleHash) {
+						return this.lastFrame ?? null;
+					}
+					this.lastFrameHash = sampleHash;
 				}
-				this.lastFrameHash = sampleHash;
+
+				const jpegBuf =
+					rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xd8
+						? rawBuf
+						: await encodeJpegBuffer(rawBuf, this.maxWidth, this.maxHeight, this.quality);
+
+				const chunk: ScreenFrameChunk = {
+					mimeType: "image/jpeg",
+					data: jpegBuf.toString("base64"),
+					timestamp: Date.now(),
+					source: this.source,
+					viewDesc: this.lastViewDesc,
+					...(this.lastFallbackToFull ? { fallbackToFull: true } : {}),
+				};
+
+				this.lastFrame = chunk;
+				this.emit("frame", chunk);
+				return chunk;
+			} catch (err) {
+				this.emit("error", err);
+				return null;
+			} finally {
+				this.inFlightPromise = undefined;
 			}
+		})();
 
-			const jpegBuf =
-				rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xd8
-					? rawBuf
-					: await encodeJpegBuffer(rawBuf, this.maxWidth, this.maxHeight, this.quality);
-
-			const chunk: ScreenFrameChunk = {
-				mimeType: "image/jpeg",
-				data: jpegBuf.toString("base64"),
-				timestamp: Date.now(),
-				source: this.source,
-			};
-
-			this.emit("frame", chunk);
-		} catch (err) {
-			this.emit("error", err);
-		} finally {
-			this.inFlight = false;
-		}
+		this.inFlightPromise = run;
+		return run;
 	}
 
 	private async captureSourceBuffer(source: LiveScreenSource): Promise<Buffer | null> {
@@ -180,21 +261,79 @@ export class LiveScreenFeeder extends EventEmitter {
 		}
 		const driver = detectPlatformDriver();
 		let geometry: string | undefined;
-		if (source === "window") {
-			geometry = this.geometry ?? (await this.resolveActiveWindowGeometry());
+		if (this.region && this.region.w > 0 && this.region.h > 0) {
+			geometry = `${this.region.x},${this.region.y} ${this.region.w}x${this.region.h}`;
+			this.lastViewDesc = `region ${geometry}`;
+		} else if (source === "window") {
+			if (this.geometry) {
+				geometry = this.geometry;
+			} else if (this.windowQuery) {
+				const resolved = await this.resolveWindowQueryGeometry(this.windowQuery);
+				if (resolved) {
+					geometry = resolved.geometry;
+					this.lastViewDesc = `window "${resolved.title}" (${resolved.appClass})`;
+				} else {
+					geometry = undefined;
+					this.lastFallbackToFull = true;
+					this.lastViewDesc = `full display (window "${this.windowQuery}" not found)`;
+				}
+			} else {
+				const resolved = await this.resolveActiveWindowGeometry();
+				if (resolved) {
+					geometry = resolved.geometry;
+					this.lastViewDesc = resolved.desc;
+				}
+			}
 		}
 		const cap = await driver.capture.captureBuffer(geometry);
 		if (cap.code !== 0 || !cap.buffer) return null;
 		return cap.buffer;
 	}
 
-	private async resolveActiveWindowGeometry(): Promise<string | undefined> {
+	private async resolveWindowQueryGeometry(
+		query: string,
+	): Promise<{ geometry: string; title: string; appClass: string } | undefined> {
+		try {
+			const driver = detectPlatformDriver();
+			const windows = await driver.windows.listWindows();
+			const q = query.trim().toLowerCase();
+			if (!q) return undefined;
+			const match = windows.find(
+				w => w.title?.toLowerCase().includes(q) || w.class?.toLowerCase().includes(q),
+			);
+			if (match) {
+				const w = match.size?.[0] ?? 0;
+				const h = match.size?.[1] ?? 0;
+				const x = match.at?.[0] ?? 0;
+				const y = match.at?.[1] ?? 0;
+				if (w > 0 && h > 0) {
+					return {
+						geometry: `${x},${y} ${w}x${h}`,
+						title: match.title || match.class || query,
+						appClass: match.class || "unknown",
+					};
+				}
+			}
+		} catch {}
+		return undefined;
+	}
+
+	private async resolveActiveWindowGeometry(): Promise<{ geometry: string; desc: string } | undefined> {
 		try {
 			const driver = detectPlatformDriver();
 			const windows = await driver.windows.listWindows();
 			const active = windows.find(w => w.focused) ?? windows[0];
-			if (active && active.width > 0 && active.height > 0) {
-				return `${active.x},${active.y} ${active.width}x${active.height}`;
+			if (active) {
+				const w = active.size?.[0] ?? 0;
+				const h = active.size?.[1] ?? 0;
+				const x = active.at?.[0] ?? 0;
+				const y = active.at?.[1] ?? 0;
+				if (w > 0 && h > 0) {
+					return {
+						geometry: `${x},${y} ${w}x${h}`,
+						desc: active.title ? `window "${active.title}" (${active.class || "unknown"})` : "active window",
+					};
+				}
 			}
 		} catch {}
 		return undefined;

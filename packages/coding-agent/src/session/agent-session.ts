@@ -18,6 +18,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
+import { stopAllContinuousEyeSessions } from "../tools/continuous-eye";
 import type {
 	AssistantMessage,
 	Context,
@@ -3405,6 +3406,7 @@ export class AgentSession {
 		this.abortRetry();
 		this.abortCompaction();
 		this.agent.abort();
+		stopAllContinuousEyeSessions();
 		await this.#cancelPostPromptTasks();
 		// Cancel jobs this agent registered so a subagent's teardown doesn't
 		// leak its background bash/task work into the parent's manager. Only
@@ -6608,12 +6610,12 @@ export class AgentSession {
 			}
 		}
 
-		// Also sweep older desktop_control screenshot images past the most recent one
+		// Also sweep older desktop_control/browser live eye images past the most recent one
 		let screenshotCount = 0;
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
 			const entry = branchEntries[i];
 			if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
-			if (entry.message.toolName !== "desktop_control") continue;
+			if (entry.message.toolName !== "desktop_control" && entry.message.toolName !== "browser") continue;
 			const content = entry.message.content;
 			if (!Array.isArray(content) || !content.some(p => p.type === "image")) continue;
 			screenshotCount++;
