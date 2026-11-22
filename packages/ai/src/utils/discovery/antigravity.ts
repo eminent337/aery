@@ -457,8 +457,7 @@ export const ANTIGRAVITY_DENYLIST = new Set([
 	"gemini-2.5-pro",
 	"gemini-3-flash",
 	"gemini-3.5-flash-lite",
-	"gemini-pro-orchestrator-neon",
-	"gemini-pro-orchestrator-g1-pro",
+	"gemini-flash-worker-agy",
 ]);
 
 export interface AntigravityDiscoveryApiModel {
@@ -740,16 +739,6 @@ export async function fetchAntigravityDiscoveryModels(
 				synthesizedModels[`${basePrefix}-low`] = {
 					...meta,
 					displayName: `${baseTitle} (Low)`,
-					supportsThinking: true,
-				};
-				synthesizedModels[basePrefix] = {
-					...meta,
-					displayName: baseTitle,
-					supportsThinking: true,
-				};
-				synthesizedModels[id] = {
-					...meta,
-					displayName: `${baseTitle} (Tiered)`,
 					supportsThinking: true,
 				};
 			} else if (

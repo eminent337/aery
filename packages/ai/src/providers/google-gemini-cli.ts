@@ -92,24 +92,6 @@ export function resolveWireModelId(modelId: string): string {
 	if (modelId.startsWith("gemini-3.8-flash")) {
 		return "gemini-3.8-flash-tiered";
 	}
-	if (modelId.startsWith("gemini-4-neon-")) {
-		return "gemini-4-neon";
-	}
-	if (modelId.startsWith("gemini-4-argon-")) {
-		return "gemini-4-argon";
-	}
-	if (modelId.startsWith("gemini-4-hydrogen-")) {
-		return "gemini-4-hydrogen";
-	}
-	if (modelId.startsWith("gemini-4-carbon-")) {
-		return "gemini-4-carbon";
-	}
-	if (modelId.startsWith("claude-sonnet-5-5-")) {
-		return "claude-sonnet-5-5";
-	}
-	if (modelId.startsWith("claude-opus-5-5-")) {
-		return "claude-opus-5-5";
-	}
 	return modelId;
 }
 

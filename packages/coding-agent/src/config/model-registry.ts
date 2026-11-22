@@ -346,11 +346,12 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	return model;
 }
 
-const AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS = new Set<string>(
-	PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.dynamicModelsAuthoritative).map(
+const AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS = new Set<string>([
+	...PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.dynamicModelsAuthoritative).map(
 		descriptor => descriptor.providerId,
 	),
-);
+	"google-antigravity",
+]);
 
 function isAuthoritativeProjectCatalogModel(model: Model<Api>): boolean {
 	return (

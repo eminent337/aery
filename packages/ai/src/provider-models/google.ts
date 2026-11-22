@@ -48,12 +48,14 @@ export function googleAntigravityModelManagerOptions(
 	config?: GoogleAntigravityModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
 	const hasAuth = Boolean(config?.oauthToken || config?.resolveToken);
+	const cacheKeySalt = config?.oauthToken ? Bun.hash(config.oauthToken).toString(36) : undefined;
 	return {
 		providerId: "google-antigravity",
 		// The Antigravity discovery endpoint is the authoritative catalog for the
-		// provider: a successful fetch is the complete set of active models, so
-		// static-only entries from bundled models.json are pruned.
+		// active account: Free vs Pro accounts receive different entitled models.
 		dynamicModelsAuthoritative: true,
+		cacheTtlMs: 5 * 60 * 1000,
+		...(cacheKeySalt ? { cacheKeySalt } : undefined),
 		...(hasAuth
 			? {
 					fetchDynamicModels: async () => {
@@ -64,7 +66,6 @@ export function googleAntigravityModelManagerOptions(
 						return fetchAntigravityDiscoveryModels({
 							token,
 							endpoint: config?.endpoint ?? DAILY_ANTIGRAVITY_ENDPOINT,
-							includeDefaultModels: true,
 						});
 					},
 				}

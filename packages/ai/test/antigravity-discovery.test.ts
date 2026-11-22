@@ -215,15 +215,13 @@ describe("antigravity discovery via daily-cloudcode-pa fetchAvailableModels", ()
 		const ids = models!.map(m => m.id);
 
 		// Verifies tiered variants are prioritized at the top (matching `agy models`)
-		expect(ids.slice(0, 5)).toEqual([
+		expect(ids).toEqual([
 			"gemini-3.8-flash-high",
 			"gemini-3.8-flash-medium",
 			"gemini-3.8-flash-low",
 			"claude-sonnet-4-6",
 			"gpt-oss-120b-medium",
 		]);
-		expect(ids).toContain("gemini-3.8-flash");
-		expect(ids).toContain("gemini-3.8-flash-tiered");
 
 		// Verifies thinking levels
 		const high = models!.find(m => m.id === "gemini-3.8-flash-high");
@@ -251,22 +249,75 @@ describe("antigravity discovery via daily-cloudcode-pa fetchAvailableModels", ()
 			maxLevel: Effort.Low,
 		});
 
-		// Verifies wire model mapping
+		// Verifies wire model mapping (only gemini-3.8-flash* maps to -tiered; Gemini 4 and Claude 5.5 use exact IDs)
 		expect(resolveWireModelId("gemini-3.8-flash-high")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash-medium")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash-low")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash-tiered")).toBe("gemini-3.8-flash-tiered");
-		expect(resolveWireModelId("gemini-4-argon-medium")).toBe("gemini-4-argon");
-		expect(resolveWireModelId("gemini-4-argon-high")).toBe("gemini-4-argon");
-		expect(resolveWireModelId("gemini-4-argon-low")).toBe("gemini-4-argon");
-		expect(resolveWireModelId("gemini-4-neon-high")).toBe("gemini-4-neon");
-		expect(resolveWireModelId("gemini-4-neon-medium")).toBe("gemini-4-neon");
-		expect(resolveWireModelId("gemini-4-hydrogen-xhigh")).toBe("gemini-4-hydrogen");
-		expect(resolveWireModelId("gemini-4-carbon-medium")).toBe("gemini-4-carbon");
-		expect(resolveWireModelId("claude-sonnet-5-5-high")).toBe("claude-sonnet-5-5");
-		expect(resolveWireModelId("claude-opus-5-5-low")).toBe("claude-opus-5-5");
+		expect(resolveWireModelId("gemini-4-argon-medium")).toBe("gemini-4-argon-medium");
+		expect(resolveWireModelId("gemini-4-neon-medium")).toBe("gemini-4-neon-medium");
+		expect(resolveWireModelId("claude-sonnet-5-5-high")).toBe("claude-sonnet-5-5-high");
 		expect(resolveWireModelId("claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
+	});
+
+	it("invalidates cached models immediately when switching between Free and Pro tokens", async () => {
+		const tempDir = await mkdtemp(join(tmpdir(), "aery-antigravity-switch-"));
+		const dbPath = join(tempDir, "models.db");
+		try {
+			const now = () => 2_000_000;
+			const freePayload = {
+				models: {
+					"gemini-3.8-flash-tiered": { displayName: "undefined", supportsImages: true, supportsThinking: true },
+					"claude-sonnet-4-6": { displayName: "Claude Sonnet 4.6 (Thinking)", supportsImages: true, supportsThinking: true },
+					"gemini-4-neon-disabled": { displayName: "Gemini 4 Neon" },
+				},
+				agentModelSorts: [{ groups: [{ modelIds: ["claude-sonnet-4-6", "gemini-4-neon-disabled"] }] }],
+			};
+
+			const freeFetcher = (async (url: string) => {
+				if (url.includes("loadCodeAssist")) return new Response(JSON.stringify({ cloudaicompanionProject: "aicode-consumers" }), { status: 200 });
+				return new Response(JSON.stringify(freePayload), { status: 200 });
+			}) as unknown as typeof fetch;
+
+			const proFetcher = (async (url: string) => {
+				if (url.includes("loadCodeAssist")) return new Response(JSON.stringify({ cloudaicompanionProject: "aicode-consumers" }), { status: 200 });
+				return new Response(JSON.stringify(FETCH_AVAILABLE_MODELS_PAYLOAD), { status: 200 });
+			}) as unknown as typeof fetch;
+
+			// 1. Fetch as Free account -> caches Free models only
+			const freeOpts = googleAntigravityModelManagerOptions({ oauthToken: "free-account-token", endpoint: ENDPOINT });
+			const freeResult = await resolveProviderModels(
+				{
+					...freeOpts,
+					fetchDynamicModels: () => fetchAntigravityDiscoveryModels({ token: "free-account-token", endpoint: ENDPOINT, fetcher: freeFetcher }),
+					cacheDbPath: dbPath,
+					now,
+				},
+				"online-if-uncached",
+			);
+			expect(freeResult.models.map(m => m.id)).toContain("claude-sonnet-4-6");
+			expect(freeResult.models.map(m => m.id)).not.toContain("gemini-4-neon-high");
+
+			// 2. Switch to Pro account token -> cache fingerprint changes, immediately re-fetches Pro models without claude-sonnet-4-6
+			const proOpts = googleAntigravityModelManagerOptions({ oauthToken: "pro-account-token", endpoint: ENDPOINT });
+			const proResult = await resolveProviderModels(
+				{
+					...proOpts,
+					fetchDynamicModels: () => fetchAntigravityDiscoveryModels({ token: "pro-account-token", endpoint: ENDPOINT, fetcher: proFetcher }),
+					cacheDbPath: dbPath,
+					now,
+				},
+				"online-if-uncached",
+			);
+			const proIds = proResult.models.map(m => m.id);
+			expect(proIds).toContain("gemini-4-neon-high");
+			expect(proIds).toContain("gemini-4-argon-medium");
+			expect(proIds).toContain("gemini-4-hydrogen-low");
+			expect(proIds).not.toContain("claude-sonnet-4-6");
+		} finally {
+			await rm(tempDir, { recursive: true, force: true });
+		}
 	});
 
 	it("preserves Gemini 4 Pro and Claude 5.5 models when includeDefaultModels is enabled", async () => {
