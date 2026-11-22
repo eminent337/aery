@@ -8949,16 +8949,28 @@ export class AgentSession {
 				return "handled";
 			}
 			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
-			// Overflow needs the input to actually shrink before the retry; if shake
-			// reclaimed nothing, summarization is the only remaining recovery.
-			if (reason === "overflow" && !reclaimed) {
+			// Check whether shake actually brought context back below the compaction threshold.
+			// If shake reclaimed nothing on overflow/threshold, or if context is still above the
+			// threshold after shaking, fall back to context-full summarization so auto-compaction
+			// actually reduces context size instead of silently skipping.
+			const postShakeContextWindow = this.model?.contextWindow ?? 0;
+			const stillOverThreshold =
+				reason === "threshold" &&
+				postShakeContextWindow > 0 &&
+				shouldCompact(
+					this.#estimatePendingPromptTokens(this.agent.state.messages),
+					postShakeContextWindow,
+					this.settings.getGroup("compaction"),
+					this.model?.id,
+				);
+			if (((reason === "overflow" || reason === "threshold") && !reclaimed) || stillOverThreshold) {
 				await this.#emitSessionEvent({
 					type: "auto_compaction_end",
 					action,
 					result: undefined,
 					aborted: false,
 					willRetry: false,
-					skipped: true,
+					skipped: !reclaimed,
 				});
 				return "fallback";
 			}
