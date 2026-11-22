@@ -257,7 +257,107 @@ describe("antigravity discovery via daily-cloudcode-pa fetchAvailableModels", ()
 		expect(resolveWireModelId("gemini-3.8-flash-low")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash")).toBe("gemini-3.8-flash-tiered");
 		expect(resolveWireModelId("gemini-3.8-flash-tiered")).toBe("gemini-3.8-flash-tiered");
+		expect(resolveWireModelId("gemini-4-argon-medium")).toBe("gemini-4-argon");
+		expect(resolveWireModelId("gemini-4-argon-high")).toBe("gemini-4-argon");
+		expect(resolveWireModelId("gemini-4-argon-low")).toBe("gemini-4-argon");
+		expect(resolveWireModelId("gemini-4-neon-high")).toBe("gemini-4-neon");
+		expect(resolveWireModelId("gemini-4-neon-medium")).toBe("gemini-4-neon");
+		expect(resolveWireModelId("gemini-4-hydrogen-xhigh")).toBe("gemini-4-hydrogen");
+		expect(resolveWireModelId("gemini-4-carbon-medium")).toBe("gemini-4-carbon");
+		expect(resolveWireModelId("claude-sonnet-5-5-high")).toBe("claude-sonnet-5-5");
+		expect(resolveWireModelId("claude-opus-5-5-low")).toBe("claude-opus-5-5");
 		expect(resolveWireModelId("claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
+	});
+
+	it("preserves Gemini 4 Pro and Claude 5.5 models when includeDefaultModels is enabled", async () => {
+		const payloadNonPro = {
+			models: {
+				"gemini-3.8-flash-tiered": {
+					displayName: "undefined",
+					supportsImages: true,
+					supportsThinking: true,
+					recommended: true,
+					maxTokens: 1_048_576,
+					maxOutputTokens: 65_535,
+				},
+				"claude-sonnet-4-6": {
+					displayName: "Claude Sonnet 4.6 (Thinking)",
+					supportsImages: true,
+					supportsThinking: true,
+					recommended: true,
+					maxTokens: 1_000_000,
+					maxOutputTokens: 128_000,
+				},
+				"gemini-4-argon-disabled": {
+					displayName: "Gemini 4 Argon",
+				},
+				"gemini-4-neon-disabled": {
+					displayName: "Gemini 4 Neon",
+				},
+				"gemini-4-hydrogen-sonar": {
+					displayName: "Gemini 4 Hydrogen Sonar",
+				},
+				"gemini-3.1-flash-image": {
+					displayName: "Gemini 3.1 Flash Image",
+				},
+			},
+			agentModelSorts: [
+				{
+					groups: [
+						{
+							modelIds: [
+								"claude-sonnet-4-6",
+								"gemini-4-argon-disabled",
+								"gemini-4-neon-disabled",
+							],
+						},
+					],
+				},
+			],
+			defaultAgentModelId: "claude-sonnet-4-6",
+			deprecatedModelIds: {},
+		};
+
+		const mockFetcher = (async (url: string) => {
+			if (url.includes("loadCodeAssist")) {
+				return new Response(JSON.stringify({ cloudaicompanionProject: "aicode-consumers" }), { status: 200 });
+			}
+			return new Response(JSON.stringify(payloadNonPro), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const models = await fetchAntigravityDiscoveryModels({
+			token: "test-token",
+			endpoint: ENDPOINT,
+			fetcher: mockFetcher,
+			includeDefaultModels: true,
+		});
+
+		expect(models).not.toBeNull();
+		const ids = models!.map(m => m.id);
+
+		// Verified active Flash & Claude 4.6 models come first matching agy
+		expect(ids.slice(0, 4)).toEqual([
+			"gemini-3.8-flash-high",
+			"gemini-3.8-flash-medium",
+			"gemini-3.8-flash-low",
+			"claude-sonnet-4-6",
+		]);
+
+		// Verified Pro models are preserved from default static catalog
+		expect(ids).toContain("gemini-4-neon-high");
+		expect(ids).toContain("gemini-4-neon-medium");
+		expect(ids).toContain("gemini-4-argon-high");
+		expect(ids).toContain("gemini-4-argon-medium");
+		expect(ids).toContain("gemini-4-hydrogen-high");
+		expect(ids).toContain("gemini-4-carbon-high");
+		expect(ids).toContain("claude-sonnet-5-5-high");
+		expect(ids).toContain("claude-opus-5-5-high");
+
+		// Verified preview/internal noise models are strictly filtered
+		expect(ids).not.toContain("gemini-4-hydrogen-sonar");
+		expect(ids).not.toContain("gemini-3.1-flash-image");
+		expect(ids).not.toContain("gemini-4-argon-disabled");
+		expect(ids).not.toContain("gemini-4-neon-disabled");
 	});
 });
 

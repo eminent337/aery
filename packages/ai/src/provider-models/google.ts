@@ -64,6 +64,7 @@ export function googleAntigravityModelManagerOptions(
 						return fetchAntigravityDiscoveryModels({
 							token,
 							endpoint: config?.endpoint ?? DAILY_ANTIGRAVITY_ENDPOINT,
+							includeDefaultModels: true,
 						});
 					},
 				}

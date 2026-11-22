@@ -17,11 +17,449 @@ const DEFAULT_MAX_TOKENS = 64_000;
 const DEFAULT_PROJECT = "aicode-consumers";
 
 /**
- * Legacy export kept empty: Antigravity models are discovered authoritatively
- * from `https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
- * using the exact `agy` `aidev_client` User-Agent header.
+ * Built-in static models for Google Antigravity (Pro and Flash catalog) that are
+ * surfaced alongside dynamic endpoint models and preserved across account switching.
  */
-export const DEFAULT_ANTIGRAVITY_STATIC_MODELS: readonly Omit<Model<"google-gemini-cli">, "baseUrl">[] = [];
+export const DEFAULT_ANTIGRAVITY_STATIC_MODELS: readonly Omit<Model<"google-gemini-cli">, "baseUrl">[] = [
+	// Gemini 3.8 Flash (Active default Flash tier)
+	{
+		id: "gemini-3.8-flash-high",
+		name: "Gemini 3.8 Flash (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_535,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "gemini-3.8-flash-medium",
+		name: "Gemini 3.8 Flash (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_535,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "gemini-3.8-flash-low",
+		name: "Gemini 3.8 Flash (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_535,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	// Claude 4.6 (Active Recommended tier)
+	{
+		id: "claude-sonnet-4-6",
+		name: "Claude Sonnet 4.6 (Thinking) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 250_000,
+		maxTokens: 64_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "claude-opus-4-6-thinking",
+		name: "Claude Opus 4.6 (Thinking) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 250_000,
+		maxTokens: 64_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.High,
+		},
+	},
+	// GPT-OSS 120B (Active Recommended tier)
+	{
+		id: "gpt-oss-120b-medium",
+		name: "GPT-OSS 120B (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 131_072,
+		maxTokens: 32_768,
+		thinking: {
+			mode: "budget",
+			minLevel: Effort.Low,
+			maxLevel: Effort.High,
+		},
+	},
+	// Gemini 4 Neon (Pro Tier)
+	{
+		id: "gemini-4-neon-high",
+		name: "Gemini 4 Neon (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "gemini-4-neon-xhigh",
+		name: "Gemini 4 Neon (XHigh) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.XHigh,
+			maxLevel: Effort.XHigh,
+		},
+	},
+	{
+		id: "gemini-4-neon-medium",
+		name: "Gemini 4 Neon (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "gemini-4-neon-low",
+		name: "Gemini 4 Neon (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	// Gemini 4 Argon (Pro Tier)
+	{
+		id: "gemini-4-argon-high",
+		name: "Gemini 4 Argon (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "gemini-4-argon-medium",
+		name: "Gemini 4 Argon (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "gemini-4-argon-low",
+		name: "Gemini 4 Argon (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	// Gemini 4 Hydrogen (Pro Tier)
+	{
+		id: "gemini-4-hydrogen-high",
+		name: "Gemini 4 Hydrogen (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "gemini-4-hydrogen-xhigh",
+		name: "Gemini 4 Hydrogen (XHigh) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.XHigh,
+			maxLevel: Effort.XHigh,
+		},
+	},
+	{
+		id: "gemini-4-hydrogen-medium",
+		name: "Gemini 4 Hydrogen (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "gemini-4-hydrogen-low",
+		name: "Gemini 4 Hydrogen (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 262_144,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	// Gemini 4 Carbon (Pro Tier)
+	{
+		id: "gemini-4-carbon-high",
+		name: "Gemini 4 Carbon (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "gemini-4-carbon-medium",
+		name: "Gemini 4 Carbon (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "gemini-4-carbon-low",
+		name: "Gemini 4 Carbon (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	// Claude 5.5 (Pro Tier)
+	{
+		id: "claude-sonnet-5-5-high",
+		name: "Claude Sonnet 5.5 (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "claude-sonnet-5-5-medium",
+		name: "Claude Sonnet 5.5 (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "claude-sonnet-5-5-low",
+		name: "Claude Sonnet 5.5 (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+	{
+		id: "claude-opus-5-5-high",
+		name: "Claude Opus 5.5 (High) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.High,
+			maxLevel: Effort.High,
+		},
+	},
+	{
+		id: "claude-opus-5-5-medium",
+		name: "Claude Opus 5.5 (Medium) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Medium,
+			maxLevel: Effort.Medium,
+		},
+	},
+	{
+		id: "claude-opus-5-5-low",
+		name: "Claude Opus 5.5 (Low) (Antigravity)",
+		api: "google-gemini-cli",
+		provider: "google-antigravity",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "google-level",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Low,
+		},
+	},
+];
+
+export const ANTIGRAVITY_DENYLIST = new Set([
+	"gemini-4-hydrogen-sonar",
+	"gemini-3.1-flash-image",
+	"gemini-3.1-flash-lite",
+	"gemini-2.5-flash-thinking",
+	"gemini-2.5-flash",
+	"gemini-2.5-flash-lite",
+	"gemini-2.5-pro",
+	"gemini-3-flash",
+	"gemini-3.5-flash-lite",
+	"gemini-pro-orchestrator-neon",
+	"gemini-pro-orchestrator-g1-pro",
+]);
 
 export interface AntigravityDiscoveryApiModel {
 	displayName?: string;
@@ -280,7 +718,8 @@ export async function fetchAntigravityDiscoveryModels(
 			(sort.groups ?? []).flatMap(group => group.modelIds ?? []),
 		);
 
-		// Synthesize tiered models (e.g. gemini-3.8-flash-tiered -> high, medium, low, base, tiered)
+		// Synthesize tiered models (e.g. gemini-3.8-flash-tiered -> high, medium, low, base, tiered
+		// and Gemini 4 models -> high, medium, low, xhigh)
 		// matching how agy expands tiered reasoning models in `agy models`.
 		const synthesizedModels: Record<string, AntigravityDiscoveryApiModel> = {};
 		for (const [id, meta] of Object.entries(allModels)) {
@@ -313,6 +752,41 @@ export async function fetchAntigravityDiscoveryModels(
 					displayName: `${baseTitle} (Tiered)`,
 					supportsThinking: true,
 				};
+			} else if (
+				!id.endsWith("-disabled") &&
+				(id === "gemini-4-neon" ||
+					id === "gemini-4-argon" ||
+					id === "gemini-4-hydrogen" ||
+					id === "gemini-4-carbon")
+			) {
+				const baseTitle = formatTitleFromModelId(id);
+				synthesizedModels[`${id}-high`] = {
+					...meta,
+					displayName: `${baseTitle} (High)`,
+					supportsThinking: true,
+				};
+				synthesizedModels[`${id}-medium`] = {
+					...meta,
+					displayName: `${baseTitle} (Medium)`,
+					supportsThinking: true,
+				};
+				synthesizedModels[`${id}-low`] = {
+					...meta,
+					displayName: `${baseTitle} (Low)`,
+					supportsThinking: true,
+				};
+				if (id === "gemini-4-neon" || id === "gemini-4-hydrogen") {
+					synthesizedModels[`${id}-xhigh`] = {
+						...meta,
+						displayName: `${baseTitle} (XHigh)`,
+						supportsThinking: true,
+					};
+				}
+				synthesizedModels[id] = {
+					...meta,
+					displayName: baseTitle,
+					supportsThinking: true,
+				};
 			}
 		}
 
@@ -328,7 +802,8 @@ export async function fetchAntigravityDiscoveryModels(
 			if (seen.has(modelId)) return;
 			if (deprecatedIds.has(modelId)) return;
 			if (modelId.endsWith("-disabled")) return;
-			if (modelId.startsWith("tab_")) return;
+			if (modelId.startsWith("tab_") || modelId.startsWith("chat_")) return;
+			if (ANTIGRAVITY_DENYLIST.has(modelId)) return;
 			const meta = effectiveModels[modelId];
 			if (!meta || meta.isInternal === true) return;
 			seen.add(modelId);
@@ -337,7 +812,7 @@ export async function fetchAntigravityDiscoveryModels(
 
 		// 1. Tiered models first (high, medium, low) matching `agy models`
 		for (const id of Object.keys(synthesizedModels)) {
-			if (id.endsWith("-high") || id.endsWith("-medium") || id.endsWith("-low")) {
+			if (id.endsWith("-high") || id.endsWith("-medium") || id.endsWith("-low") || id.endsWith("-xhigh")) {
 				pushIfUsable(id);
 			}
 		}
@@ -350,11 +825,6 @@ export async function fetchAntigravityDiscoveryModels(
 
 		// 3. Any remaining synthesized tiered models (base prefix, -tiered)
 		for (const id of Object.keys(synthesizedModels)) {
-			pushIfUsable(id);
-		}
-
-		// 4. Any remaining usable models from allModels
-		for (const id of Object.keys(allModels)) {
 			pushIfUsable(id);
 		}
 
@@ -385,6 +855,19 @@ export async function fetchAntigravityDiscoveryModels(
 				maxTokens: toPositiveNumber(meta.maxOutputTokens, DEFAULT_MAX_TOKENS),
 				...(thinking ? { thinking } : {}),
 			});
+		}
+
+		if (options.includeDefaultModels) {
+			const seenIds = new Set(models.map(m => m.id));
+			for (const defModel of DEFAULT_ANTIGRAVITY_STATIC_MODELS) {
+				if (!seenIds.has(defModel.id) && !ANTIGRAVITY_DENYLIST.has(defModel.id) && !deprecatedIds.has(defModel.id)) {
+					seenIds.add(defModel.id);
+					models.push({
+						...defModel,
+						baseUrl: endpoint,
+					});
+				}
+			}
 		}
 
 		return models;

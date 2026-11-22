@@ -8067,34 +8067,9 @@
 				"maxLevel": "low"
 			}
 		},
-		"gemini-pro-orchestrator-neon": {
-			"id": "gemini-pro-orchestrator-neon",
-			"name": "Orchestrator (Neon) (Antigravity)",
-			"api": "google-gemini-cli",
-			"provider": "google-antigravity",
-			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
-			"reasoning": true,
-			"input": [
-				"text",
-				"image"
-			],
-			"cost": {
-				"input": 0,
-				"output": 0,
-				"cacheRead": 0,
-				"cacheWrite": 0
-			},
-			"contextWindow": 1048576,
-			"maxTokens": 262144,
-			"thinking": {
-				"mode": "budget",
-				"minLevel": "low",
-				"maxLevel": "high"
-			}
-		},
-		"gemini-pro-orchestrator-g1-pro": {
-			"id": "gemini-pro-orchestrator-g1-pro",
-			"name": "Orchestrator (Argon) (Antigravity)",
+		"gemini-4-carbon-high": {
+			"id": "gemini-4-carbon-high",
+			"name": "Gemini 4 Carbon (High) (Antigravity)",
 			"api": "google-gemini-cli",
 			"provider": "google-antigravity",
 			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
@@ -8112,7 +8087,107 @@
 			"contextWindow": 1048576,
 			"maxTokens": 65536,
 			"thinking": {
-				"mode": "budget",
+				"mode": "google-level",
+				"minLevel": "high",
+				"maxLevel": "high"
+			}
+		},
+		"gemini-4-carbon-medium": {
+			"id": "gemini-4-carbon-medium",
+			"name": "Gemini 4 Carbon (Medium) (Antigravity)",
+			"api": "google-gemini-cli",
+			"provider": "google-antigravity",
+			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
+			"reasoning": true,
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"contextWindow": 1048576,
+			"maxTokens": 65536,
+			"thinking": {
+				"mode": "google-level",
+				"minLevel": "medium",
+				"maxLevel": "medium"
+			}
+		},
+		"gemini-4-carbon-low": {
+			"id": "gemini-4-carbon-low",
+			"name": "Gemini 4 Carbon (Low) (Antigravity)",
+			"api": "google-gemini-cli",
+			"provider": "google-antigravity",
+			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
+			"reasoning": true,
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"contextWindow": 1048576,
+			"maxTokens": 65536,
+			"thinking": {
+				"mode": "google-level",
+				"minLevel": "low",
+				"maxLevel": "low"
+			}
+		},
+		"claude-sonnet-4-6": {
+			"id": "claude-sonnet-4-6",
+			"name": "Claude Sonnet 4.6 (Thinking) (Antigravity)",
+			"api": "google-gemini-cli",
+			"provider": "google-antigravity",
+			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
+			"reasoning": true,
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"contextWindow": 250000,
+			"maxTokens": 64000,
+			"thinking": {
+				"mode": "google-level",
+				"minLevel": "low",
+				"maxLevel": "high"
+			}
+		},
+		"claude-opus-4-6-thinking": {
+			"id": "claude-opus-4-6-thinking",
+			"name": "Claude Opus 4.6 (Thinking) (Antigravity)",
+			"api": "google-gemini-cli",
+			"provider": "google-antigravity",
+			"baseUrl": "https://daily-cloudcode-pa.googleapis.com",
+			"reasoning": true,
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"contextWindow": 250000,
+			"maxTokens": 64000,
+			"thinking": {
+				"mode": "google-level",
 				"minLevel": "low",
 				"maxLevel": "high"
 			}
