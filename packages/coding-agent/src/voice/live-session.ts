@@ -146,6 +146,21 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 					required: ["action"],
 				},
 			},
+			{
+				name: "run_shell",
+				description:
+					"Run a Linux bash command directly (for system settings like wpctl/brightnessctl, file checks, git, opening URLs with xdg-open, etc.). Prefer this over desktop_control whenever a shell command can accomplish the task directly.",
+				parameters: {
+					type: "OBJECT",
+					properties: {
+						command: {
+							type: "STRING",
+							description: "Exact bash command to execute (e.g. 'wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.7')",
+						},
+					},
+					required: ["command"],
+				},
+			},
 		],
 	},
 ];
@@ -486,6 +501,28 @@ export class LiveSessionController extends EventEmitter {
 		if (this.options.toolExecutor) {
 			return this.options.toolExecutor(name, args, signal);
 		}
+		if (name === "run_shell") {
+			const cmd = typeof args.command === "string" ? args.command.trim() : "";
+			if (!cmd) {
+				return { ok: false, error: "missing_command", output: "Provide a bash command to run." };
+			}
+			const { execFile } = await import("node:child_process");
+			const { promisify } = await import("node:util");
+			const execFileAsync = promisify(execFile);
+			try {
+				const { stdout, stderr } = await execFileAsync("bash", ["-lc", cmd], {
+					timeout: 15_000,
+					maxBuffer: 2 * 1024 * 1024,
+					signal,
+				});
+				const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(0, 2000);
+				return { ok: true, output: combined || "Command succeeded (no output)." };
+			} catch (err: unknown) {
+				const e = err as { stdout?: string; stderr?: string; message?: string; code?: number };
+				const msg = [e.stderr?.trim(), e.stdout?.trim(), e.message].filter(Boolean).join("\n").slice(0, 1000);
+				return { ok: false, error: `exit_${e.code ?? 1}`, output: msg || "Command failed." };
+			}
+		}
 		if (name === "desktop_control") {
 			if (!this.desktopTool) {
 				const { DesktopControlTool } = await import("../tools/desktop-control");
@@ -705,10 +742,21 @@ export function normalizeLiveDesktopArgs(args: Record<string, unknown>): Record<
 	}
 
 	if ((action === "run" || action === "batch") && Array.isArray(normalized.actions)) {
-		normalized.actions = normalized.actions.map(step => {
-			if (!step || typeof step !== "object") return step;
-			const s = { ...(step as Record<string, unknown>) };
-			const sa = typeof s.action === "string" ? s.action : "";
+		const parsedSteps: Record<string, unknown>[] = [];
+		for (const rawStep of normalized.actions) {
+			let stepObj: unknown = rawStep;
+			if (typeof stepObj === "string") {
+				try {
+					stepObj = JSON.parse(stepObj);
+				} catch {
+					continue;
+				}
+			}
+			if (!stepObj || typeof stepObj !== "object") continue;
+			const s = { ...(stepObj as Record<string, unknown>) };
+			const sa = typeof s.action === "string" ? s.action.trim() : "";
+			// Prevent recursive run/batch inside actions
+			if (!sa || sa === "run" || sa === "batch") continue;
 			if (
 				POINTER_ACTIONS.has(sa) &&
 				s.coordinate_system === undefined &&
@@ -717,8 +765,9 @@ export function normalizeLiveDesktopArgs(args: Record<string, unknown>): Record<
 				s.coordinate_system = "normalized_1000";
 			}
 			if (s.fast === undefined) s.fast = true;
-			return s;
-		});
+			parsedSteps.push(s);
+		}
+		normalized.actions = parsedSteps;
 	}
 
 	return normalized;

@@ -297,7 +297,8 @@ describe("normalizeLiveDesktopArgs", () => {
 			normalizeLiveDesktopArgs({
 				action: "run",
 				actions: [
-					{ action: "click_at", x: 100, y: 200 },
+					JSON.stringify({ action: "click_at", x: 100, y: 200 }),
+					JSON.stringify({ action: "run", command: "echo nope" }),
 					{ action: "type_text", text: "hi", press_enter: true },
 				],
 			}),

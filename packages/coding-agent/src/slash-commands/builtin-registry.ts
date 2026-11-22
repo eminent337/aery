@@ -211,6 +211,8 @@ async function runLiveSlashCommand(
 	controller.on("toolEnd", info => {
 		if (info.error) {
 			void emit(`[Live Tool Error] ${info.name}: ${info.error}`);
+		} else {
+			void emit(`[Live] ${info.name} done - responding...`);
 		}
 	});
 	controller.on("error", err => {
