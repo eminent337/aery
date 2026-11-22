@@ -152,8 +152,12 @@ async function runLiveSlashCommand(
 		if (!existing?.isRunning) {
 			await emit("Gemini Live: inactive. Run /live to start.");
 		} else {
+			const vad = existing.vadStats;
+			const vadInfo = vad
+				? ` | Mic RMS: ${vad.rms.toFixed(4)} (peak ${vad.peakRms.toFixed(4)}, thresh ${vad.threshold.toFixed(4)})`
+				: "";
 			await emit(
-				`Gemini Live: ${existing.currentState} (${existing.activeBackend}) | Mic: ${existing.isMuted ? "MUTED" : "ON"} | Screen: ${existing.screenSource}`,
+				`Gemini Live: ${existing.currentState} (${existing.activeBackend}) | Mic: ${existing.isMuted ? "MUTED" : "ON"} | Screen: ${existing.screenSource}${vadInfo}`,
 			);
 		}
 		return;

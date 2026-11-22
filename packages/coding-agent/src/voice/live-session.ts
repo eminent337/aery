@@ -222,6 +222,13 @@ export class LiveSessionController extends EventEmitter {
 		return this.screen?.currentSource ?? this.options.source ?? "full";
 	}
 
+	get vadStats(): { rms: number; peakRms: number; ambientRms: number; threshold: number; inSpeech: boolean } | undefined {
+		if (this.client instanceof AntigravityLiveTransport) {
+			return this.client.vadStats;
+		}
+		return undefined;
+	}
+
 	private setState(next: LiveSessionState): void {
 		if (this.state === next) return;
 		this.state = next;

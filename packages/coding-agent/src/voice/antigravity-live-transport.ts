@@ -72,7 +72,9 @@ export class AntigravityLiveTransport extends EventEmitter {
 	private inSpeech = false;
 	private silenceMs = 0;
 	private bargeInHits = 0;
-	private ambientRms = 0.008;
+	private ambientRms = 0.002;
+	private lastRms = 0;
+	private peakRms = 0;
 	private turnInFlight = false;
 	private activeAbort?: AbortController;
 
@@ -83,12 +85,22 @@ export class AntigravityLiveTransport extends EventEmitter {
 		this.model = options.model ?? DEFAULT_ANTIGRAVITY_LIVE_MODEL;
 		this.systemInstruction = options.systemInstruction;
 		this.tools = options.tools;
-		this.speechRmsThreshold = options.speechRmsThreshold ?? 0.009;
-		this.bargeInRmsThreshold = options.bargeInRmsThreshold ?? 0.035;
+		this.speechRmsThreshold = options.speechRmsThreshold ?? 0.003;
+		this.bargeInRmsThreshold = options.bargeInRmsThreshold ?? 0.02;
 		this.silenceEndMs = options.silenceEndMs ?? 650;
 		this.voiceEngine = options.voiceEngine === undefined ? defaultVoiceEngine : options.voiceEngine;
 		this.fetcher = options.fetcher ?? fetch;
 		this.sessionId = `aery-live-${randomUUID()}`;
+	}
+
+	get vadStats(): { rms: number; peakRms: number; ambientRms: number; threshold: number; inSpeech: boolean } {
+		return {
+			rms: this.lastRms,
+			peakRms: this.peakRms,
+			ambientRms: this.ambientRms,
+			threshold: Math.max(this.speechRmsThreshold, this.ambientRms * 3.2),
+			inSpeech: this.inSpeech,
+		};
 	}
 
 	get isConnected(): boolean {
@@ -137,10 +149,12 @@ export class AntigravityLiveTransport extends EventEmitter {
 
 		// computeRms returns int16 scale (0..32767); normalize to 0..1
 		const rms = computeRms(pcm) / 32768;
+		this.lastRms = rms;
+		if (rms > this.peakRms) this.peakRms = rms;
 		const speakingNow = this.voiceEngine?.isSpeaking ?? false;
 
 		// Adaptive thresholds above ambient room floor
-		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 3.0);
+		const effectiveSpeechThreshold = Math.max(this.speechRmsThreshold, this.ambientRms * 3.2);
 		const effectiveBargeInThreshold = Math.max(this.bargeInRmsThreshold, this.ambientRms * 5.0);
 
 		if (speakingNow) {
