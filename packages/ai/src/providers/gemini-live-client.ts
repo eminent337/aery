@@ -56,6 +56,11 @@ export class GeminiLiveClient extends EventEmitter {
 	private webSocketFactory?: GeminiLiveWebSocketFactory;
 	private connected = false;
 	private isSetupComplete = false;
+	private resumptionHandle?: string;
+
+	get sessionResumptionHandle(): string | undefined {
+		return this.resumptionHandle;
+	}
 
 	constructor(options: GeminiLiveClientOptions) {
 		super();
@@ -292,6 +297,13 @@ export class GeminiLiveClient extends EventEmitter {
 					this.emit("toolCall", parsed.toolCall.functionCalls);
 				} else if ("toolCallCancellation" in parsed) {
 					this.emit("toolCallCancellation", parsed.toolCallCancellation.ids);
+				} else if ("sessionResumptionUpdate" in parsed) {
+					if (parsed.sessionResumptionUpdate.newHandle) {
+						this.resumptionHandle = parsed.sessionResumptionUpdate.newHandle;
+					}
+					this.emit("sessionResumptionUpdate", parsed.sessionResumptionUpdate);
+				} else if ("goAway" in parsed) {
+					this.emit("goAway", parsed.goAway);
 				}
 			})
 			.catch(err => {

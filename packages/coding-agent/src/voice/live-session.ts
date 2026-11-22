@@ -28,6 +28,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { AntigravityLiveTransport, DEFAULT_ANTIGRAVITY_LIVE_MODEL } from "./antigravity-live-transport";
 import { LiveAudioIO, type LiveAudioIOOptions } from "./live-audio-io";
 import { LiveScreenFeeder, type LiveScreenSource, type ScreenFeederOptions } from "./screen-feeder";
+import { computeRms } from "./voice-daemon";
 
 export type LiveSessionState = "idle" | "connecting" | "listening" | "speaking" | "tool_running" | "stopped";
 
@@ -161,6 +162,29 @@ export const DEFAULT_LIVE_TOOL_DECLARATIONS: ToolDeclaration[] = [
 					required: ["command"],
 				},
 			},
+			{
+				name: "run_python",
+				description: "Run a Python 3 snippet locally and return stdout/stderr (great for calculations, data parsing, file processing).",
+				parameters: {
+					type: "OBJECT",
+					properties: {
+						code: { type: "STRING", description: "Python 3 source code to execute" },
+					},
+					required: ["code"],
+				},
+			},
+			{
+				name: "clipboard",
+				description: "Read or write the Linux Wayland/X11 system clipboard (use action='set' then press_key ctrl+v for instant pasting of long text).",
+				parameters: {
+					type: "OBJECT",
+					properties: {
+						action: { type: "STRING", description: "'get' to read clipboard, 'set' to copy text to clipboard" },
+						text: { type: "STRING", description: "Text to copy to clipboard when action='set'" },
+					},
+					required: ["action"],
+				},
+			},
 		],
 	},
 ];
@@ -177,7 +201,12 @@ export async function resolveGeminiLiveCredentials(options: {
 	if (envKey) return { apiKey: envKey };
 
 	if (options.authStorage) {
-		for (const provider of ["google", "google-aistudio"]) {
+		try {
+			if (typeof options.authStorage.list === "function" && options.authStorage.list().length === 0) {
+				await options.authStorage.reload?.();
+			}
+		} catch {}
+		for (const provider of ["google-aistudio", "google"]) {
 			try {
 				const raw = await options.authStorage.getApiKey(provider);
 				if (!raw) continue;
@@ -211,6 +240,13 @@ export class LiveSessionController extends EventEmitter {
 	private backendMode: "gemini-bidi" | "antigravity-live" = "gemini-bidi";
 	private desktopTool?: { execute: (id: string, params: any, signal?: AbortSignal) => Promise<any> };
 	private lastSomScreen?: CompressedSomScreen;
+	// Google GeminiMacOS-style Barge-In Gate state for gemini-bidi mode
+	private bidiAmbientRms = 0.008;
+	private bidiLastRms = 0;
+	private bidiPeakRms = 0;
+	private consecutiveBargeInFrames = 0;
+	private pendingBargeInOnsetChunks: Buffer[] = [];
+	private bidiPlaybackDrainUntil = 0;
 
 	constructor(options: LiveSessionOptions = {}) {
 		super();
@@ -240,6 +276,15 @@ export class LiveSessionController extends EventEmitter {
 	get vadStats(): { rms: number; peakRms: number; ambientRms: number; threshold: number; inSpeech: boolean } | undefined {
 		if (this.client instanceof AntigravityLiveTransport) {
 			return this.client.vadStats;
+		}
+		if (this.backendMode === "gemini-bidi") {
+			return {
+				rms: this.bidiLastRms,
+				peakRms: this.bidiPeakRms,
+				ambientRms: this.bidiAmbientRms,
+				threshold: Math.max(0.045, this.bidiAmbientRms * 3.0),
+				inSpeech: this.consecutiveBargeInFrames > 0,
+			};
 		}
 		return undefined;
 	}
@@ -287,6 +332,7 @@ export class LiveSessionController extends EventEmitter {
 					...(tools && tools.length > 0 ? { tools } : {}),
 					inputAudioTranscription: {},
 					outputAudioTranscription: {},
+					sessionResumption: {},
 				},
 			};
 			this.client = this.options.createClient
@@ -375,9 +421,48 @@ export class LiveSessionController extends EventEmitter {
 		const screen = this.screen!;
 
 		audio.on("micChunk", (chunk: Buffer) => {
-			if (client.ready) {
+			if (!client.ready) return;
+
+			if (this.backendMode === "gemini-bidi") {
+				const rms = computeRms(chunk) / 32768;
+				this.bidiLastRms = rms;
+				if (rms > this.bidiPeakRms) this.bidiPeakRms = rms;
+
+				const inPlaybackGate = this.state === "speaking" || Date.now() < this.bidiPlaybackDrainUntil;
+				if (inPlaybackGate) {
+					// Barge-in gate (matching Google GeminiMacOS consecutiveBargeInFrames + pendingBargeInOnsetChunks):
+					// Do NOT stream speaker echo back to server VAD; only break through on sustained user speech.
+					const bargeInThresh = Math.max(0.045, this.bidiAmbientRms * 3.0);
+					if (rms >= bargeInThresh) {
+						this.consecutiveBargeInFrames++;
+						this.pendingBargeInOnsetChunks.push(chunk);
+						if (this.consecutiveBargeInFrames >= 3) {
+							this.consecutiveBargeInFrames = 0;
+							this.bidiPlaybackDrainUntil = 0;
+							audio.flushPlayback();
+							this.setState("listening");
+							this.emit("interrupted");
+							for (const onset of this.pendingBargeInOnsetChunks) {
+								client.sendRealtimeAudio(onset.toString("base64"));
+							}
+							this.pendingBargeInOnsetChunks = [];
+						}
+					} else {
+						this.consecutiveBargeInFrames = 0;
+						this.pendingBargeInOnsetChunks = [];
+					}
+					return;
+				}
+
+				// While listening, track quiet room floor smoothly and forward clean audio to server VAD
+				if (rms < 0.03) {
+					this.bidiAmbientRms = this.bidiAmbientRms * 0.94 + rms * 0.06;
+				}
 				client.sendRealtimeAudio(chunk.toString("base64"));
+				return;
 			}
+
+			client.sendRealtimeAudio(chunk.toString("base64"));
 		});
 		audio.on("error", err => this.emit("error", err));
 
@@ -397,10 +482,14 @@ export class LiveSessionController extends EventEmitter {
 
 		client.on("audio", (base64Pcm24k: string) => {
 			this.setState("speaking");
+			this.bidiPlaybackDrainUntil = Date.now() + 450;
 			audio.playPcm24k(Buffer.from(base64Pcm24k, "base64"));
 		});
 
 		client.on("interrupted", () => {
+			this.consecutiveBargeInFrames = 0;
+			this.pendingBargeInOnsetChunks = [];
+			this.bidiPlaybackDrainUntil = 0;
 			audio.flushPlayback();
 			this.setState("listening");
 			this.emit("interrupted");
@@ -408,6 +497,8 @@ export class LiveSessionController extends EventEmitter {
 
 		client.on("turnComplete", () => {
 			if (this.state === "speaking") {
+				// Keep brief speaker-drain guard so trailing speaker audio doesn't false-trigger server VAD
+				this.bidiPlaybackDrainUntil = Date.now() + 350;
 				this.setState("listening");
 			}
 			this.emit("turnComplete");
@@ -521,6 +612,53 @@ export class LiveSessionController extends EventEmitter {
 				const e = err as { stdout?: string; stderr?: string; message?: string; code?: number };
 				const msg = [e.stderr?.trim(), e.stdout?.trim(), e.message].filter(Boolean).join("\n").slice(0, 1000);
 				return { ok: false, error: `exit_${e.code ?? 1}`, output: msg || "Command failed." };
+			}
+		}
+		if (name === "run_python") {
+			const code = typeof args.code === "string" ? args.code : "";
+			if (!code.trim()) {
+				return { ok: false, error: "missing_code", output: "Provide Python 3 code to run." };
+			}
+			const { execFile } = await import("node:child_process");
+			const { promisify } = await import("node:util");
+			const execFileAsync = promisify(execFile);
+			try {
+				const { stdout, stderr } = await execFileAsync("python3", ["-c", code], {
+					timeout: 15_000,
+					maxBuffer: 2 * 1024 * 1024,
+					signal,
+				});
+				const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(0, 2000);
+				return { ok: true, output: combined || "Python executed (no output)." };
+			} catch (err: unknown) {
+				const e = err as { stdout?: string; stderr?: string; message?: string; code?: number };
+				const msg = [e.stderr?.trim(), e.stdout?.trim(), e.message].filter(Boolean).join("\n").slice(0, 1000);
+				return { ok: false, error: `exit_${e.code ?? 1}`, output: msg || "Python execution failed." };
+			}
+		}
+		if (name === "clipboard") {
+			const act = typeof args.action === "string" ? args.action.trim().toLowerCase() : "get";
+			const { execFile, spawn } = await import("node:child_process");
+			const { promisify } = await import("node:util");
+			const execFileAsync = promisify(execFile);
+			if (act === "set") {
+				const text = typeof args.text === "string" ? args.text : "";
+				const ok = await new Promise<boolean>(resolve => {
+					const proc = spawn("wl-copy", [], { stdio: ["pipe", "ignore", "ignore"] });
+					proc.on("error", () => resolve(false));
+					proc.on("close", code => resolve(code === 0));
+					proc.stdin.on("error", () => {});
+					proc.stdin.end(text);
+				});
+				return ok
+					? { ok: true, output: `Copied ${text.length} chars to clipboard.` }
+					: { ok: false, error: "clipboard_write_failed", output: "Failed to copy text to clipboard." };
+			}
+			try {
+				const { stdout } = await execFileAsync("wl-paste", ["--no-newline"], { timeout: 3000, signal });
+				return { ok: true, output: stdout.slice(0, 2000) };
+			} catch {
+				return { ok: false, error: "clipboard_read_failed", output: "Clipboard is empty or unreadable." };
 			}
 		}
 		if (name === "desktop_control") {

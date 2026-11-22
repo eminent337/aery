@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_GEMINI_LIVE_MODEL } from "@aryee337/aery-ai";
+import { getAgentDbPath } from "@aryee337/aery-utils/dirs";
 import { Command, Flags } from "@aryee337/aery-utils/cli";
 import chalk from "chalk";
 import { AuthStorage } from "../session/auth-storage";
@@ -178,7 +179,8 @@ export default class LiveCommand extends Command {
 			return;
 		}
 
-		const authStorage = await AuthStorage.create();
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		await authStorage.reload();
 		const session = new LiveSessionController({
 			authStorage,
 			model: flags.model,

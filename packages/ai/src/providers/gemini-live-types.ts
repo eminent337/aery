@@ -47,6 +47,8 @@ export interface BidiSetupConfig {
 	tools?: ToolDeclaration[];
 	inputAudioTranscription?: Record<string, unknown>;
 	outputAudioTranscription?: Record<string, unknown>;
+	/** Enable session resumption so long Live sessions can reconnect seamlessly. */
+	sessionResumption?: { handle?: string };
 }
 
 export interface BidiSetupMessage {
@@ -135,9 +137,24 @@ export interface BidiToolCallCancellationMessage {
 	};
 }
 
+export interface BidiSessionResumptionUpdateMessage {
+	sessionResumptionUpdate: {
+		newHandle?: string;
+		resumable?: boolean;
+	};
+}
+
+export interface BidiGoAwayMessage {
+	goAway: {
+		timeLeft?: string;
+	};
+}
+
 /** Union of all messages sent from server to client */
 export type BidiServerMessage =
 	| BidiSetupCompleteMessage
 	| BidiServerContentMessage
 	| BidiToolCallMessage
-	| BidiToolCallCancellationMessage;
+	| BidiToolCallCancellationMessage
+	| BidiSessionResumptionUpdateMessage
+	| BidiGoAwayMessage;
