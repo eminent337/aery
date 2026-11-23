@@ -1598,19 +1598,57 @@ export class ModelRegistry {
 			{
 				providerId: "google-antigravity",
 				resolveKey: extractGoogleOAuthToken,
-				createOptions: oauthToken =>
-					googleAntigravityModelManagerOptions({
+				createOptions: oauthToken => {
+					const storedCreds = getOAuthCredentialsForProvider(this.authStorage, "google-antigravity");
+					const saltSource =
+						storedCreds.length > 0 ? storedCreds.map(cred => cred.access).join(":") : oauthToken;
+					const cacheKeySalt = saltSource ? Bun.hash(saltSource).toString(36) : undefined;
+					return googleAntigravityModelManagerOptions({
 						oauthToken,
-						resolveToken: async () => {
-							// 1. Prefer Aery's own stored credential (SQLite) - freshest when user logs in or switches accounts
-							const key = await this.authStorage.getApiKey("google-antigravity");
-							const fromStorage = extractGoogleOAuthToken(key);
-							if (fromStorage) return fromStorage;
-							// 2. Fall back to agy's OS keyring token (auto-refreshed by agy)
-							return readAgyKeyringAccessToken();
+						cacheKeySalt,
+						resolveTokens: async () => {
+							const creds = getOAuthCredentialsForProvider(this.authStorage, "google-antigravity");
+							if (creds.length === 0) {
+								const keyringToken = await readAgyKeyringAccessToken();
+								return keyringToken ? [keyringToken] : [];
+							}
+							if (creds.length === 1) {
+								const key = await this.authStorage.getApiKey("google-antigravity");
+								const token = extractGoogleOAuthToken(key);
+								return token ? [token] : [];
+							}
+							const tokens: string[] = [];
+							const now = Date.now();
+							let refreshAntigravity:
+								| typeof import("@aryee337/aery-ai/utils/oauth/google-antigravity").refreshAntigravityToken
+								| undefined;
+							for (const cred of creds) {
+								if (cred.access && (!cred.expires || cred.expires > now + 30_000)) {
+									tokens.push(cred.access);
+									continue;
+								}
+								if (cred.refresh) {
+									try {
+										refreshAntigravity ??= (
+											await import("@aryee337/aery-ai/utils/oauth/google-antigravity")
+										).refreshAntigravityToken;
+										const refreshed = await refreshAntigravity(
+											cred.refresh,
+											cred.projectId || "aicode-consumers",
+										);
+										if (refreshed.access) {
+											tokens.push(refreshed.access);
+										}
+									} catch {
+										// Skip expired credential that fails to refresh; other accounts may succeed.
+									}
+								}
+							}
+							return tokens;
 						},
 						endpoint: this.getProviderBaseUrl("google-antigravity"),
-					}),
+					});
+				},
 			},
 			{
 				providerId: "openai-codex",

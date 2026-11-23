@@ -16,8 +16,10 @@ export function openaiCodexModelManagerOptions(
 	config: OpenAICodexModelManagerConfig = {},
 ): ModelManagerOptions<"openai-codex-responses"> {
 	const { accessToken, accountId, clientVersion } = config;
+	const cacheKeySalt = accessToken ? Bun.hash(accessToken).toString(36) : undefined;
 	return {
 		providerId: "openai-codex",
+		...(cacheKeySalt ? { cacheKeySalt } : undefined),
 		...(accessToken
 			? {
 					fetchDynamicModels: async () => {

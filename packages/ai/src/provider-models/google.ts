@@ -18,6 +18,8 @@ export interface GoogleVertexModelManagerConfig {
 export interface GoogleAntigravityModelManagerConfig {
 	oauthToken?: string;
 	resolveToken?: () => Promise<string | undefined> | string | undefined;
+	resolveTokens?: () => Promise<string[]> | string[];
+	cacheKeySalt?: string;
 	endpoint?: string;
 }
 
@@ -47,8 +49,10 @@ export function googleVertexModelManagerOptions(_config?: GoogleVertexModelManag
 export function googleAntigravityModelManagerOptions(
 	config?: GoogleAntigravityModelManagerConfig,
 ): ModelManagerOptions<"google-gemini-cli"> {
-	const hasAuth = Boolean(config?.oauthToken || config?.resolveToken);
-	const cacheKeySalt = config?.oauthToken ? Bun.hash(config.oauthToken).toString(36) : undefined;
+	const hasAuth = Boolean(config?.oauthToken || config?.resolveToken || config?.resolveTokens);
+	const cacheKeySalt =
+		config?.cacheKeySalt ?? (config?.oauthToken ? Bun.hash(config.oauthToken).toString(36) : undefined);
+	const endpoint = config?.endpoint ?? DAILY_ANTIGRAVITY_ENDPOINT;
 	return {
 		providerId: "google-antigravity",
 		// The Antigravity discovery endpoint is the authoritative catalog for the
@@ -59,13 +63,44 @@ export function googleAntigravityModelManagerOptions(
 		...(hasAuth
 			? {
 					fetchDynamicModels: async () => {
+						if (config?.resolveTokens) {
+							const rawTokens = await config.resolveTokens();
+							const tokens = [...new Set(rawTokens.filter(t => typeof t === "string" && t.length > 0))];
+							if (tokens.length === 0) {
+								return null;
+							}
+							const results = await Promise.allSettled(
+								tokens.map(token => fetchAntigravityDiscoveryModels({ token, endpoint })),
+							);
+							const catalogs = results
+								.filter(
+									(r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof fetchAntigravityDiscoveryModels>>> =>
+										r.status === "fulfilled",
+								)
+								.map(r => r.value)
+								.filter((models): models is NonNullable<typeof models> => Array.isArray(models) && models.length > 0);
+							if (catalogs.length === 0) {
+								return null;
+							}
+							// Sort richest catalog first so Pro model ordering is preserved when merging multi-account pools.
+							catalogs.sort((a, b) => b.length - a.length);
+							const merged = new Map<string, (typeof catalogs)[number][number]>();
+							for (const catalog of catalogs) {
+								for (const model of catalog) {
+									if (!merged.has(model.id)) {
+										merged.set(model.id, model);
+									}
+								}
+							}
+							return [...merged.values()];
+						}
 						const token = config?.resolveToken ? await config.resolveToken() : config?.oauthToken;
 						if (!token) {
 							return null;
 						}
 						return fetchAntigravityDiscoveryModels({
 							token,
-							endpoint: config?.endpoint ?? DAILY_ANTIGRAVITY_ENDPOINT,
+							endpoint,
 						});
 					},
 				}
