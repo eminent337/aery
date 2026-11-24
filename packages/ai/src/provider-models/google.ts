@@ -19,6 +19,7 @@ export interface GoogleAntigravityModelManagerConfig {
 	oauthToken?: string;
 	resolveToken?: () => Promise<string | undefined> | string | undefined;
 	resolveTokens?: () => Promise<string[]> | string[];
+	onTokenModelsDiscovered?: (token: string, models: Model<"google-gemini-cli">[]) => void;
 	cacheKeySalt?: string;
 	endpoint?: string;
 }
@@ -70,7 +71,13 @@ export function googleAntigravityModelManagerOptions(
 								return null;
 							}
 							const results = await Promise.allSettled(
-								tokens.map(token => fetchAntigravityDiscoveryModels({ token, endpoint })),
+								tokens.map(async token => {
+									const models = await fetchAntigravityDiscoveryModels({ token, endpoint });
+									if (models && models.length > 0) {
+										config.onTokenModelsDiscovered?.(token, models);
+									}
+									return models;
+								}),
 							);
 							const catalogs = results
 								.filter(

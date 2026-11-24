@@ -908,6 +908,8 @@ export class ModelRegistry {
 	#runtimeProviderSourceByName: Map<string, string> = new Map();
 	#rebuildPending: boolean = false;
 	#rebuildSuspended: number = 0;
+	#antigravityAccountModels: Map<string, Set<string>> = new Map();
+	#antigravityProbeInFlight?: Promise<void>;
 
 	/**
 	 * @param authStorage - Auth storage for API key resolution
@@ -1606,6 +1608,12 @@ export class ModelRegistry {
 					return googleAntigravityModelManagerOptions({
 						oauthToken,
 						cacheKeySalt,
+						onTokenModelsDiscovered: (token, models) => {
+							const creds = getOAuthCredentialsForProvider(this.authStorage, "google-antigravity");
+							const matched = creds.find(c => c.access === token);
+							const accountKey = matched ? (matched.email ?? matched.refresh ?? matched.access) : token;
+							this.#antigravityAccountModels.set(accountKey, new Set(models.map(m => m.id)));
+						},
 						resolveTokens: async () => {
 							const creds = getOAuthCredentialsForProvider(this.authStorage, "google-antigravity");
 							if (creds.length === 0) {
@@ -1637,6 +1645,8 @@ export class ModelRegistry {
 											cred.projectId || "aicode-consumers",
 										);
 										if (refreshed.access) {
+											cred.access = refreshed.access;
+											cred.expires = refreshed.expires;
 											tokens.push(refreshed.access);
 										}
 									} catch {
@@ -2488,6 +2498,10 @@ export class ModelRegistry {
 			return kNoAuth;
 		}
 		let key = await this.authStorage.getApiKey(model.provider, sessionId, { baseUrl: model.baseUrl, modelId: model.id });
+		if (key && model.provider === "google-antigravity") {
+			const routed = await this.#routeAntigravityKeyForModel(model, key);
+			if (routed) return routed;
+		}
 		if (!key && model.provider === "google") {
 			return this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id });
 		}
@@ -2505,6 +2519,88 @@ export class ModelRegistry {
 				(await this.authStorage.getApiKey("google-aistudio", sessionId, { baseUrl: model.baseUrl, modelId: model.id }));
 		}
 		return key;
+	}
+
+	async #routeAntigravityKeyForModel(model: Model<Api>, selectedKey: string): Promise<string | undefined> {
+		const creds = getOAuthCredentialsForProvider(this.authStorage, "google-antigravity");
+		if (creds.length <= 1) return undefined;
+
+		if (this.#antigravityAccountModels.size === 0) {
+			if (!this.#antigravityProbeInFlight) {
+				this.#antigravityProbeInFlight = (async () => {
+					try {
+						const { fetchAntigravityDiscoveryModels } = await import("@aryee337/aery-ai/utils/discovery/antigravity");
+						const { refreshAntigravityToken } = await import("@aryee337/aery-ai/utils/oauth/google-antigravity");
+						const endpoint = this.getProviderBaseUrl("google-antigravity");
+						const now = Date.now();
+						await Promise.allSettled(
+							creds.map(async cred => {
+								let token = cred.access;
+								if ((!token || (cred.expires && cred.expires <= now + 30_000)) && cred.refresh) {
+									const refreshed = await refreshAntigravityToken(
+										cred.refresh,
+										cred.projectId || "aicode-consumers",
+									);
+									token = refreshed.access;
+									cred.access = refreshed.access;
+									cred.expires = refreshed.expires;
+								}
+								if (!token) return;
+								const models = await fetchAntigravityDiscoveryModels({ token, endpoint });
+								if (models && models.length > 0) {
+									const accountKey = cred.email ?? cred.refresh ?? cred.access;
+									this.#antigravityAccountModels.set(accountKey, new Set(models.map(m => m.id)));
+								}
+							}),
+						);
+					} catch {
+						// Best-effort probe; fall back to AuthStorage's selection on failure.
+					} finally {
+						this.#antigravityProbeInFlight = undefined;
+					}
+				})();
+			}
+			await this.#antigravityProbeInFlight;
+		}
+
+		const selectedToken = extractGoogleOAuthToken(selectedKey);
+		const selectedCred = selectedToken ? creds.find(c => c.access === selectedToken) : undefined;
+		const selectedAccountKey = selectedCred ? (selectedCred.email ?? selectedCred.refresh ?? selectedCred.access) : undefined;
+		if (selectedAccountKey) {
+			const selectedModels = this.#antigravityAccountModels.get(selectedAccountKey);
+			if (!selectedModels || selectedModels.has(model.id)) {
+				return undefined;
+			}
+		}
+
+		// Selected account does not have entitlement for this model (e.g. Free account for a Pro model).
+		// Route to an account in the pool that actually returned this model in discovery.
+		const entitledCred = creds.find(c => {
+			const k = c.email ?? c.refresh ?? c.access;
+			return this.#antigravityAccountModels.get(k)?.has(model.id);
+		});
+		if (!entitledCred) return undefined;
+
+		let token = entitledCred.access;
+		if ((!token || (entitledCred.expires && entitledCred.expires <= Date.now() + 30_000)) && entitledCred.refresh) {
+			try {
+				const { refreshAntigravityToken } = await import("@aryee337/aery-ai/utils/oauth/google-antigravity");
+				const refreshed = await refreshAntigravityToken(
+					entitledCred.refresh,
+					entitledCred.projectId || "aicode-consumers",
+				);
+				token = refreshed.access;
+				entitledCred.access = refreshed.access;
+				entitledCred.expires = refreshed.expires;
+			} catch {
+				return undefined;
+			}
+		}
+		if (!token) return undefined;
+		return JSON.stringify({
+			token,
+			projectId: entitledCred.projectId || "aicode-consumers",
+		});
 	}
 
 	/**
