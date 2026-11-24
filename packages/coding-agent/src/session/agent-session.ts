@@ -1537,10 +1537,12 @@ export class AgentSession {
 			appendOnlyContext,
 			sessionId: this.sessionId ? `${this.sessionId}-advisor` : undefined,
 			getApiKey: async provider => {
-				const key = await this.#modelRegistry.getApiKeyForProvider(
-					provider,
-					this.sessionId ? `${this.sessionId}-advisor` : undefined,
-				);
+				const advisorSessionId = this.sessionId ? `${this.sessionId}-advisor` : undefined;
+				const advisorModel = advisorAgent.state.model;
+				const key =
+					advisorModel && advisorModel.provider === provider
+						? await this.#modelRegistry.getApiKey(advisorModel, advisorSessionId)
+						: await this.#modelRegistry.getApiKeyForProvider(provider, advisorSessionId);
 				if (!key) throw new Error(`No API key for advisor provider "${provider}"`);
 				return key;
 			},

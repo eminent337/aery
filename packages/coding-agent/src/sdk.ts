@@ -2404,9 +2404,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			preferWebsockets: preferOpenAICodexWebsockets,
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: async provider => {
-				// Read agent.sessionId at call time so credential selection stays aligned
-				// with metadataResolver after /new, fork, resume, or branch switches.
-				const key = await modelRegistry.getApiKeyForProvider(provider, agent.sessionId);
+				// Read agent.sessionId and active model at call time so credential selection stays
+				// aligned with metadataResolver and model-entitlement routing (e.g. Antigravity Pro).
+				const activeModel = agent.state.model;
+				const key =
+					activeModel && activeModel.provider === provider
+						? await modelRegistry.getApiKey(activeModel, agent.sessionId)
+						: await modelRegistry.getApiKeyForProvider(provider, agent.sessionId);
 				if (!key) {
 					throw new Error(`No API key found for provider "${provider}"`);
 				}
