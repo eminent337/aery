@@ -54,6 +54,7 @@ import { BashOutputTool } from "./bash-output";
 import { BattleTool } from "./battle";
 import { BestOfNTool } from "./best-of-n";
 import { BrowserTool } from "./browser";
+import { VaultTool } from "./vault";
 import { CameraControlTool } from "./camera-control";
 import { type CheckpointState, CheckpointTool, RewindTool } from "./checkpoint";
 import { ComputerUseTeachTool } from "./computer-use-teach";
@@ -692,6 +693,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	inspect_image: s => new InspectImageTool(s),
 	read_doc: s => new ReadDocTool(s),
 	browser: s => new BrowserTool(s),
+	vault: () => new VaultTool(),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	grind: s => new GrindTool(s),

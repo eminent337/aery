@@ -52,6 +52,7 @@ import desktopControlDescription from "../prompts/tools/desktop-control.md" with
 import { executeAccessibilityBridgeAction } from "../desktop/accessibility-bridge";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
+import { assertDesktopActionSafe } from "../desktop/safety-guards";
 import { execFileNiced, setGlideCaptureNice } from "./capture-priority";
 import type { ToolSession } from "./index";
 import {
@@ -7164,6 +7165,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						details: { error: "missing_command" },
 					};
 				}
+				assertDesktopActionSafe({ action: "launch_app", appClass: params.command });
 				const launchDriver = detectPlatformDriver();
 				if (launchDriver.id === "hyprland") {
 					await launchDriver.run("hyprctl", ["dispatch", "exec", params.command]);
