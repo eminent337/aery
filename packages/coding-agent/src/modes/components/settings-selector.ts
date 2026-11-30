@@ -38,6 +38,7 @@ import { getTabBarTheme } from "../shared";
 import { ConnectHub } from "./connect/connect-hub";
 import { DynamicBorder } from "./dynamic-border";
 import { handleInputOrEscape, PluginSettingsComponent } from "./plugin-settings";
+import { SecurityHubComponent } from "./security-hub";
 import { getSettingDef, getSettingsForTab, type SettingDef } from "./settings-defs";
 import { getPreset } from "./status-line/presets";
 
@@ -182,6 +183,7 @@ function getSettingsTabs(): Tab[] {
 			return { id, label: `${icon} ${meta.label}` };
 		}),
 		{ id: "connect", label: `⚡ Connect` },
+		{ id: "hub", label: `🔐 Hub` },
 		{ id: "plugins", label: `${theme.icon.package} Plugins` },
 	];
 }
@@ -288,10 +290,11 @@ export class SettingsSelectorComponent extends Container {
 	#searchList: SettingsList | null = null;
 	#pluginComponent: PluginSettingsComponent | null = null;
 	#connectComponent: ConnectHub | null = null;
+	#hubComponent: SecurityHubComponent | null = null;
 	#statusPreviewContainer: Container | null = null;
 	#statusPreviewText: Text | null = null;
-	#currentTabId: SettingTab | "plugins" | "connect" = "appearance";
-	#preSearchTabId: SettingTab | "plugins" | "connect" = "appearance";
+	#currentTabId: SettingTab | "plugins" | "connect" | "hub" = "appearance";
+	#preSearchTabId: SettingTab | "plugins" | "connect" | "hub" = "appearance";
 	#searchQuery = "";
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
@@ -315,7 +318,7 @@ export class SettingsSelectorComponent extends Container {
 		this.#tabBar = new TabBar("", getSettingsTabs(), getTabBarTheme());
 		this.#tabBar.showHint = false;
 		this.#tabBar.onTabChange = () => {
-			const tabId = this.#tabBar.getActiveTab().id as SettingTab | "plugins" | "connect";
+			const tabId = this.#tabBar.getActiveTab().id as SettingTab | "plugins" | "connect" | "hub";
 			if (this.#searchList) {
 				// While searching, tabs act as jump targets into the result list.
 				const firstId = this.#searchFirstMatch.get(tabId);
@@ -358,6 +361,10 @@ export class SettingsSelectorComponent extends Container {
 			this.removeChild(this.#connectComponent);
 			this.#connectComponent = null;
 		}
+		if (this.#hubComponent) {
+			this.removeChild(this.#hubComponent);
+			this.#hubComponent = null;
+		}
 		if (this.#statusPreviewContainer) {
 			this.removeChild(this.#statusPreviewContainer);
 			this.#statusPreviewContainer = null;
@@ -373,13 +380,15 @@ export class SettingsSelectorComponent extends Container {
 		}
 	}
 
-	#switchToTab(tabId: SettingTab | "plugins" | "connect"): void {
+	#switchToTab(tabId: SettingTab | "plugins" | "connect" | "hub"): void {
 		this.#currentTabId = tabId;
 		this.#setContent(() => {
 			if (tabId === "plugins") {
 				this.#showPluginsTab();
 			} else if (tabId === "connect") {
 				this.#showConnectTab();
+			} else if (tabId === "hub") {
+				this.#showHubTab();
 			} else {
 				this.#showSettingsTab(tabId);
 			}
@@ -468,7 +477,7 @@ export class SettingsSelectorComponent extends Container {
 		if (!this.#searchList) return;
 		const selected = jumpToSelection ? this.#searchList.getSelectedItem() : undefined;
 		const selectedDef = selected ? getSettingDef(selected.id as SettingPath) : undefined;
-		const targetTab: SettingTab | "plugins" | "connect" = selectedDef?.tab ?? this.#preSearchTabId;
+		const targetTab: SettingTab | "plugins" | "connect" | "hub" = selectedDef?.tab ?? this.#preSearchTabId;
 
 		this.#searchQuery = "";
 		this.#searchFirstMatch.clear();
@@ -893,9 +902,15 @@ export class SettingsSelectorComponent extends Container {
 		this.addChild(this.#connectComponent);
 	}
 
-	getFocusComponent(): SettingsList | PluginSettingsComponent | ConnectHub {
+	#showHubTab(): void {
+		this.#hubComponent = new SecurityHubComponent();
+		this.#hubComponent.onClose = () => this.callbacks.onCancel();
+		this.addChild(this.#hubComponent);
+	}
+
+	getFocusComponent(): SettingsList | PluginSettingsComponent | ConnectHub | SecurityHubComponent {
 		// Return the current focusable component - one of these will always be set
-		return (this.#searchList || this.#currentList || this.#pluginComponent || this.#connectComponent)!;
+		return (this.#searchList || this.#currentList || this.#pluginComponent || this.#connectComponent || this.#hubComponent)!;
 	}
 
 	handleInput(data: string): void {
@@ -924,6 +939,21 @@ export class SettingsSelectorComponent extends Container {
 			return;
 		}
 
+		if (this.#hubComponent) {
+			if (
+				!this.#hubComponent.isPromptActive() &&
+				(matchesKey(data, "tab") ||
+					matchesKey(data, "shift+tab") ||
+					matchesKey(data, "left") ||
+					matchesKey(data, "right"))
+			) {
+				this.#tabBar.handleInput(data);
+				return;
+			}
+			this.#hubComponent.handleInput(data);
+			return;
+		}
+
 		if (this.#pluginComponent) {
 			this.#pluginComponent.handleInput(data);
 			return;
@@ -941,7 +971,7 @@ export class SettingsSelectorComponent extends Container {
 
 		// Printable characters start a search across every settings tab. The
 		// plugins and connect tabs keep their own local handling instead.
-		if (this.#currentTabId !== "plugins" && this.#currentTabId !== "connect") {
+		if (this.#currentTabId !== "plugins" && this.#currentTabId !== "connect" && this.#currentTabId !== "hub") {
 			const printable = extractPrintableText(data);
 			if (printable !== undefined && printable.trim().length > 0) {
 				this.#startSearch(printable);

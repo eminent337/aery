@@ -22,6 +22,8 @@ import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
+import { SecurityHubComponent } from "../src/modes/components/security-hub";
+import { initTheme } from "../src/modes/theme/theme";
 import type { ToolSession } from "../src/sdk";
 
 const tempDirs: string[] = [];
@@ -457,5 +459,34 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		} finally {
 			vault.close();
 		}
+	});
+
+	test("SecurityHubComponent renders unified /settings Hub menu with live statuses and inline prompt", async () => {
+		await initTheme();
+		const dir = makeTempDir("aery-hub-ui-");
+		const hub = new SecurityHubComponent(dir);
+		const items = hub.getMenuItems();
+		const ids = items.map(i => i.value);
+		expect(ids).toContain("gmail_imap");
+		expect(ids).toContain("gmail_oauth");
+		expect(ids).toContain("whatsapp_qr");
+		expect(ids).toContain("vault_open");
+		expect(ids).toContain("accounts_list");
+		expect(ids).toContain("trust_list");
+		expect(ids).toContain("watch_list");
+		expect(ids).toContain("budget_set");
+		expect(ids).toContain("bugreport");
+
+		const lines = hub.render(100);
+		expect(lines.join("\n")).toContain("Security, Vault & Integrations Hub");
+		expect(hub.isPromptActive()).toBe(false);
+
+		// Press Enter on the first item (gmail_imap) to open inline prompt
+		hub.handleInput("\r");
+		expect(hub.isPromptActive()).toBe(true);
+
+		// Press Escape to return to menu
+		hub.handleInput("\x1b");
+		expect(hub.isPromptActive()).toBe(false);
 	});
 });
