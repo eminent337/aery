@@ -29,7 +29,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly name = "vault";
 	readonly label = "Zero-LLM Vault";
 	readonly description =
-		"Inspect saved login/card metadata or open a secure local Vault form (`request_login`) so the user can enter credentials directly without exposing raw passwords or TOTP secrets to the model.";
+		"Inspect saved login/card metadata (`list`/`status`) or automatically pop up a secure local Vault form (`request_login`) whenever a website or account needs credentials. Always prefer calling `request_login` directly over asking the user to paste passwords in chat or run `/vault` manually. Never exposes raw passwords or TOTP secrets to the model.";
 	readonly parameters = VaultParamsSchema;
 
 	readonly #dbPath: string;

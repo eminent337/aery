@@ -2,10 +2,14 @@ Drives a real Chromium tab with full puppeteer access via JS execution.
 
 <instruction>
 - For static web content (articles, docs, issues/PRs, JSON, PDFs, feeds), prefer the `read` tool with a URL — reader-mode text without spinning up a browser. Use this tool when you need JS execution, authentication, or interactive actions.
-- Three actions only:
-  - `open` — acquire (or reuse) a named tab. `name` defaults to `"main"`. Optional `url` navigates after the tab is ready. Optional `viewport` sets dimensions. Optional `dialogs: "accept" | "dismiss"` auto-handles `alert`/`confirm`/`beforeunload` so navigation/clicks don't hang (default: leave dialogs unhandled — page hangs until caller wires `page.on('dialog', …)`).
-  - `close` — release a tab by `name`, or every tab with `all: true`. For spawned-app browsers, set `kill: true` to terminate the process tree (default leaves it running).
-  - `run` — execute JS against an existing tab. `code` is the body of an async function with `page`, `browser`, `tab`, `display`, `assert`, `wait` in scope. The function's return value is JSON-stringified into the tool result; multiple `display(value)` calls accumulate text/images.
+- Four actions:
+  - `open` - acquire (or reuse) a named tab. `name` defaults to `"main"`. Optional `url` navigates after the tab is ready. Optional `viewport` sets dimensions. Optional `dialogs: "accept" | "dismiss"` auto-handles `alert`/`confirm`/`beforeunload` so navigation/clicks don't hang (default: leave dialogs unhandled - page hangs until caller wires `page.on('dialog', …)`).
+  - `close` - release a tab by `name`, or every tab with `all: true`. For spawned-app browsers, set `kill: true` to terminate the process tree (default leaves it running).
+  - `run` - execute JS against an existing tab. `code` is the body of an async function with `page`, `browser`, `tab`, `display`, `assert`, `wait` in scope. The function's return value is JSON-stringified into the tool result; multiple `display(value)` calls accumulate text/images.
+  - `vault_fill` - origin-verified zero-LLM credential injection from Aery's encrypted Vault (`entry_id`, plus optional `username_selector`, `password_selector`, `totp_selector`, `submit_selector`). Injects username, password, and live TOTP directly into the page DOM without exposing raw secrets to the model.
+- Authentication workflow (AUTOMATIC):
+  - Whenever a page requires login, NEVER ask the user to type passwords into chat and NEVER tell the user to manually run `/vault open`.
+  - Instead: (1) call `vault` with `action: "list"` and `origin` to check for an existing login; (2) if none exists, immediately call `vault` with `action: "request_login"`, `origin`, `label`, and `reason` to pop up the secure local Vault form automatically for the user; (3) once it returns `entry_id`, immediately call `browser` with `action: "vault_fill"` and `entry_id` to sign in.
 - Tabs survive across `run` calls and across in-process subagents. Open once, reuse many times.
 - Browser kinds, selected by the `app` field on `open`:
   - default (no `app`) → headless Chromium with stealth patches.
