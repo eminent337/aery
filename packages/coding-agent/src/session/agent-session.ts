@@ -99,6 +99,7 @@ import { countTokens, MacOSPowerAssertion } from "@aryee337/aery-engine";
 import {
 	extractRetryHint,
 	getAgentDbPath,
+	getAgentDir,
 	getInstallId,
 	isEnoent,
 	isUnexpectedSocketCloseMessage,

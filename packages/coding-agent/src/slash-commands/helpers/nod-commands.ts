@@ -18,7 +18,8 @@ export function handleAccountCommand(argsText: string, dbPath = getAgentDbPath()
 		return "No credential database found yet. Use /login to authenticate a provider.";
 	}
 
-	const db = new Database(dbPath);
+	const isMutating = sub === "remove" || sub === "rm" || sub === "delete";
+	const db = new Database(dbPath, isMutating ? undefined : { readonly: true });
 	try {
 		if (sub === "remove" || sub === "rm" || sub === "delete") {
 			const id = Number(parts[1]);
