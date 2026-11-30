@@ -183,7 +183,7 @@ function getSettingsTabs(): Tab[] {
 			return { id, label: `${icon} ${meta.label}` };
 		}),
 		{ id: "connect", label: `⚡ Connect` },
-		{ id: "hub", label: `🔐 Security` },
+		{ id: "hub", label: `🔐 Vault` },
 		{ id: "plugins", label: `${theme.icon.package} Plugins` },
 	];
 }
