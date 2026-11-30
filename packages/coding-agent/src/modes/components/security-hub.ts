@@ -248,7 +248,7 @@ export class SecurityHubComponent extends Container {
 		this.#activePrompt = null;
 		this.#promptContainer = null;
 
-		this.addChild(new Text(theme.bold(theme.fg("accent", "Security, Vault & Integrations Hub")), 0, 0));
+		this.addChild(new Text(theme.bold(theme.fg("accent", "Security, Vault & Integrations")), 0, 0));
 		this.addChild(new Text(theme.fg("muted", "Manage Gmail, WhatsApp QR, Zero-LLM Vault, Accounts, TrustGate, Watches & Budget"), 0, 0));
 		this.addChild(new Spacer(1));
 

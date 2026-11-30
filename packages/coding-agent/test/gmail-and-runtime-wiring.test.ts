@@ -478,7 +478,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(ids).toContain("bugreport");
 
 		const lines = hub.render(100);
-		expect(lines.join("\n")).toContain("Security, Vault & Integrations Hub");
+		expect(lines.join("\n")).toContain("Security, Vault & Integrations");
 		expect(hub.isPromptActive()).toBe(false);
 
 		// Press Enter on the first item (gmail_imap) to open inline prompt
