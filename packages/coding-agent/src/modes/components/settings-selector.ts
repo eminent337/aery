@@ -182,8 +182,8 @@ function getSettingsTabs(): Tab[] {
 			const icon = theme.symbol(meta.icon as Parameters<typeof theme.symbol>[0]);
 			return { id, label: `${icon} ${meta.label}` };
 		}),
-		{ id: "connect", label: `⚡ Connect` },
 		{ id: "hub", label: `🔐 Vault` },
+		{ id: "connect", label: `⚡ Connect` },
 		{ id: "plugins", label: `${theme.icon.package} Plugins` },
 	];
 }
