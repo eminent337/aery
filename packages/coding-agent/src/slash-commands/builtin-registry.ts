@@ -28,17 +28,6 @@ import { FermentStore } from "../ferment/store.js";
 import type { Ferment } from "../ferment/types.js";
 import { getMarketplaceArgumentCompletions } from "../marketplace/marketplace.js";
 import type { InteractiveModeContext } from "../modes/types";
-import {
-	handleAccountCommand,
-	handleBudgetCommand,
-	handleBugReportCommand,
-	handleGmailCommand,
-	handleWhatsAppCommand,
-	handleTrustCommand,
-	handleVaultCommand,
-	handleVaultOpenCommand,
-	handleWatchCommand,
-} from "./helpers/nod-commands";
 import type { ShakeMode } from "../session/shake-types";
 import { globalScheduler } from "../task/schedule/scheduler";
 import { getChangelogPath, parseChangelog } from "../utils/changelog";
@@ -1277,98 +1266,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: (_command, runtime) => {
 			void runtime.ctx.showOAuthSelector("logout");
 			runtime.ctx.editor.setText("");
-		},
-	},
-	{
-		name: "account",
-		description: "List or remove individual provider accounts without wiping all",
-		inlineHint: "[list [provider] | remove <id>]",
-		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/account\s*/i, "");
-			runtime.ctx.showStatus(handleAccountCommand(args));
-		},
-	},
-	{
-		name: "vault",
-		description: "Manage Zero-LLM Vault logins, TOTP secrets, and cards",
-		inlineHint: "[status | list | open <origin> [label] | add-login ... | remove <id>]",
-		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/vault\s*/i, "");
-			if (/^open\b/i.test(args.trim())) {
-				runtime.ctx.showStatus(await handleVaultOpenCommand(args));
-				return;
-			}
-			runtime.ctx.showStatus(handleVaultCommand(args));
-		},
-	},
-	{
-		name: "trust",
-		description: "Manage persistent standing TrustGate rules (allow/ask/forbid)",
-		inlineHint: "[list | add <allow|ask|forbid> <pattern> <desc> | remove <id>]",
-		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/trust\s*/i, "");
-			runtime.ctx.showStatus(handleTrustCommand(args));
-		},
-	},
-	{
-		name: "watch",
-		description: "Manage change-only Proactivity Observer watched sources",
-		inlineHint: "[list | add <id> <name> | remove <id>]",
-		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/watch\s*/i, "");
-			runtime.ctx.showStatus(handleWatchCommand(args));
-		},
-	},
-	{
-		name: "budget",
-		description: "View monthly usage ledger report or set a monthly USD spending cap",
-		inlineHint: "[report | set <usd> | clear]",
-		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/budget\s*/i, "");
-			runtime.ctx.showStatus(handleBudgetCommand(args));
-		},
-	},
-	{
-		name: "bugreport",
-		description: "Generate a redacted diagnostic report (strips keys, emails, URLs, paths)",
-		inlineHint: "[optional notes]",
-		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/bugreport\s*/i, "");
-			runtime.ctx.showStatus(handleBugReportCommand(args));
-		},
-	},
-	{
-		name: "gmail",
-		description: "Connect and query Gmail (status, connect-imap, login, auth-url, connect, inbox, disconnect)",
-		inlineHint: "<status|connect-imap|login|connect|inbox|disconnect>",
-		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/gmail\s*/i, "");
-			runtime.ctx.showStatus(await handleGmailCommand(args));
-		},
-	},
-	{
-		name: "whatsapp",
-		description: "Link WhatsApp via QR code (status, login, disconnect)",
-		inlineHint: "<status|login|disconnect>",
-		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			runtime.ctx.editor.setText("");
-			const args = command.text.replace(/^\/whatsapp\s*/i, "");
-			runtime.ctx.showStatus(await handleWhatsAppCommand(args));
 		},
 	},
 	{
