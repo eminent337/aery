@@ -57,6 +57,7 @@ import { BrowserTool } from "./browser";
 import { OwnerMemoryTool } from "./owner-memory";
 import { PersonalAppsTool } from "./personal-apps";
 import { GmailTool } from "./gmail";
+import { RunWorkflowTool } from "./run-workflow";
 import { ProactivityWatchTool } from "./proactivity-watch";
 import { ProcedureSkillsTool } from "./procedure-skills";
 import { VaultTool } from "./vault";
@@ -704,6 +705,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	procedure_skills: () => new ProcedureSkillsTool(),
 	personal_apps: () => new PersonalAppsTool(),
 	gmail: s => new GmailTool(s),
+	run_workflow: s => new RunWorkflowTool(s),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	grind: s => new GrindTool(s),

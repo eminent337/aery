@@ -1,246 +1,225 @@
-import { spawn } from "node:child_process";
-import * as fs from "node:fs/promises";
+/**
+ * Dynamic Python Workflows (`run_workflow` tool).
+ *
+ * Inspired by Antigravity's `run_workflow` (v1.5.14):
+ * - Runs a Python orchestration script with built-in primitives:
+ *   `args`, `phase(name)`, `parallel(callables)`, `pipeline(initial, *stages)`,
+ *   `shell(cmd)`, and `agent(prompt, role="worker")`.
+ * - Wraps the script in a function so top-level `return <expr>` works cleanly
+ *   without throwing Python's `'return' outside function` SyntaxError.
+ */
+
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool } from "@aryee337/aery-core";
+import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import * as z from "zod/v4";
+import type { ToolSession } from "../sdk";
+import { ToolError } from "./tool-errors";
+import { toolResult } from "./tool-result";
 
-const RunWorkflowParams = z
-	.object({
-		Script: z
-			.string()
-			.optional()
-			.describe("Python source of the workflow script. Set exactly one of Script and ScriptPath."),
-		ScriptPath: z
-			.string()
-			.optional()
-			.describe("Absolute path of a Python workflow script file. Set exactly one of Script and ScriptPath."),
-		Description: z.string().describe("Brief summary of the workflow goal."),
-		Args: z
-			.record(z.string(), z.any())
-			.optional()
-			.describe("Optional arguments for the script, which reads them from the args dict."),
-		Cwd: z.string().optional().describe("Optional working directory for the script, as an absolute path."),
-		WaitMsBeforeAsync: z
-			.number()
-			.optional()
-			.describe("Optional milliseconds to wait for the workflow to finish before backgrounding it."),
-	})
-	.strict();
+const RunWorkflowSchema = z.object({
+	script: z.string().optional().describe("Python workflow source code (supports top-level return)"),
+	script_path: z.string().optional().describe("Absolute path to a Python workflow script file"),
+	args: z.record(z.string(), z.unknown()).optional().describe("Optional dictionary exposed as `args` in Python"),
+	cwd: z.string().optional().describe("Optional working directory"),
+	description: z.string().optional().describe("Brief summary of the workflow goal"),
+	timeout_seconds: z.number().int().min(1).max(600).optional().describe("Timeout in seconds (default 120)"),
+});
 
-export interface RunWorkflowDetails {
-	description: string;
-	scriptPath?: string;
-	logs: string[];
-	output: string;
+export type RunWorkflowParams = z.infer<typeof RunWorkflowSchema>;
+
+export interface RunWorkflowResult {
+	ok: boolean;
+	phases: string[];
+	result: unknown;
+	stdout: string;
+	stderr: string;
 	durationMs: number;
-	success: boolean;
-	error?: string;
 }
 
-const WORKFLOW_PRELUDE = `
-import asyncio
+function buildPythonHarness(userSource: string, argsJson: string, cwd: string): string {
+	const indented = userSource
+		.split("\n")
+		.map(line => `    ${line}`)
+		.join("\n");
+
+	return `import concurrent.futures
 import json
 import os
+import subprocess
 import sys
 
-_workflow_logs = []
-
-def log(*msg):
-    text = " ".join(str(m) for m in msg)
-    _workflow_logs.append(text)
-    print(f"[log] {text}")
+args = json.loads(${JSON.stringify(argsJson)})
+_phases = []
+_cwd = ${JSON.stringify(cwd)}
 
 def phase(name):
-    text = f"=== Phase: {name} ==="
-    _workflow_logs.append(text)
-    print(f"[log] {text}")
+    _phases.append(str(name))
+    print(f"[phase] {name}", flush=True)
 
-class _AgentTask:
-    def __init__(self, prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
-        self.prompt = prompt
-        self.schema = schema
-        self.role = role
-        self.type_name = type_name
-        self.workspace = workspace
-        self.model = model
+def parallel(tasks, max_workers=8):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(fn) for fn in tasks]
+        return [f.result() for f in futures]
 
-    def __call__(self, prompt=None, schema=None):
-        sub = _AgentTask(
-            prompt=prompt or self.prompt,
-            schema=schema or self.schema,
-            role=self.role,
-            type_name=self.type_name,
-            workspace=self.workspace,
-            model=self.model,
-        )
-        return sub
+def pipeline(initial, *stages):
+    val = initial
+    for stage in stages:
+        val = stage(val)
+    return val
 
-    def __await__(self):
-        async def _run():
-            # In workflow execution, agent turns evaluate with prompt or mock schema response
-            log(f"Agent ({self.role or self.type_name}): {self.prompt or 'Executing'}")
-            if self.schema and isinstance(self.schema, dict):
-                return {"result": f"Completed task: {self.prompt or 'done'}"}
-            return f"Completed: {self.prompt or 'done'}"
-        return _run().__await__()
+def shell(cmd):
+    proc = subprocess.run(cmd, shell=True, cwd=_cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"shell command failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
 
-def agent(prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
-    return _AgentTask(prompt=prompt, schema=schema, role=role, type_name=type_name, workspace=workspace, model=model)
+def agent(prompt, role="worker", model=None):
+    cmd = ["aery", "-p", str(prompt), "--no-session"]
+    if model:
+        cmd.extend(["--model", str(model)])
+    proc = subprocess.run(cmd, cwd=_cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"agent({role}) failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
 
-async def parallel(items, fn):
-    coros = [fn(it) for it in items]
-    return await asyncio.gather(*coros)
+def __workflow_main__():
+${indented || "    return None"}
 
-async def pipeline(items, fn):
-    results = []
-    for it in items:
-        res = await fn(it)
-        results.append(res)
-    return results
-
-async def trajectory(last=None, types=None, tools=None, min_index=None, max_index=None):
-    return []
+try:
+    _val = __workflow_main__()
+    print("__AERY_WORKFLOW_RESULT__=" + json.dumps({"ok": True, "phases": _phases, "result": _val}, default=str))
+except Exception as _exc:
+    print("__AERY_WORKFLOW_RESULT__=" + json.dumps({"ok": False, "phases": _phases, "error": str(_exc)}), file=sys.stderr)
+    sys.exit(1)
 `;
+}
 
-export class RunWorkflowTool implements AgentTool<typeof RunWorkflowParams, RunWorkflowDetails> {
+export async function executePythonWorkflow(options: {
+	script: string;
+	args?: Record<string, unknown>;
+	cwd?: string;
+	timeoutMs?: number;
+}): Promise<RunWorkflowResult> {
+	const started = Date.now();
+	const cwd = options.cwd ?? process.cwd();
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-workflow-"));
+	const scriptFile = path.join(tmpDir, "workflow.py");
+	const harness = buildPythonHarness(options.script, JSON.stringify(options.args ?? {}), cwd);
+	fs.writeFileSync(scriptFile, harness, "utf8");
+
+	try {
+		const proc = Bun.spawn(["python3", scriptFile], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+
+		const timeoutMs = options.timeoutMs ?? 120_000;
+		const timer = setTimeout(() => {
+			try {
+				proc.kill();
+			} catch {
+				// Ignore
+			}
+		}, timeoutMs);
+
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		clearTimeout(timer);
+
+		const marker = "__AERY_WORKFLOW_RESULT__=";
+		const outLines = stdout.split("\n");
+		const resultLine = [...outLines].reverse().find(l => l.startsWith(marker));
+		const cleanStdout = outLines.filter(l => !l.startsWith(marker)).join("\n").trim();
+
+		if (exitCode === 0 && resultLine) {
+			const parsed = JSON.parse(resultLine.slice(marker.length)) as {
+				ok: boolean;
+				phases: string[];
+				result: unknown;
+			};
+			return {
+				ok: true,
+				phases: parsed.phases ?? [],
+				result: parsed.result,
+				stdout: cleanStdout,
+				stderr: stderr.trim(),
+				durationMs: Date.now() - started,
+			};
+		}
+
+		const errLine = stderr
+			.split("\n")
+			.reverse()
+			.find(l => l.startsWith(marker));
+		let errMsg = stderr.trim() || `Python workflow exited with code ${exitCode}`;
+		if (errLine) {
+			try {
+				const parsedErr = JSON.parse(errLine.slice(marker.length)) as { error?: string };
+				if (parsedErr.error) errMsg = parsedErr.error;
+			} catch {
+				// Keep raw stderr
+			}
+		}
+		throw new ToolError(`Workflow failed: ${errMsg}`);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+export class RunWorkflowTool implements AgentTool<typeof RunWorkflowSchema> {
 	readonly name = "run_workflow";
 	readonly label = "Run Workflow";
-	readonly loadMode = "essential" as const;
-	readonly summary = "Run Python workflow scripts orchestrating agents and parallel tools";
+	readonly loadMode = "discoverable";
+	readonly summary = "Execute a Python workflow script with parallel(), pipeline(), phase(), shell(), and agent()";
 	readonly description =
-		"Run a Python workflow script that orchestrates many agents and tool calls with agent, parallel, pipeline, phase, and log.";
-	readonly parameters = RunWorkflowParams;
+		"Run a dynamic Python workflow script that orchestrates parallel fan-outs, staged pipelines, shell tasks, or agent calls. Supports top-level `return`.";
+	readonly parameters = RunWorkflowSchema;
+	readonly strict = true;
 
-	constructor(private readonly defaultCwd: string = process.cwd()) {}
+	constructor(private readonly session: ToolSession) {}
 
-	async execute(_toolCallId: string, params: z.infer<typeof RunWorkflowParams>, signal?: AbortSignal) {
-		const { Script, ScriptPath, Description, Args: argsObj, Cwd } = params;
-
-		if (!Script && !ScriptPath) {
-			throw new Error("Invalid parameters: set exactly one of Script or ScriptPath.");
-		}
-		if (Script && ScriptPath) {
-			throw new Error("Invalid parameters: set exactly one of Script or ScriptPath, not both.");
-		}
-
-		const workingDir = Cwd ?? this.defaultCwd;
-		if (Cwd && !path.isAbsolute(Cwd)) {
-			throw new Error(`invalid Cwd "${Cwd}": must be an absolute path.`);
-		}
-
-		const startTime = Date.now();
-		let scriptContent = "";
-		let resolvedScriptPath = ScriptPath;
-
-		if (Script) {
-			const tempFile = path.join(os.tmpdir(), `aery-wf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.py`);
-			scriptContent = Script;
-			resolvedScriptPath = tempFile;
-			await fs.writeFile(tempFile, scriptContent, "utf8");
-		} else if (ScriptPath) {
-			scriptContent = await fs.readFile(ScriptPath, "utf8");
-		}
-
-		const argsJson = JSON.stringify(argsObj ?? {});
-		const wrappedScript = `
-${WORKFLOW_PRELUDE}
-args = json.loads(${JSON.stringify(argsJson)})
-
-async def __aery_workflow_main__():
-${scriptContent
-	.split("\n")
-	.map(line => `    ${line}`)
-	.join("\n")}
-
-if __name__ == '__main__':
-    try:
-        asyncio.run(__aery_workflow_main__())
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
-`;
-
-		const runnerFile = path.join(
-			os.tmpdir(),
-			`aery-wf-runner-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.py`,
-		);
-		await fs.writeFile(runnerFile, wrappedScript, "utf8");
-
-		return new Promise<any>(resolve => {
-			const child = spawn("python3", [runnerFile], {
-				cwd: workingDir,
-				env: {
-					...process.env,
-					PYTHONUNBUFFERED: "1",
-				},
-			});
-
-			let stdout = "";
-			let stderr = "";
-
-			child.stdout.on("data", chunk => {
-				stdout += chunk.toString();
-			});
-
-			child.stderr.on("data", chunk => {
-				stderr += chunk.toString();
-			});
-
-			if (signal) {
-				signal.addEventListener("abort", () => {
-					child.kill("SIGKILL");
-				});
+	async execute(_toolCallId: string, params: RunWorkflowParams): Promise<AgentToolResult<Record<string, unknown>>> {
+		let source = params.script;
+		if (!source && params.script_path) {
+			if (!fs.existsSync(params.script_path)) {
+				throw new ToolError(`Workflow script not found: ${params.script_path}`);
 			}
+			source = fs.readFileSync(params.script_path, "utf8");
+		}
+		if (!source?.trim()) {
+			throw new ToolError("Provide either 'script' or 'script_path'.");
+		}
 
-			child.on("close", async code => {
-				const durationMs = Date.now() - startTime;
-				try {
-					await fs.unlink(runnerFile);
-					if (Script && resolvedScriptPath) {
-						await fs.unlink(resolvedScriptPath);
-					}
-				} catch {}
-
-				const logs: string[] = [];
-				const outLines: string[] = [];
-
-				for (const line of (stdout + stderr).split("\n")) {
-					if (line.startsWith("[log] ")) {
-						logs.push(line.slice(6));
-					} else if (line.trim()) {
-						outLines.push(line);
-					}
-				}
-
-				const outputText = outLines.join("\n");
-				const success = code === 0;
-
-				let formatted = `Workflow: ${Description}\n`;
-				if (logs.length > 0) {
-					formatted += `\nLogs:\n${logs.join("\n")}\n`;
-				}
-				if (outputText.length > 0) {
-					formatted += `\nOutput:\n${outputText}\n`;
-				}
-				if (!success) {
-					formatted += `\nStatus: Failed with exit code ${code}\n`;
-				}
-
-				resolve({
-					content: [{ type: "text", text: formatted }],
-					details: {
-						description: Description,
-						scriptPath: resolvedScriptPath,
-						logs,
-						output: outputText,
-						durationMs,
-						success,
-						error: success ? undefined : `Exited with code ${code}`,
-					},
-				});
-			});
+		const res = await executePythonWorkflow({
+			script: source,
+			args: params.args,
+			cwd: params.cwd ?? this.session.cwd,
+			timeoutMs: (params.timeout_seconds ?? 120) * 1000,
 		});
+
+		const text = [
+			params.description ? `Workflow: ${params.description}` : "Workflow completed",
+			res.phases.length > 0 ? `Phases: ${res.phases.join(" -> ")}` : undefined,
+			`Duration: ${res.durationMs}ms`,
+			res.stdout ? `Output:\n${res.stdout}` : undefined,
+			`Result:\n${JSON.stringify(res.result, null, 2)}`,
+		]
+			.filter(Boolean)
+			.join("\n");
+
+		return toolResult<Record<string, unknown>>({
+			ok: res.ok,
+			phases: res.phases,
+			durationMs: res.durationMs,
+			result: res.result,
+		})
+			.text(text)
+			.done();
 	}
 }

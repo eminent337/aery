@@ -136,7 +136,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			}
 		} else if (arg === "--continue" || arg === "-c") {
 			result.continue = true;
-		} else if (arg === "--resume" || arg === "-r" || arg === "--session") {
+		} else if (arg === "--resume" || arg === "-r" || arg === "--session" || arg === "--conversation") {
 			const next = args[i + 1];
 			if (next && !next.startsWith("-")) {
 				result.resume = args[++i];

@@ -259,6 +259,8 @@ import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { ProviderFallbackRouter } from "../config/provider-fallback";
+import { shouldCompactWithOverride } from "./compaction-threshold";
+import { DeferredModelSwitchQueue, InterruptedTurnStore } from "./interrupted-turn-store";
 import { UsageLedger } from "./usage-ledger";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AuthStorage } from "./auth-storage";
@@ -1121,6 +1123,8 @@ export class AgentSession {
 		rules: new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules(),
 	});
 	readonly usageLedger = new UsageLedger(path.join(getAgentDir(), "usage-ledger.db"));
+	readonly deferredModelSwitch = new DeferredModelSwitchQueue();
+	readonly interruptedTurnStore = new InterruptedTurnStore(path.join(getAgentDir(), "interrupted-turns.db"));
 	#providerFallbackRouter: ProviderFallbackRouter | undefined = undefined;
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
@@ -2367,6 +2371,11 @@ export class AgentSession {
 			}
 
 			// Record token and USD spend into the persistent monthly usage ledger.
+			try {
+				this.interruptedTurnStore.markTurnCompleted(this.sessionId);
+			} catch {
+				// Best-effort cleanup.
+			}
 			if (msg.usage) {
 				try {
 					this.usageLedger.record({
@@ -5045,6 +5054,29 @@ export class AgentSession {
 			// Enforce monthly API spending cap if configured via /budget set <usd>
 			this.usageLedger.assertWithinMonthlyBudget();
 
+			// Apply any model switch queued mid-turn before starting this new turn.
+			const queuedSwitch = this.deferredModelSwitch.consume();
+			if (queuedSwitch) {
+				const targetModel = this.#modelRegistry.find(queuedSwitch.provider, queuedSwitch.modelId);
+				if (targetModel) {
+					this.#setModelWithProviderSessionReset(targetModel);
+					if (queuedSwitch.thinkingLevel) {
+						this.setThinkingLevel(queuedSwitch.thinkingLevel as Effort);
+					}
+				}
+			}
+
+			// Record active in-flight turn for crash/restart auto-resume.
+			try {
+				this.interruptedTurnStore.markTurnStarted(
+					this.sessionId,
+					expandedText.slice(0, 2000),
+					this.model ? `${this.model.provider}/${this.model.id}` : undefined,
+				);
+			} catch {
+				// Best-effort checkpoint; never block turn execution.
+			}
+
 			// Validate model
 			if (!this.model) {
 				throw new Error(
@@ -7560,7 +7592,14 @@ export class AgentSession {
 			}
 		}
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings, model.id)) return;
+		const envCompactOverride = process.env.AERY_AUTO_COMPACT_OVERRIDE ?? process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+		if (
+			!shouldCompactWithOverride(contextTokens, contextWindow, envCompactOverride, () =>
+				shouldCompact(contextTokens, contextWindow, compactionSettings, model.id),
+			)
+		) {
+			return;
+		}
 
 		logger.debug("Pre-prompt context maintenance triggered by pending prompt size", {
 			contextTokens,
