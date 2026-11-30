@@ -337,24 +337,33 @@ export async function handleGmailCommand(
 	}
 }
 
+let activeWhatsAppPairingAdapter: BaileysWhatsAppAdapter | null = null;
+
 export async function handleWhatsAppCommand(
 	argsText: string,
 	authDir = path.join(getAgentDir(), "whatsapp-auth"),
-	options?: { moduleLoader?: () => Promise<unknown>; qrTimeoutMs?: number },
+	options?: { moduleLoader?: () => Promise<unknown>; qrTimeoutMs?: number; keepAliveAfterQr?: boolean },
 ): Promise<string> {
 	const parts = argsText.trim().split(/\s+/).filter(Boolean);
 	const sub = (parts[0] ?? "status").toLowerCase();
 
 	if (sub === "disconnect") {
+		if (activeWhatsAppPairingAdapter) {
+			await activeWhatsAppPairingAdapter.disconnect().catch(() => {});
+			activeWhatsAppPairingAdapter = null;
+		}
 		const removed = clearWhatsAppAuth(authDir);
 		return removed ? "Disconnected WhatsApp and cleared linked-device auth state." : "WhatsApp is not linked.";
 	}
 
 	if (sub === "login" || sub === "qr") {
+		if (activeWhatsAppPairingAdapter) {
+			await activeWhatsAppPairingAdapter.disconnect().catch(() => {});
+			activeWhatsAppPairingAdapter = null;
+		}
 		const adapter = new BaileysWhatsAppAdapter({ authDir, moduleLoader: options?.moduleLoader });
-		let qrRendered = "";
 		try {
-			const qrPromise = new Promise<string>((resolve, reject) => {
+			const qrPayload = await new Promise<string>((resolve, reject) => {
 				const timer = setTimeout(() => {
 					reject(new Error("Timed out waiting for WhatsApp QR payload."));
 				}, options?.qrTimeoutMs ?? 15_000);
@@ -371,13 +380,17 @@ export async function handleWhatsAppCommand(
 						reject(err);
 					});
 			});
-			const qrPayload = await qrPromise;
-			qrRendered = await renderTerminalQr(qrPayload);
+			const qrRendered = await renderTerminalQr(qrPayload);
+			if (options?.keepAliveAfterQr === false) {
+				await adapter.disconnect().catch(() => {});
+			} else {
+				// Keep the WebSocket alive so scanning the QR code on the phone completes pairing.
+				activeWhatsAppPairingAdapter = adapter;
+			}
 			return `Scan this QR code in WhatsApp (Linked Devices -> Link a Device):\n\n${qrRendered}`;
 		} catch (err) {
-			return err instanceof Error ? err.message : String(err);
-		} finally {
 			await adapter.disconnect().catch(() => {});
+			return err instanceof Error ? err.message : String(err);
 		}
 	}
 

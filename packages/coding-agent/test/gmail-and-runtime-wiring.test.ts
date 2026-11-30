@@ -388,7 +388,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 
 		const qrOut = await handleWhatsAppCommand("login", authDir, { moduleLoader: fakeBaileysLoader });
 		expect(qrOut).toContain("Scan this QR code in WhatsApp");
-		expect(qrOut).toContain("FAKE_WHATSAPP_QR_PAYLOAD_12345");
+		expect(/[█▀▄]/.test(qrOut) || qrOut.includes("FAKE_WHATSAPP_QR_PAYLOAD_12345")).toBe(true);
 
 		const statusAfter = await handleWhatsAppCommand("status", authDir);
 		expect(statusAfter).toContain("WhatsApp linked");

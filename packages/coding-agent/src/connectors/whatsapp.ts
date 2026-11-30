@@ -136,6 +136,7 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	async connect(callbacks: {
 		onQr: (qrPayload: string) => void;
 		onMessage: (msg: WhatsAppIncomingMessage) => Promise<void> | void;
+		onConnectionChange?: (state: "open" | "close" | "connecting") => void;
 	}): Promise<void> {
 		let mod: Record<string, unknown>;
 		try {
@@ -158,18 +159,38 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			saveCreds: () => Promise<void>;
 		}>;
 
+		const noop = () => {};
+		const silentLogger: Record<string, unknown> = {
+			level: "silent",
+			trace: noop,
+			debug: noop,
+			info: noop,
+			warn: noop,
+			error: noop,
+			fatal: noop,
+			child: () => silentLogger,
+		};
+
 		fs.mkdirSync(this.#authDir, { recursive: true, mode: 0o700 });
 		const { state, saveCreds } = await useMultiFileAuthState(this.#authDir);
-		const sock = makeWASocket({ auth: state, printQRInTerminal: false });
+		const sock = makeWASocket({
+			auth: state,
+			printQRInTerminal: false,
+			logger: silentLogger,
+			browser: ["Aery", "Desktop", "1.0.0"],
+		});
 		this.#sock = sock;
 
 		sock.ev.on("creds.update", () => {
 			void saveCreds();
 		});
 		sock.ev.on("connection.update", (update: unknown) => {
-			const u = update as { qr?: string };
+			const u = update as { qr?: string; connection?: "open" | "close" | "connecting" };
 			if (u?.qr) {
 				callbacks.onQr(u.qr);
+			}
+			if (u?.connection) {
+				callbacks.onConnectionChange?.(u.connection);
 			}
 		});
 		sock.ev.on("messages.upsert", (upsert: unknown) => {
