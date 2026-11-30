@@ -26,9 +26,11 @@ import { applyListLimit } from "./list-limit";
 import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
 import { type LineRange, parseLineRanges } from "./path-utils";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
+import { assertPublicUrl } from "../security/ssrf-guard";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
+import { wrapUntrustedData } from "./untrusted-envelope";
 
 // =============================================================================
 // Types and Constants
@@ -1375,6 +1377,9 @@ export async function executeReadUrl(
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
+	if (process.env.AERY_ALLOW_PRIVATE_NET !== "1") {
+		await assertPublicUrl(params.path);
+	}
 	let cacheEntry = await loadReadUrlCacheEntry(session, params, signal, { preferCached: true });
 	const truncation = truncateHead(cacheEntry.output, {
 		maxBytes: DEFAULT_MAX_BYTES,
@@ -1385,11 +1390,12 @@ export async function executeReadUrl(
 		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry);
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}
-	const output = needsArtifact ? truncation.content : cacheEntry.output;
+	const rawOutput = needsArtifact ? truncation.content : cacheEntry.output;
 	const details: ReadUrlToolDetails = {
 		...cacheEntry.details,
 		truncated: Boolean(cacheEntry.details.truncated || needsArtifact),
 	};
+	const output = wrapUntrustedData(details.finalUrl || params.path, rawOutput);
 
 	const contentBlocks: Array<TextContent | ImageContent> = [{ type: "text", text: output }];
 	if (cacheEntry.image) {

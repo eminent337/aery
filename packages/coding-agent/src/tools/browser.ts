@@ -15,6 +15,7 @@ import {
 } from "./continuous-eye";
 import type { OutputMeta } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
+import { assertPublicUrl } from "../security/ssrf-guard";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -180,6 +181,12 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		timeoutMs: number,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<BrowserToolDetails>> {
+		if (params.url && params.url !== "about:blank" && process.env.AERY_ALLOW_PRIVATE_NET !== "1") {
+			const isLocalDev = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(params.url);
+			if (!isLocalDev || process.env.AERY_STRICT_EGRESS === "1") {
+				await assertPublicUrl(params.url);
+			}
+		}
 		const kind = resolveBrowserKind(params, this.session);
 		details.browser = kind.kind;
 

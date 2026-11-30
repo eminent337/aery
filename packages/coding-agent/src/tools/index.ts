@@ -54,6 +54,8 @@ import { BashOutputTool } from "./bash-output";
 import { BattleTool } from "./battle";
 import { BestOfNTool } from "./best-of-n";
 import { BrowserTool } from "./browser";
+import { OwnerMemoryTool } from "./owner-memory";
+import { ProactivityWatchTool } from "./proactivity-watch";
 import { VaultTool } from "./vault";
 import { CameraControlTool } from "./camera-control";
 import { type CheckpointState, CheckpointTool, RewindTool } from "./checkpoint";
@@ -694,6 +696,8 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	read_doc: s => new ReadDocTool(s),
 	browser: s => new BrowserTool(s),
 	vault: () => new VaultTool(),
+	owner_memory: () => new OwnerMemoryTool(),
+	proactivity_watch: () => new ProactivityWatchTool(),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	grind: s => new GrindTool(s),

@@ -18,7 +18,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
+import { TrustGate } from "../security/trust-gate";
 import { stopAllContinuousEyeSessions } from "../tools/continuous-eye";
+import { ToolFailureCircuitBreaker, TurnFenceManager, type TurnLease } from "./turn-fence";
 import type {
 	AssistantMessage,
 	Context,
@@ -1106,6 +1108,10 @@ export class AgentSession {
 	#lastSuccessfulYieldToolCallId: string | undefined = undefined;
 	#unexpectedStopRetryCount = 0;
 	#promptGeneration = 0;
+	#turnFence = new TurnFenceManager();
+	#activeTurnLease: TurnLease | undefined = undefined;
+	#toolCircuitBreaker = new ToolFailureCircuitBreaker();
+	readonly trustGate = new TrustGate();
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
@@ -2000,6 +2006,18 @@ export class AgentSession {
 			}
 		}
 		if (event.type === "tool_execution_end") {
+			// 5-strike consecutive tool failure circuit breaker (Nod-inspired)
+			const errorText = event.isError
+				? typeof event.result === "string"
+					? event.result
+					: JSON.stringify(event.result ?? "tool error")
+				: undefined;
+			if (this.#toolCircuitBreaker.record([{ name: event.toolName, error: errorText }])) {
+				const tripError = this.#toolCircuitBreaker.getTripError();
+				logger.warn("Tool failure circuit breaker tripped", { toolName: event.toolName, tripError });
+				this.agent.abort();
+			}
+
 			if (event.toolName === "goal") {
 				await this.#goalRuntime.onGoalToolCompleted();
 			} else {
@@ -4976,6 +4994,8 @@ export class AgentSession {
 	): Promise<void> {
 		this.#beginInFlight();
 		const generation = this.#promptGeneration;
+		this.#toolCircuitBreaker.reset();
+		this.#activeTurnLease = this.#turnFence.acquire(this.sessionId, `turn-${generation}-${Date.now()}`);
 		try {
 			// Flush any pending bash messages before the new prompt
 			this.#flushPendingBashMessages();
@@ -5799,6 +5819,8 @@ export class AgentSession {
 	async abort(options?: { goalReason?: "interrupted" | "internal" }): Promise<void> {
 		this.abortRetry();
 		this.#promptGeneration++;
+		this.#turnFence.revoke(this.sessionId);
+		this.#activeTurnLease = undefined;
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.abortCompaction();
 		this.abortHandoff();
