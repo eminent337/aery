@@ -1,0 +1,255 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	buildGmailOAuthUrl,
+	decodeBase64Url,
+	encodeBase64Url,
+	encodeMimeMessage,
+	GmailClient,
+	GmailCredentialStore,
+} from "../src/connectors/gmail";
+import { ProactivityDispatcher } from "../src/cron/proactivity-dispatcher";
+import { ProactivityObserver } from "../src/cron/proactivity-observer";
+import { createCronScheduler } from "../src/cron/scheduler";
+import type { CronJobStore } from "../src/cron/types";
+import { handleGmailCommand } from "../src/slash-commands/helpers/nod-commands";
+import { GmailTool } from "../src/tools/gmail";
+import type { ToolSession } from "../src/sdk";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe("Gmail connector, tool, and runtime wiring", () => {
+	test("encodes RFC 2822 MIME messages and decodes base64url cleanly", () => {
+		const encoded = encodeMimeMessage({
+			to: "alice@example.com",
+			cc: "bob@example.com",
+			subject: "Hello\r\nInjected: nope",
+			body: "Body line 1\nBody line 2",
+		});
+		const decoded = decodeBase64Url(encoded);
+		expect(decoded).toContain("To: alice@example.com");
+		expect(decoded).toContain("Cc: bob@example.com");
+		expect(decoded).toContain("Subject: Hello Injected: nope");
+		expect(decoded).toContain("Body line 1\nBody line 2");
+	});
+
+	test("builds Google OAuth URL with Gmail scopes and offline access", () => {
+		const url = buildGmailOAuthUrl({ clientId: "client-123.apps.googleusercontent.com", state: "xyz" });
+		expect(url).toContain("accounts.google.com/o/oauth2/v2/auth");
+		expect(url).toContain("client_id=client-123.apps.googleusercontent.com");
+		expect(url).toContain("access_type=offline");
+		expect(url).toContain("gmail.readonly");
+		expect(url).toContain("state=xyz");
+	});
+
+	test("GmailClient auto-refreshes expired token and supports profile, search, read, draft, send, label", async () => {
+		const dir = makeTempDir("aery-gmail-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+		store.save({
+			clientId: "cid",
+			clientSecret: "csec",
+			refreshToken: "rtok",
+			accessToken: "expired-tok",
+			expiresAt: Date.now() - 10_000,
+		});
+
+		const calls: Array<{ url: string; method: string }> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			calls.push({ url, method });
+
+			if (url.includes("oauth2.googleapis.com/token")) {
+				return new Response(JSON.stringify({ access_token: "fresh-tok", expires_in: 3600 }), { status: 200 });
+			}
+			const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization;
+			expect(authHeader).toBe("Bearer fresh-tok");
+
+			if (url.endsWith("/profile")) {
+				return new Response(
+					JSON.stringify({ emailAddress: "user@gmail.com", messagesTotal: 42, threadsTotal: 15 }),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("/messages?q=is%3Aunread")) {
+				return new Response(JSON.stringify({ messages: [{ id: "m1", threadId: "t1" }] }), { status: 200 });
+			}
+			if (url.includes("/messages/m1?format=metadata")) {
+				return new Response(
+					JSON.stringify({
+						id: "m1",
+						threadId: "t1",
+						snippet: "Please review",
+						labelIds: ["INBOX", "UNREAD"],
+						payload: {
+							headers: [
+								{ name: "From", value: "boss@example.com" },
+								{ name: "To", value: "user@gmail.com" },
+								{ name: "Subject", value: "Quarterly Review" },
+								{ name: "Date", value: "Mon, 30 Nov 2026 10:00:00 +0000" },
+							],
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.includes("/messages/m1?format=full")) {
+				return new Response(
+					JSON.stringify({
+						id: "m1",
+						threadId: "t1",
+						snippet: "Please review",
+						labelIds: ["INBOX"],
+						payload: {
+							headers: [
+								{ name: "From", value: "boss@example.com" },
+								{ name: "Subject", value: "Quarterly Review" },
+							],
+							parts: [
+								{ mimeType: "text/plain", body: { data: encodeBase64Url("Hello from Gmail body!") } },
+								{ mimeType: "application/pdf", filename: "report.pdf", body: {} },
+							],
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/drafts") && method === "POST") {
+				return new Response(JSON.stringify({ id: "d1", message: { id: "dm1" } }), { status: 200 });
+			}
+			if (url.endsWith("/messages/send") && method === "POST") {
+				return new Response(JSON.stringify({ id: "s1", threadId: "t9" }), { status: 200 });
+			}
+			if (url.endsWith("/messages/m1/modify") && method === "POST") {
+				return new Response(JSON.stringify({ id: "m1", labelIds: ["INBOX", "STARRED"] }), { status: 200 });
+			}
+			return new Response("Not Found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		const client = new GmailClient(store, mockFetch);
+		const profile = await client.getProfile();
+		expect(profile.emailAddress).toBe("user@gmail.com");
+		expect(store.load()?.accessToken).toBe("fresh-tok");
+
+		const msgs = await client.searchMessages({ query: "is:unread", maxResults: 5 });
+		expect(msgs).toHaveLength(1);
+		expect(msgs[0].subject).toBe("Quarterly Review");
+
+		const full = await client.readMessage("m1");
+		expect(full.body).toBe("Hello from Gmail body!");
+		expect(full.attachments).toEqual(["report.pdf"]);
+
+		const draft = await client.createDraft({ to: "boss@example.com", subject: "Re: Q4", body: "Draft text" });
+		expect(draft.id).toBe("d1");
+
+		const sent = await client.sendMessage({ to: "boss@example.com", subject: "Re: Q4", body: "Sent text" });
+		expect(sent.id).toBe("s1");
+
+		const labeled = await client.modifyLabels("m1", { addLabelIds: ["STARRED"] });
+		expect(labeled.labelIds).toContain("STARRED");
+		expect(calls.some(c => c.url.includes("oauth2.googleapis.com/token"))).toBe(true);
+	});
+
+	test("/gmail command handles auth-url, connect, status, and disconnect", async () => {
+		const dir = makeTempDir("aery-gmail-cmd-");
+		const authPath = path.join(dir, "gmail-auth.json");
+
+		const initialStatus = await handleGmailCommand("status", authPath);
+		expect(initialStatus).toContain("Gmail is not connected");
+
+		const authUrl = await handleGmailCommand("auth-url my-client-id", authPath);
+		expect(authUrl).toContain("client_id=my-client-id");
+
+		const connected = await handleGmailCommand("connect ya29.sample-token", authPath);
+		expect(connected).toContain("Saved Gmail access token");
+		expect(fs.existsSync(authPath)).toBe(true);
+
+		const disconnected = await handleGmailCommand("disconnect", authPath);
+		expect(disconnected).toContain("Disconnected Gmail");
+		expect(fs.existsSync(authPath)).toBe(false);
+	});
+
+	test("GmailTool blocks outbound send via TrustGate without confirmation", async () => {
+		const tool = new GmailTool({ cwd: process.cwd() } as ToolSession);
+		await expect(
+			tool.execute("tc-1", {
+				action: "send",
+				to: "external@example.com",
+				subject: "Test",
+				body: "Body",
+			}),
+		).rejects.toThrow(/TrustGate/);
+	});
+
+	test("CronScheduler.executeWatches polls ProactivityObserver and alerts only on changes", async () => {
+		const dir = makeTempDir("aery-cron-watch-");
+		const observer = new ProactivityObserver(path.join(dir, "proactivity.db"));
+		observer.registerSource("status-page", "Status Page", "https://status.example.com");
+
+		const alerts: string[] = [];
+		const dispatcher = new ProactivityDispatcher(observer, [
+			{
+				name: "test-sink",
+				send: msg => {
+					alerts.push(msg);
+				},
+			},
+		]);
+
+		let currentContent = "All systems operational";
+		const emptyStore = {
+			findDue: async () => [],
+		} as unknown as CronJobStore;
+
+		const scheduler = createCronScheduler(
+			{
+				store: emptyStore,
+				now: () => Date.now(),
+				emit: () => {},
+				executeSession: async () => {},
+			},
+			{
+				proactivity: {
+					observer,
+					dispatcher,
+					fetchSnapshot: async () => currentContent,
+				},
+			},
+		);
+
+		// Baseline poll: silent
+		const first = await scheduler.executeWatches();
+		expect(first.checked).toBe(1);
+		expect(first.notified).toBe(0);
+		expect(alerts).toHaveLength(0);
+
+		// Unchanged poll: silent
+		const second = await scheduler.executeWatches();
+		expect(second.notified).toBe(0);
+		expect(alerts).toHaveLength(0);
+
+		// Changed poll: fires alert
+		currentContent = "Degraded performance on API";
+		const third = await scheduler.executeWatches();
+		expect(third.notified).toBe(1);
+		expect(alerts).toHaveLength(1);
+		expect(alerts[0]).toContain("Degraded performance on API");
+
+		observer.close();
+	});
+});

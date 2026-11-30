@@ -1,0 +1,419 @@
+/**
+ * Gmail REST API v1 Connector.
+ *
+ * Provides authenticated read, search, draft, send, and label operations against
+ * `https://gmail.googleapis.com/gmail/v1/users/me` with OAuth 2.0 token refresh
+ * and secure local credential persistence (0600 permissions).
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+export const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
+export const GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+export const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
+export const DEFAULT_GMAIL_SCOPES = [
+	"https://www.googleapis.com/auth/gmail.readonly",
+	"https://www.googleapis.com/auth/gmail.send",
+	"https://www.googleapis.com/auth/gmail.modify",
+];
+
+export interface GmailCredentials {
+	accessToken?: string;
+	refreshToken?: string;
+	clientId?: string;
+	clientSecret?: string;
+	expiresAt?: number;
+	email?: string;
+}
+
+export interface GmailMessageSummary {
+	id: string;
+	threadId: string;
+	from: string;
+	to: string;
+	subject: string;
+	date: string;
+	snippet: string;
+	labelIds: string[];
+}
+
+export interface GmailFullMessage extends GmailMessageSummary {
+	body: string;
+	attachments: string[];
+}
+
+export interface GmailComposeInput {
+	to: string;
+	subject: string;
+	body: string;
+	cc?: string;
+	bcc?: string;
+	inReplyTo?: string;
+	threadId?: string;
+}
+
+export function encodeBase64Url(input: string): string {
+	return Buffer.from(input, "utf8")
+		.toString("base64")
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/g, "");
+}
+
+export function decodeBase64Url(input: string): string {
+	const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+	const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+	return Buffer.from(normalized + pad, "base64").toString("utf8");
+}
+
+function sanitizeHeaderValue(value: string): string {
+	return value.replace(/[\r\n]+/g, " ").trim();
+}
+
+export function encodeMimeMessage(input: GmailComposeInput): string {
+	const headers = [
+		`To: ${sanitizeHeaderValue(input.to)}`,
+		input.cc ? `Cc: ${sanitizeHeaderValue(input.cc)}` : undefined,
+		input.bcc ? `Bcc: ${sanitizeHeaderValue(input.bcc)}` : undefined,
+		`Subject: ${sanitizeHeaderValue(input.subject)}`,
+		input.inReplyTo ? `In-Reply-To: ${sanitizeHeaderValue(input.inReplyTo)}` : undefined,
+		"MIME-Version: 1.0",
+		'Content-Type: text/plain; charset="UTF-8"',
+	].filter((h): h is string => Boolean(h));
+
+	return encodeBase64Url(`${headers.join("\r\n")}\r\n\r\n${input.body}`);
+}
+
+export function buildGmailOAuthUrl(options: {
+	clientId: string;
+	redirectUri?: string;
+	scopes?: string[];
+	state?: string;
+}): string {
+	const params = new URLSearchParams({
+		client_id: options.clientId,
+		redirect_uri: options.redirectUri ?? "http://localhost:8765/oauth2callback",
+		response_type: "code",
+		access_type: "offline",
+		prompt: "consent",
+		scope: (options.scopes ?? DEFAULT_GMAIL_SCOPES).join(" "),
+	});
+	if (options.state) params.set("state", options.state);
+	return `${GOOGLE_OAUTH_AUTH_URL}?${params.toString()}`;
+}
+
+export async function exchangeGmailOAuthCode(
+	options: {
+		clientId: string;
+		clientSecret: string;
+		code: string;
+		redirectUri?: string;
+	},
+	fetchImpl: typeof fetch = fetch,
+): Promise<GmailCredentials> {
+	const body = new URLSearchParams({
+		code: options.code,
+		client_id: options.clientId,
+		client_secret: options.clientSecret,
+		redirect_uri: options.redirectUri ?? "http://localhost:8765/oauth2callback",
+		grant_type: "authorization_code",
+	});
+	const res = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+		method: "POST",
+		headers: { "Content-Type": "application/x-www-form-urlencoded" },
+		body: body.toString(),
+	});
+	if (!res.ok) {
+		throw new Error(`Gmail OAuth code exchange failed (${res.status}): ${await res.text()}`);
+	}
+	const data = (await res.json()) as {
+		access_token: string;
+		refresh_token?: string;
+		expires_in?: number;
+	};
+	return {
+		clientId: options.clientId,
+		clientSecret: options.clientSecret,
+		accessToken: data.access_token,
+		refreshToken: data.refresh_token,
+		expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : undefined,
+	};
+}
+
+export class GmailCredentialStore {
+	readonly #filePath: string;
+
+	constructor(filePath: string) {
+		this.#filePath = filePath;
+	}
+
+	get path(): string {
+		return this.#filePath;
+	}
+
+	load(): GmailCredentials | null {
+		// Environment variables take precedence for headless/CI usage.
+		if (process.env.AERY_GMAIL_ACCESS_TOKEN || process.env.AERY_GMAIL_REFRESH_TOKEN) {
+			return {
+				accessToken: process.env.AERY_GMAIL_ACCESS_TOKEN,
+				refreshToken: process.env.AERY_GMAIL_REFRESH_TOKEN,
+				clientId: process.env.AERY_GMAIL_CLIENT_ID,
+				clientSecret: process.env.AERY_GMAIL_CLIENT_SECRET,
+			};
+		}
+		if (!fs.existsSync(this.#filePath)) return null;
+		try {
+			return JSON.parse(fs.readFileSync(this.#filePath, "utf8")) as GmailCredentials;
+		} catch {
+			return null;
+		}
+	}
+
+	save(creds: GmailCredentials): void {
+		fs.mkdirSync(path.dirname(this.#filePath), { recursive: true });
+		fs.writeFileSync(this.#filePath, JSON.stringify(creds, null, 2), { mode: 0o600 });
+	}
+
+	clear(): boolean {
+		if (!fs.existsSync(this.#filePath)) return false;
+		fs.unlinkSync(this.#filePath);
+		return true;
+	}
+}
+
+interface RawGmailHeader {
+	name?: string;
+	value?: string;
+}
+
+interface RawGmailPart {
+	mimeType?: string;
+	filename?: string;
+	body?: { data?: string };
+	parts?: RawGmailPart[];
+}
+
+interface RawGmailMessage {
+	id: string;
+	threadId: string;
+	snippet?: string;
+	labelIds?: string[];
+	payload?: {
+		headers?: RawGmailHeader[];
+		mimeType?: string;
+		body?: { data?: string };
+		parts?: RawGmailPart[];
+	};
+}
+
+function getHeader(headers: RawGmailHeader[] | undefined, name: string): string {
+	if (!headers) return "";
+	const lower = name.toLowerCase();
+	return headers.find(h => h.name?.toLowerCase() === lower)?.value ?? "";
+}
+
+function extractBodyAndAttachments(payload: RawGmailMessage["payload"]): { body: string; attachments: string[] } {
+	const attachments: string[] = [];
+	let plainText = "";
+	let htmlText = "";
+
+	const walk = (part: RawGmailPart | undefined): void => {
+		if (!part) return;
+		if (part.filename) {
+			attachments.push(part.filename);
+		}
+		if (part.body?.data) {
+			const decoded = decodeBase64Url(part.body.data);
+			if (part.mimeType === "text/plain" && !plainText) {
+				plainText = decoded;
+			} else if (part.mimeType === "text/html" && !htmlText) {
+				htmlText = decoded;
+			} else if (!part.mimeType && !plainText) {
+				plainText = decoded;
+			}
+		}
+		if (Array.isArray(part.parts)) {
+			for (const child of part.parts) walk(child);
+		}
+	};
+
+	walk(payload);
+	const body =
+		plainText ||
+		htmlText
+			.replace(/<style[\s\S]*?<\/style>/gi, " ")
+			.replace(/<script[\s\S]*?<\/script>/gi, " ")
+			.replace(/<[^>]+>/g, " ")
+			.replace(/\s+/g, " ")
+			.trim();
+	return { body, attachments };
+}
+
+export class GmailClient {
+	readonly #store: GmailCredentialStore;
+	readonly #fetch: typeof fetch;
+
+	constructor(store: GmailCredentialStore, fetchImpl: typeof fetch = fetch) {
+		this.#store = store;
+		this.#fetch = fetchImpl;
+	}
+
+	async #getValidAccessToken(): Promise<string> {
+		const creds = this.#store.load();
+		if (!creds) {
+			throw new Error(
+				"Gmail is not connected. Run /gmail status for setup steps, or /gmail connect <access_token>.",
+			);
+		}
+		const stillValid = creds.accessToken && (!creds.expiresAt || creds.expiresAt > Date.now() + 60_000);
+		if (stillValid && creds.accessToken) {
+			return creds.accessToken;
+		}
+		if (creds.refreshToken && creds.clientId && creds.clientSecret) {
+			const body = new URLSearchParams({
+				client_id: creds.clientId,
+				client_secret: creds.clientSecret,
+				refresh_token: creds.refreshToken,
+				grant_type: "refresh_token",
+			});
+			const res = await this.#fetch(GOOGLE_OAUTH_TOKEN_URL, {
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: body.toString(),
+			});
+			if (!res.ok) {
+				throw new Error(`Gmail token refresh failed (${res.status}): ${await res.text()}`);
+			}
+			const data = (await res.json()) as { access_token: string; expires_in?: number };
+			const updated: GmailCredentials = {
+				...creds,
+				accessToken: data.access_token,
+				expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+			};
+			if (!process.env.AERY_GMAIL_ACCESS_TOKEN && !process.env.AERY_GMAIL_REFRESH_TOKEN) {
+				this.#store.save(updated);
+			}
+			return data.access_token;
+		}
+		if (creds.accessToken) return creds.accessToken;
+		throw new Error("Gmail credentials lack both a valid access token and OAuth refresh token.");
+	}
+
+	async #request<T>(endpoint: string, init?: RequestInit): Promise<T> {
+		const token = await this.#getValidAccessToken();
+		const res = await this.#fetch(`${GMAIL_API_BASE}${endpoint}`, {
+			...init,
+			headers: {
+				Authorization: `Bearer ${token}`,
+				"Content-Type": "application/json",
+				...(init?.headers ?? {}),
+			},
+		});
+		if (!res.ok) {
+			throw new Error(`Gmail API error (${res.status}): ${await res.text()}`);
+		}
+		return (await res.json()) as T;
+	}
+
+	async getProfile(): Promise<{ emailAddress: string; messagesTotal: number; threadsTotal: number }> {
+		return this.#request("/profile");
+	}
+
+	async listLabels(): Promise<Array<{ id: string; name: string; type?: string }>> {
+		const data = await this.#request<{ labels?: Array<{ id: string; name: string; type?: string }> }>("/labels");
+		return data.labels ?? [];
+	}
+
+	async searchMessages(options?: {
+		query?: string;
+		maxResults?: number;
+		labelIds?: string[];
+	}): Promise<GmailMessageSummary[]> {
+		const params = new URLSearchParams();
+		if (options?.query) params.set("q", options.query);
+		params.set("maxResults", String(Math.min(Math.max(options?.maxResults ?? 10, 1), 50)));
+		if (options?.labelIds) {
+			for (const id of options.labelIds) params.append("labelIds", id);
+		}
+		const listed = await this.#request<{ messages?: Array<{ id: string; threadId: string }> }>(
+			`/messages?${params.toString()}`,
+		);
+		const ids = listed.messages ?? [];
+		const summaries: GmailMessageSummary[] = [];
+		for (const item of ids) {
+			const msg = await this.#request<RawGmailMessage>(
+				`/messages/${encodeURIComponent(item.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
+			);
+			summaries.push({
+				id: msg.id,
+				threadId: msg.threadId,
+				from: getHeader(msg.payload?.headers, "From"),
+				to: getHeader(msg.payload?.headers, "To"),
+				subject: getHeader(msg.payload?.headers, "Subject"),
+				date: getHeader(msg.payload?.headers, "Date"),
+				snippet: msg.snippet ?? "",
+				labelIds: msg.labelIds ?? [],
+			});
+		}
+		return summaries;
+	}
+
+	async readMessage(messageId: string): Promise<GmailFullMessage> {
+		const msg = await this.#request<RawGmailMessage>(`/messages/${encodeURIComponent(messageId)}?format=full`);
+		const { body, attachments } = extractBodyAndAttachments(msg.payload);
+		return {
+			id: msg.id,
+			threadId: msg.threadId,
+			from: getHeader(msg.payload?.headers, "From"),
+			to: getHeader(msg.payload?.headers, "To"),
+			subject: getHeader(msg.payload?.headers, "Subject"),
+			date: getHeader(msg.payload?.headers, "Date"),
+			snippet: msg.snippet ?? "",
+			labelIds: msg.labelIds ?? [],
+			body,
+			attachments,
+		};
+	}
+
+	async createDraft(input: GmailComposeInput): Promise<{ id: string; messageId: string }> {
+		const raw = encodeMimeMessage(input);
+		const data = await this.#request<{ id: string; message?: { id: string } }>("/drafts", {
+			method: "POST",
+			body: JSON.stringify({
+				message: {
+					raw,
+					...(input.threadId ? { threadId: input.threadId } : {}),
+				},
+			}),
+		});
+		return { id: data.id, messageId: data.message?.id ?? "" };
+	}
+
+	async sendMessage(input: GmailComposeInput): Promise<{ id: string; threadId: string }> {
+		const raw = encodeMimeMessage(input);
+		return this.#request<{ id: string; threadId: string }>("/messages/send", {
+			method: "POST",
+			body: JSON.stringify({
+				raw,
+				...(input.threadId ? { threadId: input.threadId } : {}),
+			}),
+		});
+	}
+
+	async modifyLabels(
+		messageId: string,
+		options: { addLabelIds?: string[]; removeLabelIds?: string[] },
+	): Promise<{ id: string; labelIds: string[] }> {
+		return this.#request<{ id: string; labelIds: string[] }>(
+			`/messages/${encodeURIComponent(messageId)}/modify`,
+			{
+				method: "POST",
+				body: JSON.stringify({
+					addLabelIds: options.addLabelIds ?? [],
+					removeLabelIds: options.removeLabelIds ?? [],
+				}),
+			},
+		);
+	}
+}

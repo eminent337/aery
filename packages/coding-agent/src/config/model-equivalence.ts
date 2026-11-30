@@ -515,6 +515,15 @@ function getClaudeFamilyAliasOfficial(candidate: string, officialIds: Set<string
 			continue;
 		}
 
+		if (hasMarker !== bestHasMarker) {
+			if (!hasMarker) {
+				best = officialId;
+				bestVersion = version;
+				bestHasDate = hasDate;
+				bestHasMarker = hasMarker;
+			}
+			continue;
+		}
 		const versionDiff = compareVersionSegments(version, bestVersion);
 		if (versionDiff !== 0) {
 			if (versionDiff > 0) {
@@ -530,14 +539,6 @@ function getClaudeFamilyAliasOfficial(candidate: string, officialIds: Set<string
 				best = officialId;
 				bestVersion = version;
 				bestHasDate = hasDate;
-				bestHasMarker = hasMarker;
-			}
-			continue;
-		}
-		if (hasMarker !== bestHasMarker) {
-			if (!hasMarker) {
-				best = officialId;
-				bestVersion = version;
 				bestHasMarker = hasMarker;
 			}
 			continue;

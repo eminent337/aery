@@ -1,8 +1,11 @@
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@aryee337/aery-core";
-import { prompt, untilAborted } from "@aryee337/aery-utils";
+import { getAgentDir, prompt, untilAborted } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import browserDescription from "../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
+import { ZeroLlmVault } from "../security/vault";
+import { executeVaultBrowserSignIn } from "../security/vault-browser";
 import { enforceInlineByteCap } from "../session/streaming-output";
 import { truncateForPrompt } from "./approval";
 import { acquireBrowser, type BrowserHandle, type BrowserKind, type BrowserKindTag } from "./browser/registry";
@@ -33,7 +36,7 @@ const appSchema = z.object({
 });
 
 const browserSchema = z.object({
-	action: z.enum(["open", "close", "run"] as const).describe("operation"),
+	action: z.enum(["open", "close", "run", "vault_fill"] as const).describe("operation"),
 	name: z.string().describe("tab id (default 'main')").optional(),
 	url: z.string().describe("url to open").optional(),
 	app: appSchema.optional(),
@@ -53,6 +56,11 @@ const browserSchema = z.object({
 		.describe("auto-handle dialogs")
 		.optional(),
 	code: z.string().describe("js body to run in tab").optional(),
+	entry_id: z.string().describe("vault entry id for vault_fill").optional(),
+	username_selector: z.string().describe("optional CSS selector for username field").optional(),
+	password_selector: z.string().describe("optional CSS selector for password field").optional(),
+	totp_selector: z.string().describe("optional CSS selector for TOTP field").optional(),
+	submit_selector: z.string().describe("optional CSS selector for submit button").optional(),
 	timeout: z.number().default(30).describe("timeout in seconds (default 30, max 300)").optional(),
 	all: z.boolean().describe("close every tab").optional(),
 	kill: z.boolean().describe("also kill spawned-app browsers").optional(),
@@ -151,6 +159,9 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					return await this.#close(name, params, details, signal);
 				case "run":
 					result = await this.#run(name, params, details, timeoutMs, signal);
+					break;
+				case "vault_fill":
+					result = await this.#vaultFill(name, params, details, timeoutMs, signal);
 					break;
 				default:
 					throw new ToolError(`Unsupported action: ${(params as BrowserParams).action}`);
@@ -310,6 +321,97 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 				.done();
 		}
 		return toolResult(details).content(content).done();
+	}
+
+	async #vaultFill(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		if (!params.entry_id?.trim()) {
+			throw new ToolError("Missing required parameter 'entry_id' for action 'vault_fill'.");
+		}
+		const tab = getTab(name);
+		if (!tab) {
+			throw new ToolError(`No open browser tab named ${JSON.stringify(name)}. Open the login page first.`);
+		}
+		details.browser = tab.browser.kind.kind;
+		details.url = tab.info.url;
+
+		const vault = new ZeroLlmVault(path.join(getAgentDir(), "vault.db"));
+		try {
+			const signInResult = await executeVaultBrowserSignIn(
+				vault,
+				{
+					currentUrl: tab.info.url,
+					fillFields: async fields => {
+						const payloadJson = JSON.stringify(fields);
+						const fillCode = `
+const cfg = ${payloadJson};
+const fill = (selector, value) => {
+  if (!selector || typeof value !== "string") return false;
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  el.focus();
+  el.value = value;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return true;
+};
+const filledUsername = fill(cfg.usernameSelector, cfg.username);
+const filledPassword = fill(cfg.passwordSelector, cfg.password);
+const filledTotp = cfg.totpSelector && cfg.totpCode ? fill(cfg.totpSelector, cfg.totpCode) : false;
+let submitted = false;
+if (cfg.submitSelector) {
+  const btn = document.querySelector(cfg.submitSelector);
+  if (btn && typeof btn.click === "function") {
+    btn.click();
+    submitted = true;
+  }
+}
+return { filledUsername, filledPassword, filledTotp, submitted };
+`;
+						const { returnValue } = await runInTab(name, {
+							code: fillCode,
+							timeoutMs,
+							signal,
+							session: this.session,
+						});
+						const rv = (returnValue && typeof returnValue === "object" ? returnValue : {}) as Record<
+							string,
+							unknown
+						>;
+						return {
+							filledUsername: Boolean(rv.filledUsername),
+							filledPassword: Boolean(rv.filledPassword),
+							filledTotp: Boolean(rv.filledTotp),
+							submitted: Boolean(rv.submitted),
+						};
+					},
+				},
+				{
+					entryId: params.entry_id.trim(),
+					usernameSelector: params.username_selector,
+					passwordSelector: params.password_selector,
+					totpSelector: params.totp_selector,
+					submitSelector: params.submit_selector,
+				},
+			);
+
+			const summary = [
+				`Vault sign-in executed for "${signInResult.entry.label}" (${signInResult.entry.id}) on ${tab.info.url}`,
+				`Username filled: ${signInResult.filledUsername}`,
+				`Password filled: ${signInResult.filledPassword}`,
+				`TOTP filled: ${signInResult.filledTotp}`,
+				`Submitted: ${signInResult.submitted}`,
+			].join("\n");
+			details.result = summary;
+			return toolResult(details).text(summary).done();
+		} finally {
+			vault.close();
+		}
 	}
 }
 

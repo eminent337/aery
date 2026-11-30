@@ -4,11 +4,21 @@
  * Periodically checks for due jobs and executes them.
  */
 
+import * as path from "node:path";
 import { Database } from "bun:sqlite";
-import { getAgentDbPath } from "@aryee337/aery-utils";
+import { getAgentDbPath, getAgentDir } from "@aryee337/aery-utils";
+import { assertPublicUrl } from "../security/ssrf-guard.js";
 import type { AgentSession } from "../session/agent-session.js";
+import { ProactivityDispatcher } from "./proactivity-dispatcher.js";
+import { ProactivityObserver, type WatchedSource } from "./proactivity-observer.js";
 import { createCronJobStore } from "./store.js";
 import type { CronJob, CronJobStore, CronSchedulerHost } from "./types.js";
+
+export interface ProactivityPollConfig {
+	observer: ProactivityObserver;
+	dispatcher: ProactivityDispatcher;
+	fetchSnapshot: (source: WatchedSource) => Promise<string | null>;
+}
 
 /** Default check interval in milliseconds */
 const DEFAULT_CHECK_INTERVAL_MS = 30_000; // 30 seconds
@@ -18,12 +28,18 @@ export class CronScheduler {
 	#intervalMs: number;
 	#running: boolean;
 	#timerId: ReturnType<typeof setInterval> | null;
+	#proactivity: ProactivityPollConfig | null;
 
-	constructor(host: CronSchedulerHost, options?: { checkIntervalMs?: number }) {
+	constructor(host: CronSchedulerHost, options?: { checkIntervalMs?: number; proactivity?: ProactivityPollConfig }) {
 		this.#host = host;
 		this.#intervalMs = options?.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
 		this.#running = false;
 		this.#timerId = null;
+		this.#proactivity = options?.proactivity ?? null;
+	}
+
+	setProactivity(config: ProactivityPollConfig | null): void {
+		this.#proactivity = config;
 	}
 	get store(): CronJobStore {
 		return this.#host.store;
@@ -97,10 +113,34 @@ export class CronScheduler {
 			this.#host.emit({ type: "job_failed", job, error });
 		}
 	}
+	/**
+	 * Poll enabled proactivity watch sources and dispatch change-only alerts.
+	 */
+	async executeWatches(): Promise<{ checked: number; notified: number }> {
+		if (!this.#proactivity) return { checked: 0, notified: 0 };
+		const { observer, dispatcher, fetchSnapshot } = this.#proactivity;
+		const sources = observer.listSources().filter(s => s.enabled);
+		let checked = 0;
+		let notified = 0;
+		for (const source of sources) {
+			try {
+				const snapshot = await fetchSnapshot(source);
+				if (snapshot === null) continue;
+				const res = await dispatcher.checkAndNotify(source.id, snapshot);
+				checked += 1;
+				notified += res.notified;
+			} catch {
+				// Best-effort watch poll; never break other watches or cron jobs.
+			}
+		}
+		return { checked, notified };
+	}
+
 	async #tick(): Promise<void> {
 		if (!this.#running) return;
 		try {
 			await this.executeDue();
+			await this.executeWatches();
 		} catch {
 			// Ignore tick errors
 		}
@@ -109,7 +149,10 @@ export class CronScheduler {
 /**
  * Create a cron scheduler instance.
  */
-export function createCronScheduler(host: CronSchedulerHost, options?: { checkIntervalMs?: number }): CronScheduler {
+export function createCronScheduler(
+	host: CronSchedulerHost,
+	options?: { checkIntervalMs?: number; proactivity?: ProactivityPollConfig },
+): CronScheduler {
 	return new CronScheduler(host, options);
 }
 let globalCronSchedulerInstance: CronScheduler | undefined;
@@ -148,7 +191,35 @@ export function getGlobalCronScheduler(): CronScheduler {
 				});
 			},
 		};
-		globalCronSchedulerInstance = new CronScheduler(host);
+		const observer = new ProactivityObserver(path.join(getAgentDir(), "proactivity.db"));
+		const dispatcher = new ProactivityDispatcher(observer, [
+			{
+				name: "active-session-sink",
+				send: async message => {
+					const { AgentRegistry } = await import("../registry/agent-registry.js");
+					const registry = AgentRegistry.global();
+					for (const ref of registry.list()) {
+						if (ref.session) {
+							await ref.session.sendUserMessage(message, { deliverAs: "followUp" });
+							break;
+						}
+					}
+				},
+			},
+		]);
+		const proactivity: ProactivityPollConfig = {
+			observer,
+			dispatcher,
+			fetchSnapshot: async source => {
+				const target = source.description?.trim();
+				if (!target || !/^https?:\/\//i.test(target)) return null;
+				await assertPublicUrl(target);
+				const res = await fetch(target, { signal: AbortSignal.timeout(10_000) });
+				if (!res.ok) return null;
+				return (await res.text()).slice(0, 16_384);
+			},
+		};
+		globalCronSchedulerInstance = new CronScheduler(host, { proactivity });
 		globalCronSchedulerInstance.start();
 	}
 	return globalCronSchedulerInstance;

@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { getAgentDbPath, getAgentDir } from "@aryee337/aery-utils/dirs";
 import { ProactivityObserver } from "../../cron/proactivity-observer";
 import { buildRedactedBugReport, formatBugReportMarkdown } from "../../debug/bug-report";
+import { buildGmailOAuthUrl, GmailClient, GmailCredentialStore } from "../../connectors/gmail";
 import { TrustRulesStore } from "../../security/trust-rules-store";
 import { ZeroLlmVault } from "../../security/vault";
 import { UsageLedger } from "../../session/usage-ledger";
@@ -220,4 +221,71 @@ export function handleBugReportCommand(argsText: string, logDir = path.join(path
 	}
 	const report = buildRedactedBugReport({ recentLogLines, extraNotes: notes });
 	return formatBugReportMarkdown(report);
+}
+
+export async function handleGmailCommand(
+	argsText: string,
+	authFilePath = path.join(getAgentDir(), "gmail-auth.json"),
+): Promise<string> {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "status").toLowerCase();
+	const store = new GmailCredentialStore(authFilePath);
+
+	if (sub === "auth-url") {
+		const clientId = parts[1] || process.env.AERY_GMAIL_CLIENT_ID;
+		if (!clientId) {
+			return "Usage: /gmail auth-url <google_oauth_client_id> [redirect_uri]";
+		}
+		const redirectUri = parts[2];
+		return `Open this URL to authorize Gmail:\n${buildGmailOAuthUrl({ clientId, redirectUri })}`;
+	}
+
+	if (sub === "connect") {
+		const token = parts[1];
+		if (!token) {
+			return "Usage: /gmail connect <access_token> | /gmail connect-oauth <client_id> <client_secret> <refresh_token>";
+		}
+		store.save({ accessToken: token });
+		return `Saved Gmail access token to ${authFilePath} (0600). Run /gmail status to verify.`;
+	}
+
+	if (sub === "connect-oauth") {
+		const [, clientId, clientSecret, refreshToken] = parts;
+		if (!clientId || !clientSecret || !refreshToken) {
+			return "Usage: /gmail connect-oauth <client_id> <client_secret> <refresh_token>";
+		}
+		store.save({ clientId, clientSecret, refreshToken });
+		return `Saved Gmail OAuth refresh credentials to ${authFilePath} (0600). Run /gmail status to verify.`;
+	}
+
+	if (sub === "disconnect") {
+		const removed = store.clear();
+		return removed ? "Disconnected Gmail and removed stored credentials." : "No stored Gmail credentials found.";
+	}
+
+	if (sub === "inbox" || sub === "search") {
+		const query = parts.slice(1).join(" ") || "in:inbox";
+		const client = new GmailClient(store);
+		const messages = await client.searchMessages({ query, maxResults: 10 });
+		if (messages.length === 0) return `No Gmail messages found for: ${query}`;
+		return messages.map(m => `- [${m.id}] ${m.from} | ${m.subject} (${m.date})`).join("\n");
+	}
+
+	const creds = store.load();
+	if (!creds) {
+		return [
+			"Gmail is not connected.",
+			"Options to connect:",
+			"1. /gmail connect <access_token> (quick bearer token)",
+			"2. /gmail auth-url <client_id> then /gmail connect-oauth <client_id> <client_secret> <refresh_token>",
+			"3. Set AERY_GMAIL_ACCESS_TOKEN or AERY_GMAIL_REFRESH_TOKEN + AERY_GMAIL_CLIENT_ID + AERY_GMAIL_CLIENT_SECRET",
+		].join("\n");
+	}
+	try {
+		const client = new GmailClient(store);
+		const profile = await client.getProfile();
+		return `Gmail connected: ${profile.emailAddress} (${profile.messagesTotal} messages, ${profile.threadsTotal} threads)`;
+	} catch (err) {
+		return `Gmail credentials found, but verification failed: ${err instanceof Error ? err.message : String(err)}`;
+	}
 }

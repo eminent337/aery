@@ -258,6 +258,8 @@ import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
+import { ProviderFallbackRouter } from "../config/provider-fallback";
+import { UsageLedger } from "./usage-ledger";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AuthStorage } from "./auth-storage";
 import type { ClientBridge, ClientBridgePermissionOption, ClientBridgePermissionOutcome } from "./client-bridge";
@@ -1118,6 +1120,8 @@ export class AgentSession {
 	readonly trustGate = new TrustGate({
 		rules: new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules(),
 	});
+	readonly usageLedger = new UsageLedger(path.join(getAgentDir(), "usage-ledger.db"));
+	#providerFallbackRouter: ProviderFallbackRouter | undefined = undefined;
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
@@ -2360,6 +2364,24 @@ export class AgentSession {
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				return;
+			}
+
+			// Record token and USD spend into the persistent monthly usage ledger.
+			if (msg.usage) {
+				try {
+					this.usageLedger.record({
+						provider: msg.provider,
+						modelId: msg.model,
+						inputTokens: msg.usage.input ?? 0,
+						outputTokens: msg.usage.output ?? 0,
+						cacheReadTokens: msg.usage.cacheRead ?? 0,
+						costUsd: msg.usage.cost?.total ?? 0,
+						sessionId: this.sessionId,
+						timestamp: msg.timestamp,
+					});
+				} catch {
+					// Best-effort ledger write; never disrupt session completion.
+				}
 			}
 
 			// Invalidate GitHub Copilot credentials on auth failure so stale tokens
@@ -5019,6 +5041,9 @@ export class AgentSession {
 			this.#unexpectedStopRetryCount = 0;
 
 			await this.#maybeRestoreRetryFallbackPrimary();
+
+			// Enforce monthly API spending cap if configured via /budget set <usd>
+			this.usageLedger.assertWithinMonthlyBudget();
 
 			// Validate model
 			if (!this.model) {
@@ -9336,6 +9361,39 @@ export class AgentSession {
 		return false;
 	}
 
+	async #tryCrossProviderFallback(retryAfterMs?: number): Promise<boolean> {
+		const current = this.model;
+		if (!current) return false;
+		if (!this.#providerFallbackRouter) {
+			const available = this.#modelRegistry.getAvailable();
+			const candidates = available.map(m => ({
+				provider: m.provider,
+				modelId: m.id,
+				tier: (/flash|mini|haiku|small|lite/i.test(m.id) ? "fast" : "pro") as "fast" | "pro",
+			}));
+			this.#providerFallbackRouter = new ProviderFallbackRouter(candidates);
+		}
+		this.#providerFallbackRouter.markRateLimited(current.provider, current.id, retryAfterMs ?? 60_000);
+		const preferredTier = /flash|mini|haiku|small|lite/i.test(current.id) ? "fast" : "pro";
+		const selected = this.#providerFallbackRouter.select(preferredTier);
+		if (!selected || (selected.provider === current.provider && selected.modelId === current.id)) {
+			return false;
+		}
+		const fallbackModel = this.#modelRegistry.find(selected.provider, selected.modelId);
+		if (!fallbackModel) return false;
+		const apiKey = await this.#modelRegistry.getApiKey(fallbackModel, this.sessionId);
+		if (!apiKey) return false;
+		this.#setModelWithProviderSessionReset(fallbackModel);
+		this.sessionManager.appendModelChange(`${fallbackModel.provider}/${fallbackModel.id}`, "temporary");
+		await this.#emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: `${current.provider}/${current.id}`,
+			to: `${fallbackModel.provider}/${fallbackModel.id}`,
+			role: "cross-provider",
+		});
+		return true;
+	}
+
 	async #maybeRestoreRetryFallbackPrimary(): Promise<void> {
 		if (!this.#activeRetryFallback) return;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return;
@@ -9489,6 +9547,9 @@ export class AgentSession {
 		if (!switchedCredential && currentSelector) {
 			this.#noteRetryFallbackCooldown(currentSelector, parsedRetryAfterMs, errorMessage);
 			switchedModel = await this.#tryRetryModelFallback(currentSelector);
+			if (!switchedModel && this.model) {
+				switchedModel = await this.#tryCrossProviderFallback(parsedRetryAfterMs);
+			}
 			if (switchedModel) {
 				delayMs = 0;
 			} else if (parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {

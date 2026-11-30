@@ -32,6 +32,7 @@ import {
 	handleAccountCommand,
 	handleBudgetCommand,
 	handleBugReportCommand,
+	handleGmailCommand,
 	handleTrustCommand,
 	handleVaultCommand,
 	handleWatchCommand,
@@ -1340,6 +1341,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			runtime.ctx.editor.setText("");
 			const args = command.text.replace(/^\/bugreport\s*/i, "");
 			runtime.ctx.showStatus(handleBugReportCommand(args));
+		},
+	},
+	{
+		name: "gmail",
+		description: "Connect and query Gmail (status, auth-url, connect, connect-oauth, inbox, disconnect)",
+		inlineHint: "<status|auth-url|connect|connect-oauth|inbox|disconnect>",
+		allowArgs: true,
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/gmail\s*/i, "");
+			runtime.ctx.showStatus(await handleGmailCommand(args));
 		},
 	},
 	{

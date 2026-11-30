@@ -56,6 +56,7 @@ import { BestOfNTool } from "./best-of-n";
 import { BrowserTool } from "./browser";
 import { OwnerMemoryTool } from "./owner-memory";
 import { PersonalAppsTool } from "./personal-apps";
+import { GmailTool } from "./gmail";
 import { ProactivityWatchTool } from "./proactivity-watch";
 import { ProcedureSkillsTool } from "./procedure-skills";
 import { VaultTool } from "./vault";
@@ -702,6 +703,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	proactivity_watch: () => new ProactivityWatchTool(),
 	procedure_skills: () => new ProcedureSkillsTool(),
 	personal_apps: () => new PersonalAppsTool(),
+	gmail: s => new GmailTool(s),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	grind: s => new GrindTool(s),
