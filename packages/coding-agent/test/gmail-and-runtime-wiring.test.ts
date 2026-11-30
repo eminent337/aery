@@ -481,12 +481,33 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(lines.join("\n")).toContain("Security, Vault & Integrations");
 		expect(hub.isPromptActive()).toBe(false);
 
-		// Press Enter on the first item (gmail_imap) to open inline prompt
+		// Press Enter on the first item (gmail_imap) to open Step 1 of 2 (Gmail Address)
 		hub.handleInput("\r");
 		expect(hub.isPromptActive()).toBe(true);
+		const step1 = hub.render(120).join("\n");
+		expect(step1).toContain("Step 1 of 2");
+		expect(step1).toContain("Gmail Address");
 
-		// Press Escape to return to menu
-		hub.handleInput("\x1b");
+		// Type email and press Enter -> advances to Step 2 of 2 (masked App Password)
+		for (const ch of "alice@gmail.com") hub.handleInput(ch);
+		hub.handleInput("\r");
+		const step2 = hub.render(120).join("\n");
+		expect(step2).toContain("Step 2 of 2");
+		expect(step2).toContain("alice@gmail.com");
+		expect(step2).toContain("(masked)");
+
+		// Type App Password -> verify it is masked with bullets on screen, not plaintext
+		for (const ch of "abcd efgh ijkl mnop") hub.handleInput(ch);
+		const maskedScreen = hub.render(120).join("\n");
+		expect(maskedScreen).toContain("••••••••");
+		expect(maskedScreen).not.toContain("abcd efgh ijkl mnop");
+
+		// Press Enter to complete wizard and persist credentials
+		hub.handleInput("\r");
+		await new Promise(r => setTimeout(r, 20));
 		expect(hub.isPromptActive()).toBe(false);
+		const saved = new GmailCredentialStore(path.join(dir, "gmail-auth.json")).load();
+		expect(saved?.imapEmail).toBe("alice@gmail.com");
+		expect(saved?.imapAppPassword).toBe("abcdefghijklmnop");
 	});
 });

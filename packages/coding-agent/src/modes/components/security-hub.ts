@@ -1,11 +1,12 @@
 /**
- * Unified Security & Integrations Hub tab for `/settings`.
+ * Enterprise Security, Vault & Integrations Panel for `/settings` (`🔐 Vault`).
  *
- * Mirrors `ConnectHub` and `PluginSettingsComponent` inside `SettingsSelectorComponent`,
- * giving users a single interactive TUI menu to configure Gmail (IMAP App Password /
- * OAuth), WhatsApp QR pairing, Zero-LLM Vault, Provider Accounts, TrustGate rules,
- * Proactivity Watches, Monthly Spending Caps, and Redacted Bug Reports without
- * needing to remember slash command syntax.
+ * Features:
+ * - Live status dashboard strip (Gmail, WhatsApp, Zero-LLM Vault, TrustGate, Budget).
+ * - Multi-step guided input wizards (Step 1 -> Step 2 -> ...) with completed-step
+ *   breadcrumbs so users never have to type space-separated arguments on one line.
+ * - Masked password / secret fields (`••••••••`) for App Passwords, OAuth Secrets,
+ *   Vault Passwords, and 2FA TOTP secrets.
  */
 
 import * as path from "node:path";
@@ -46,6 +47,7 @@ type HubActionId =
 	| "gmail_disconnect"
 	| "whatsapp_qr"
 	| "whatsapp_disconnect"
+	| "vault_quick_add"
 	| "vault_open"
 	| "vault_list"
 	| "accounts_list"
@@ -58,19 +60,92 @@ type HubActionId =
 	| "budget_report"
 	| "bugreport";
 
-interface PromptSpec {
-	title: string;
+export interface WizardStep {
+	key: string;
+	label: string;
 	hint: string;
-	onSubmit: (value: string) => Promise<string> | string;
+	masked?: boolean;
+	optional?: boolean;
+	defaultValue?: string;
+	validate?: (value: string) => string | null;
+}
+
+export interface WizardSpec {
+	title: string;
+	subtitle: string;
+	steps: WizardStep[];
+	onComplete: (values: Record<string, string>) => Promise<string> | string;
+}
+
+/**
+ * Masked wrapper around `@aryee337/aery-tui` Input that renders bullets (`•`)
+ * instead of raw characters when `masked` is true, while preserving full
+ * editing (backspace, paste, cursor) and returning the real secret on submit.
+ */
+class MaskedSecretInput extends Container {
+	readonly #masked: boolean;
+	readonly #inner: Input;
+	#secretValue = "";
+	onSubmit?: (value: string) => void;
+
+	constructor(masked: boolean, initialValue = "") {
+		super();
+		this.#masked = masked;
+		this.#inner = new Input();
+		if (initialValue) {
+			this.#secretValue = initialValue;
+			this.#inner.setValue(masked ? "•".repeat(initialValue.length) : initialValue);
+		}
+		this.#inner.onSubmit = raw => {
+			this.onSubmit?.(this.#masked ? this.#secretValue : raw);
+		};
+		this.addChild(this.#inner);
+	}
+
+	getValue(): string {
+		return this.#masked ? this.#secretValue : this.#inner.getValue();
+	}
+
+	handleInput(data: string): void {
+		if (!this.#masked) {
+			this.#inner.handleInput(data);
+			return;
+		}
+		if (data === "\r" || data === "\n") {
+			this.onSubmit?.(this.#secretValue);
+			return;
+		}
+		if (data === "\x7f" || data === "\b") {
+			this.#secretValue = this.#secretValue.slice(0, -1);
+			this.#inner.setValue("•".repeat(this.#secretValue.length));
+			return;
+		}
+		if (data === "\x15") {
+			// Ctrl+U clears line
+			this.#secretValue = "";
+			this.#inner.setValue("");
+			return;
+		}
+		// Ignore escape sequences / control chars; accept printable UTF-8 (including pastes)
+		if (!data.startsWith("\x1b")) {
+			const printable = data.replace(/[\x00-\x1f\x7f]/g, "");
+			if (printable.length > 0) {
+				this.#secretValue += printable;
+				this.#inner.setValue("•".repeat(this.#secretValue.length));
+			}
+		}
+	}
 }
 
 export class SecurityHubComponent extends Container {
 	#selectList!: SelectList;
-	#outputText: Text;
-	#activeInput: Input | null = null;
-	#activePrompt: PromptSpec | null = null;
-	#promptContainer: Container | null = null;
-	#statusMessage = "Select an item and press Enter. Press Esc to close.";
+	#activeInput: MaskedSecretInput | null = null;
+	#activeWizard: WizardSpec | null = null;
+	#wizardStepIndex = 0;
+	#wizardValues: Record<string, string> = {};
+	#wizardError = "";
+	#statusMessage = "Use Up/Down + Enter to configure. Press Tab to switch tabs, Esc to close.";
+	#statusTone: "dim" | "success" | "error" = "dim";
 	readonly #agentDir: string;
 
 	onClose?: () => void;
@@ -78,77 +153,97 @@ export class SecurityHubComponent extends Container {
 	constructor(agentDir = getAgentDir()) {
 		super();
 		this.#agentDir = agentDir;
-		this.#outputText = new Text("", 0, 0);
 		this.#rebuildMainView();
 	}
 
 	#getStatuses(): {
-		gmail: string;
-		whatsapp: string;
-		vault: string;
-		trust: string;
-		watches: string;
-		budget: string;
+		gmailConnected: boolean;
+		gmailLabel: string;
+		whatsappLinked: boolean;
+		whatsappLabel: string;
+		vaultLogins: number;
+		vaultCards: number;
+		trustCount: number;
+		watchCount: number;
+		budgetLabel: string;
 	} {
-		let gmail = "Not connected";
+		let gmailConnected = false;
+		let gmailLabel = "Not connected";
 		try {
 			const creds = new GmailCredentialStore(path.join(this.#agentDir, "gmail-auth.json")).load();
-			if (creds?.imapEmail) gmail = `IMAP (${creds.imapEmail})`;
-			else if (creds?.refreshToken || creds?.accessToken) gmail = "OAuth connected";
+			if (creds?.imapEmail) {
+				gmailConnected = true;
+				gmailLabel = `IMAP: ${creds.imapEmail}`;
+			} else if (creds?.refreshToken || creds?.accessToken) {
+				gmailConnected = true;
+				gmailLabel = "OAuth connected";
+			}
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		let whatsapp = "Not linked";
+		let whatsappLinked = false;
+		let whatsappLabel = "Not linked";
 		try {
 			const wa = getWhatsAppAuthStatus(path.join(this.#agentDir, "whatsapp-auth"));
-			if (wa.linked) whatsapp = "Linked";
+			if (wa.linked) {
+				whatsappLinked = true;
+				whatsappLabel = "Linked";
+			}
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		let vault = "0 logins, 0 cards";
+		let vaultLogins = 0;
+		let vaultCards = 0;
 		try {
 			const v = new ZeroLlmVault(path.join(this.#agentDir, "vault.db"));
 			const all = v.listMetadata();
 			v.close();
-			const logins = all.filter(e => e.kind === "login").length;
-			const cards = all.filter(e => e.kind === "card").length;
-			vault = `${logins} logins, ${cards} cards`;
+			vaultLogins = all.filter(e => e.kind === "login").length;
+			vaultCards = all.filter(e => e.kind === "card").length;
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		let trust = "0 standing rules";
+		let trustCount = 0;
 		try {
-			const rules = new TrustRulesStore(path.join(this.#agentDir, "trust-rules.json")).list();
-			trust = `${rules.length} standing rule(s)`;
+			trustCount = new TrustRulesStore(path.join(this.#agentDir, "trust-rules.json")).list().length;
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		let watches = "0 watched sources";
+		let watchCount = 0;
 		try {
 			const obs = new ProactivityObserver(path.join(this.#agentDir, "proactivity.db"));
-			const list = obs.listSources();
+			watchCount = obs.listSources().length;
 			obs.close();
-			watches = `${list.length} watch(es)`;
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		let budget = "$0.00 / No cap";
+		let budgetLabel = "$0.00 / No cap";
 		try {
 			const ledger = new UsageLedger(path.join(this.#agentDir, "usage-ledger.db"));
 			const summary = ledger.getMonthlySummary();
 			ledger.close();
 			const capStr = summary.monthlyLimitUsd !== null ? `$${summary.monthlyLimitUsd.toFixed(2)}` : "No cap";
-			budget = `$${summary.totalCostUsd.toFixed(2)} / ${capStr}`;
+			budgetLabel = `$${summary.totalCostUsd.toFixed(2)} / ${capStr}`;
 		} catch {
-			// Best effort status
+			// Best effort
 		}
 
-		return { gmail, whatsapp, vault, trust, watches, budget };
+		return {
+			gmailConnected,
+			gmailLabel,
+			whatsappLinked,
+			whatsappLabel,
+			vaultLogins,
+			vaultCards,
+			trustCount,
+			watchCount,
+			budgetLabel,
+		};
 	}
 
 	getMenuItems(): SelectItem[] {
@@ -156,88 +251,93 @@ export class SecurityHubComponent extends Container {
 		return [
 			{
 				value: "gmail_imap",
-				label: `Gmail (App Password IMAP/SMTP)  [${s.gmail}]`,
-				description: "Easiest permanent Gmail setup: enter email + 16-char Google App Password",
+				label: `Gmail (App Password Wizard)       [${s.gmailConnected ? "●" : "○"} ${s.gmailLabel}]`,
+				description: "Guided 2-step setup: enter email, then masked 16-char Google App Password",
 			},
 			{
 				value: "gmail_oauth",
 				label: "Gmail (OAuth Browser Login)",
-				description: "Auto-open Google OAuth in browser with localhost callback (client_id + client_secret)",
+				description: "Guided 2-step OAuth setup: Client ID -> masked Client Secret -> browser login",
 			},
 			{
 				value: "gmail_inbox",
-				label: "Gmail: Check Status & Recent Inbox",
-				description: "Verify live Gmail connection and list recent inbox messages",
+				label: "Gmail: Verify Connection & Inbox",
+				description: "Test live Gmail connection and show recent inbox messages",
 			},
 			{
 				value: "gmail_disconnect",
-				label: "Gmail: Disconnect",
+				label: "Gmail: Disconnect Account",
 				description: "Remove stored Gmail credentials from this machine",
 			},
 			{
 				value: "whatsapp_qr",
-				label: `WhatsApp QR Code Pairing  [${s.whatsapp}]`,
-				description: "Render a live scannable WhatsApp Linked-Device QR code right here",
+				label: `WhatsApp QR Code Pairing          [${s.whatsappLinked ? "●" : "○"} ${s.whatsappLabel}]`,
+				description: "Display a live scannable QR code for WhatsApp Linked Devices",
 			},
 			{
 				value: "whatsapp_disconnect",
 				label: "WhatsApp: Unlink Device",
-				description: "Disconnect WhatsApp and clear linked-device auth state",
+				description: "Disconnect WhatsApp and clear saved linked-device session",
+			},
+			{
+				value: "vault_quick_add",
+				label: `Zero-LLM Vault: Add Login Wizard  [${s.vaultLogins} logins, ${s.vaultCards} cards]`,
+				description: "Step-by-step masked wizard (Label -> Origin -> Username -> Password -> 2FA)",
 			},
 			{
 				value: "vault_open",
-				label: `Zero-LLM Vault: Open Secure Login Form  [${s.vault}]`,
-				description: "Open the encrypted local Vault form in your browser for a site",
+				label: "Zero-LLM Vault: Open Browser Form",
+				description: "Pop up the one-shot encrypted browser form for any website",
 			},
 			{
 				value: "vault_list",
-				label: "Zero-LLM Vault: List Saved Entries (Metadata Only)",
-				description: "Show saved login/card IDs and origins without exposing passwords",
+				label: "Zero-LLM Vault: View Saved Logins",
+				description: "List stored login/card metadata (passwords are never displayed)",
 			},
 			{
 				value: "accounts_list",
-				label: "Provider Accounts: List Active Accounts",
-				description: "View all stored provider accounts and IDs (/account list)",
+				label: "Provider Accounts: List Active",
+				description: "Inspect all stored provider accounts and IDs (/account list)",
 			},
 			{
 				value: "accounts_remove",
-				label: "Provider Accounts: Remove Single Account by ID",
-				description: "Remove one account ID without logging out sibling accounts",
+				label: "Provider Accounts: Remove by ID",
+				description: "Remove a single account ID without logging out sibling accounts",
 			},
 			{
 				value: "trust_list",
-				label: `TrustGate Rules: View Standing Rules  [${s.trust}]`,
-				description: "List persistent allow/ask/forbid rules enforced by TrustGate",
+				label: `TrustGate Rules: View Rules       [${s.trustCount} rule(s)]`,
+				description: "Inspect active allow/ask/forbid standing policies",
 			},
 			{
 				value: "trust_add",
-				label: "TrustGate Rules: Add Standing Rule",
-				description: "Add a standing rule: <allow|ask|forbid> <pattern> <description>",
+				label: "TrustGate Rules: Add Rule Wizard",
+				description: "Guided 3-step policy wizard: Decision -> Action Pattern -> Description",
 			},
 			{
 				value: "watch_list",
-				label: `Proactivity Watches: List Watched Sources  [${s.watches}]`,
-				description: "Show change-only monitored URLs/sources",
+				label: `Proactivity Watches: List         [${s.watchCount} watch(es)]`,
+				description: "View change-only monitored URLs and sources",
 			},
 			{
 				value: "watch_add",
-				label: "Proactivity Watches: Add Watched Source",
-				description: "Register a change-only watch: <id> <name>",
+				label: "Proactivity Watches: Add Watch",
+				description: "Guided 2-step watch setup: Watch ID -> Name or URL",
 			},
 			{
 				value: "budget_set",
-				label: `Monthly Spending Cap  [${s.budget}]`,
-				description: "Set a monthly USD API spending limit (or leave empty to clear)",
+				label: `Monthly Spending Cap              [${s.budgetLabel}]`,
+				description: "Set a monthly USD API spending limit (leave empty to clear)",
 			},
 			{
 				value: "budget_report",
 				label: "Monthly Usage Ledger Report",
-				description: "Show per-provider/model token and USD spend breakdown",
+				description: "Per-provider and per-model token & USD cost breakdown",
 			},
 			{
 				value: "bugreport",
-				label: "Generate Redacted Diagnostic Bug Report",
-				description: "Build a shareable diagnostic bundle with keys, emails, and paths stripped",
+				label: "Generate Redacted Bug Report",
+				description: "Create a shareable diagnostic report with keys, emails, and paths stripped",
 			},
 		];
 	}
@@ -245,11 +345,22 @@ export class SecurityHubComponent extends Container {
 	#rebuildMainView(): void {
 		this.clear();
 		this.#activeInput = null;
-		this.#activePrompt = null;
-		this.#promptContainer = null;
+		this.#activeWizard = null;
+		this.#wizardStepIndex = 0;
+		this.#wizardValues = {};
+		this.#wizardError = "";
+
+		const s = this.#getStatuses();
+		const dot = (ok: boolean) => (ok ? theme.fg("success", "●") : theme.fg("dim", "○"));
+		const summaryStrip = [
+			`${dot(s.gmailConnected)} Gmail: ${s.gmailLabel}`,
+			`${dot(s.whatsappLinked)} WhatsApp: ${s.whatsappLabel}`,
+			`${dot(s.vaultLogins > 0)} Vault: ${s.vaultLogins} logins`,
+			`Budget: ${s.budgetLabel}`,
+		].join("   ");
 
 		this.addChild(new Text(theme.bold(theme.fg("accent", "Security, Vault & Integrations")), 0, 0));
-		this.addChild(new Text(theme.fg("muted", "Manage Gmail, WhatsApp QR, Zero-LLM Vault, Accounts, TrustGate, Watches & Budget"), 0, 0));
+		this.addChild(new Text(theme.fg("muted", summaryStrip), 0, 0));
 		this.addChild(new Spacer(1));
 
 		const items = this.getMenuItems();
@@ -263,39 +374,105 @@ export class SecurityHubComponent extends Container {
 		this.addChild(this.#selectList);
 
 		this.addChild(new Spacer(1));
-		this.#outputText = new Text(theme.fg("dim", this.#statusMessage), 0, 0);
-		this.addChild(this.#outputText);
+		const statusRendered =
+			this.#statusTone === "success"
+				? theme.fg("success", `✔ ${this.#statusMessage}`)
+				: this.#statusTone === "error"
+					? theme.fg("error", `✖ ${this.#statusMessage}`)
+					: theme.fg("dim", this.#statusMessage);
+		this.addChild(new Text(statusRendered, 0, 0));
 	}
 
-	#setOutput(message: string): void {
+	#setOutput(message: string, tone: "dim" | "success" | "error" = "success"): void {
 		this.#statusMessage = message;
+		this.#statusTone = tone;
 		this.#rebuildMainView();
 	}
 
-	#openPrompt(spec: PromptSpec): void {
-		this.clear();
-		this.#activePrompt = spec;
-		const box = new Container();
-		box.addChild(new Text(theme.bold(theme.fg("accent", spec.title)), 0, 0));
-		box.addChild(new Spacer(1));
-		box.addChild(new Text(theme.fg("muted", spec.hint), 0, 0));
-		box.addChild(new Spacer(1));
+	#startWizard(spec: WizardSpec): void {
+		this.#activeWizard = spec;
+		this.#wizardStepIndex = 0;
+		this.#wizardValues = {};
+		this.#wizardError = "";
+		this.#renderWizardStep();
+	}
 
-		const input = new Input();
-		input.onSubmit = async value => {
+	#renderWizardStep(): void {
+		if (!this.#activeWizard) return;
+		this.clear();
+
+		const spec = this.#activeWizard;
+		const total = spec.steps.length;
+		const step = spec.steps[this.#wizardStepIndex]!;
+		const progress = `Step ${this.#wizardStepIndex + 1} of ${total}`;
+
+		this.addChild(new Text(`${theme.bold(theme.fg("accent", spec.title))}   ${theme.fg("dim", `[${progress}]`)}`, 0, 0));
+		this.addChild(new Text(theme.fg("muted", spec.subtitle), 0, 0));
+
+		// Completed step breadcrumbs
+		if (this.#wizardStepIndex > 0) {
+			this.addChild(new Spacer(1));
+			for (let i = 0; i < this.#wizardStepIndex; i++) {
+				const prev = spec.steps[i]!;
+				const val = this.#wizardValues[prev.key] ?? "";
+				const displayVal = prev.masked ? "•".repeat(Math.min(val.length, 16)) || "(empty)" : val || "(skipped)";
+				this.addChild(new Text(theme.fg("success", `  ✔ ${prev.label}: `) + theme.fg("dim", displayVal), 0, 0));
+			}
+		}
+
+		this.addChild(new Spacer(1));
+		const maskTag = step.masked ? theme.fg("dim", "  (masked)") : step.optional ? theme.fg("dim", "  (optional)") : "";
+		this.addChild(new Text(theme.bold(step.label) + maskTag, 0, 0));
+		this.addChild(new Text(theme.fg("muted", step.hint), 0, 0));
+		this.addChild(new Spacer(1));
+
+		const initial = this.#wizardValues[step.key] ?? step.defaultValue ?? "";
+		const input = new MaskedSecretInput(Boolean(step.masked), initial);
+		input.onSubmit = async rawValue => {
+			const val = step.masked ? rawValue : rawValue.trim();
+			if (!step.optional && !val) {
+				this.#wizardError = `${step.label} is required.`;
+				this.#renderWizardStep();
+				return;
+			}
+			if (step.validate && val) {
+				const err = step.validate(val);
+				if (err) {
+					this.#wizardError = err;
+					this.#renderWizardStep();
+					return;
+				}
+			}
+			this.#wizardError = "";
+			this.#wizardValues[step.key] = val;
+
+			if (this.#wizardStepIndex + 1 < spec.steps.length) {
+				this.#wizardStepIndex += 1;
+				this.#renderWizardStep();
+				return;
+			}
+
 			try {
-				const out = await spec.onSubmit(value.trim());
-				this.#setOutput(out);
+				const result = await spec.onComplete({ ...this.#wizardValues });
+				this.#setOutput(result, "success");
 			} catch (err) {
-				this.#setOutput(`Error: ${err instanceof Error ? err.message : String(err)}`);
+				this.#setOutput(err instanceof Error ? err.message : String(err), "error");
 			}
 		};
 		this.#activeInput = input;
-		box.addChild(input);
-		box.addChild(new Spacer(1));
-		box.addChild(new Text(theme.fg("dim", "  Enter to submit · Esc to go back"), 0, 0));
-		this.#promptContainer = box;
-		this.addChild(box);
+		this.addChild(input);
+
+		if (this.#wizardError) {
+			this.addChild(new Spacer(1));
+			this.addChild(new Text(theme.fg("error", `  ✖ ${this.#wizardError}`), 0, 0));
+		}
+
+		this.addChild(new Spacer(1));
+		const navHint =
+			this.#wizardStepIndex > 0
+				? "  Enter: Next/Finish · Esc: Back to previous step"
+				: "  Enter: Next · Esc: Cancel";
+		this.addChild(new Text(theme.fg("dim", navHint), 0, 0));
 	}
 
 	async #handleAction(action: HubActionId): Promise<void> {
@@ -308,18 +485,47 @@ export class SecurityHubComponent extends Container {
 
 		switch (action) {
 			case "gmail_imap":
-				this.#openPrompt({
-					title: "Connect Gmail (App Password IMAP/SMTP)",
-					hint: "Enter: <yourname@gmail.com> <16_char_app_password>  (create at myaccount.google.com/apppasswords)",
-					onSubmit: val => handleGmailCommand(`connect-imap ${val}`, gmailPath),
+				this.#startWizard({
+					title: "Connect Gmail (App Password)",
+					subtitle: "Permanent IMAP + SMTP connection. Generate an App Password at myaccount.google.com/apppasswords",
+					steps: [
+						{
+							key: "email",
+							label: "Gmail Address",
+							hint: "Enter your full Gmail address (e.g. yourname@gmail.com)",
+							validate: v => (v.includes("@") ? null : "Please enter a valid email address."),
+						},
+						{
+							key: "password",
+							label: "16-Character Google App Password",
+							hint: "Paste or type your App Password (spaces are stripped automatically)",
+							masked: true,
+						},
+					],
+					onComplete: async vals =>
+						handleGmailCommand(`connect-imap ${vals.email} ${vals.password}`, gmailPath),
 				});
 				return;
 
 			case "gmail_oauth":
-				this.#openPrompt({
+				this.#startWizard({
 					title: "Connect Gmail (OAuth Browser Login)",
-					hint: "Enter: <google_client_id> <google_client_secret>  (browser opens automatically)",
-					onSubmit: val => handleGmailCommand(`login ${val}`, gmailPath),
+					subtitle: "Opens Google OAuth in your browser and captures the token via localhost callback.",
+					steps: [
+						{
+							key: "clientId",
+							label: "Google OAuth Client ID",
+							hint: "Ends with .apps.googleusercontent.com",
+						},
+						{
+							key: "clientSecret",
+							label: "Google OAuth Client Secret",
+							hint: "Your OAuth Client Secret from Google Cloud Console",
+							masked: true,
+						},
+					],
+					onComplete: async vals =>
+						handleGmailCommand(`login ${vals.clientId} ${vals.clientSecret}`, gmailPath),
 				});
 				return;
 
@@ -327,88 +533,209 @@ export class SecurityHubComponent extends Container {
 				const status = await handleGmailCommand("status", gmailPath);
 				if (status.includes("Gmail connected")) {
 					const inbox = await handleGmailCommand("inbox", gmailPath);
-					this.#setOutput(`${status}\n\n${inbox}`);
+					this.#setOutput(`${status}\n\n${inbox}`, "success");
 				} else {
-					this.#setOutput(status);
+					this.#setOutput(status, "dim");
 				}
 				return;
 			}
 
 			case "gmail_disconnect":
-				this.#setOutput(await handleGmailCommand("disconnect", gmailPath));
+				this.#setOutput(await handleGmailCommand("disconnect", gmailPath), "success");
 				return;
 
 			case "whatsapp_qr":
-				this.#setOutput(await handleWhatsAppCommand("login", waDir));
+				this.#setOutput(await handleWhatsAppCommand("login", waDir), "success");
 				return;
 
 			case "whatsapp_disconnect":
-				this.#setOutput(await handleWhatsAppCommand("disconnect", waDir));
+				this.#setOutput(await handleWhatsAppCommand("disconnect", waDir), "success");
+				return;
+
+			case "vault_quick_add":
+				this.#startWizard({
+					title: "Add Encrypted Login to Zero-LLM Vault",
+					subtitle: "Encrypted with AES-256-GCM locally. Aery can autofill this site without ever seeing your password.",
+					steps: [
+						{
+							key: "label",
+							label: "Account Label",
+							hint: "Human-readable name (e.g. GitHub, AWS Console, Work Portal)",
+						},
+						{
+							key: "origin",
+							label: "Website URL / Origin",
+							hint: "Full site URL (e.g. https://github.com)",
+							validate: v => (/^https?:\/\//i.test(v) ? null : "URL must start with https:// or http://"),
+						},
+						{
+							key: "username",
+							label: "Username or Email",
+							hint: "The login identifier for this account",
+						},
+						{
+							key: "password",
+							label: "Password",
+							hint: "Stored encrypted; never shown to the AI model",
+							masked: true,
+						},
+						{
+							key: "totp",
+							label: "2FA TOTP Secret",
+							hint: "Optional Base32 authenticator key (press Enter to skip)",
+							masked: true,
+							optional: true,
+						},
+					],
+					onComplete: vals => {
+						const vault = new ZeroLlmVault(vaultPath);
+						try {
+							const entry = vault.addLogin({
+								label: vals.label,
+								origin: vals.origin,
+								username: vals.username,
+								password: vals.password,
+								totpSecret: vals.totp || undefined,
+							});
+							return `Saved encrypted login "${entry.label}" (${entry.origin}) [id=${entry.id}] in Zero-LLM Vault.`;
+						} finally {
+							vault.close();
+						}
+					},
+				});
 				return;
 
 			case "vault_open":
-				this.#openPrompt({
-					title: "Open Encrypted Local Vault Form",
-					hint: "Enter site origin & optional label, e.g.: https://github.com GitHub",
-					onSubmit: val => handleVaultOpenCommand(`open ${val}`, vaultPath),
+				this.#startWizard({
+					title: "Open Encrypted Browser Vault Form",
+					subtitle: "Opens a one-shot localhost form in your browser to enter credentials.",
+					steps: [
+						{
+							key: "origin",
+							label: "Website URL / Origin",
+							hint: "e.g. https://github.com",
+							validate: v => (/^https?:\/\//i.test(v) ? null : "URL must start with https:// or http://"),
+						},
+						{
+							key: "label",
+							label: "Label",
+							hint: "Optional short name (press Enter to use hostname)",
+							optional: true,
+						},
+					],
+					onComplete: async vals =>
+						handleVaultOpenCommand(`open ${vals.origin} ${vals.label}`.trim(), vaultPath),
 				});
 				return;
 
 			case "vault_list":
-				this.#setOutput(handleVaultCommand("list", vaultPath));
+				this.#setOutput(handleVaultCommand("list", vaultPath), "dim");
 				return;
 
 			case "accounts_list":
-				this.#setOutput(handleAccountCommand("list"));
+				this.#setOutput(handleAccountCommand("list"), "dim");
 				return;
 
 			case "accounts_remove":
-				this.#openPrompt({
+				this.#startWizard({
 					title: "Remove Single Provider Account",
-					hint: "Enter account numeric ID from 'List Active Accounts' (e.g. 229)",
-					onSubmit: val => handleAccountCommand(`remove ${val}`),
+					subtitle: "Deletes one stored account without logging out your other accounts.",
+					steps: [
+						{
+							key: "id",
+							label: "Account ID",
+							hint: "Numeric ID from 'List Active' (e.g. 229)",
+							validate: v => (/^\d+$/.test(v) ? null : "Please enter a numeric account ID."),
+						},
+					],
+					onComplete: vals => handleAccountCommand(`remove ${vals.id}`),
 				});
 				return;
 
 			case "trust_list":
-				this.#setOutput(handleTrustCommand("list", trustPath));
+				this.#setOutput(handleTrustCommand("list", trustPath), "dim");
 				return;
 
 			case "trust_add":
-				this.#openPrompt({
+				this.#startWizard({
 					title: "Add TrustGate Standing Rule",
-					hint: "Enter: <allow|ask|forbid> <action_pattern> <description>  (e.g. allow gmail:send Send emails)",
-					onSubmit: val => handleTrustCommand(`add ${val}`, trustPath),
+					subtitle: "Control which actions Aery can perform automatically or must confirm first.",
+					steps: [
+						{
+							key: "decision",
+							label: "Policy Decision",
+							hint: "Type one of: allow, ask, or forbid",
+							validate: v =>
+								["allow", "ask", "forbid"].includes(v.toLowerCase())
+									? null
+									: "Must be 'allow', 'ask', or 'forbid'.",
+						},
+						{
+							key: "pattern",
+							label: "Action Pattern",
+							hint: "e.g. gmail:send, bash:git*, or *",
+						},
+						{
+							key: "description",
+							label: "Rule Description",
+							hint: "Short human-readable reason for this rule",
+						},
+					],
+					onComplete: vals =>
+						handleTrustCommand(`add ${vals.decision.toLowerCase()} ${vals.pattern} ${vals.description}`, trustPath),
 				});
 				return;
 
 			case "watch_list":
-				this.#setOutput(handleWatchCommand("list", watchPath));
+				this.#setOutput(handleWatchCommand("list", watchPath), "dim");
 				return;
 
 			case "watch_add":
-				this.#openPrompt({
-					title: "Add Proactivity Watch Source",
-					hint: "Enter: <id> <name>  (e.g. status-page Production Status)",
-					onSubmit: val => handleWatchCommand(`add ${val}`, watchPath),
+				this.#startWizard({
+					title: "Add Proactivity Change-Only Watch",
+					subtitle: "Monitors a source on schedule and alerts you ONLY when its content changes.",
+					steps: [
+						{
+							key: "id",
+							label: "Watch ID",
+							hint: "Short slug without spaces (e.g. status-page)",
+						},
+						{
+							key: "name",
+							label: "Display Name or URL",
+							hint: "e.g. Production Status or https://status.example.com",
+						},
+					],
+					onComplete: vals => handleWatchCommand(`add ${vals.id} ${vals.name}`, watchPath),
 				});
 				return;
 
 			case "budget_set":
-				this.#openPrompt({
-					title: "Set Monthly API Spending Cap (USD)",
-					hint: "Enter dollar amount (e.g. 25), or leave empty to clear cap",
-					onSubmit: val =>
-						val ? handleBudgetCommand(`set ${val}`, ledgerPath) : handleBudgetCommand("clear", ledgerPath),
+				this.#startWizard({
+					title: "Monthly API Spending Cap",
+					subtitle: "Blocks runaway loops once monthly USD spend hits your limit.",
+					steps: [
+						{
+							key: "amount",
+							label: "Monthly Cap (USD)",
+							hint: "Enter dollar amount (e.g. 25), or press Enter empty to remove cap",
+							optional: true,
+							validate: v => (Number.isFinite(Number(v)) && Number(v) >= 0 ? null : "Enter a valid non-negative number."),
+						},
+					],
+					onComplete: vals =>
+						vals.amount
+							? handleBudgetCommand(`set ${vals.amount}`, ledgerPath)
+							: handleBudgetCommand("clear", ledgerPath),
 				});
 				return;
 
 			case "budget_report":
-				this.#setOutput(handleBudgetCommand("report", ledgerPath));
+				this.#setOutput(handleBudgetCommand("report", ledgerPath), "dim");
 				return;
 
 			case "bugreport":
-				this.#setOutput(handleBugReportCommand(""));
+				this.#setOutput(handleBugReportCommand(""), "dim");
 				return;
 		}
 	}
@@ -418,9 +745,15 @@ export class SecurityHubComponent extends Container {
 	}
 
 	handleInput(data: string): void {
-		if (this.#activeInput) {
+		if (this.#activeInput && this.#activeWizard) {
 			handleInputOrEscape(data, this.#activeInput, () => {
-				this.#rebuildMainView();
+				if (this.#wizardStepIndex > 0) {
+					this.#wizardStepIndex -= 1;
+					this.#wizardError = "";
+					this.#renderWizardStep();
+				} else {
+					this.#rebuildMainView();
+				}
 			});
 			return;
 		}
