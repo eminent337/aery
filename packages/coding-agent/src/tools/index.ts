@@ -55,7 +55,9 @@ import { BattleTool } from "./battle";
 import { BestOfNTool } from "./best-of-n";
 import { BrowserTool } from "./browser";
 import { OwnerMemoryTool } from "./owner-memory";
+import { PersonalAppsTool } from "./personal-apps";
 import { ProactivityWatchTool } from "./proactivity-watch";
+import { ProcedureSkillsTool } from "./procedure-skills";
 import { VaultTool } from "./vault";
 import { CameraControlTool } from "./camera-control";
 import { type CheckpointState, CheckpointTool, RewindTool } from "./checkpoint";
@@ -698,6 +700,8 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	vault: () => new VaultTool(),
 	owner_memory: () => new OwnerMemoryTool(),
 	proactivity_watch: () => new ProactivityWatchTool(),
+	procedure_skills: () => new ProcedureSkillsTool(),
+	personal_apps: () => new PersonalAppsTool(),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	grind: s => new GrindTool(s),

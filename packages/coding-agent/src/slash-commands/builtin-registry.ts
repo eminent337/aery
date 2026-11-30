@@ -30,6 +30,8 @@ import { getMarketplaceArgumentCompletions } from "../marketplace/marketplace.js
 import type { InteractiveModeContext } from "../modes/types";
 import {
 	handleAccountCommand,
+	handleBudgetCommand,
+	handleBugReportCommand,
 	handleTrustCommand,
 	handleVaultCommand,
 	handleWatchCommand,
@@ -1316,6 +1318,28 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			runtime.ctx.editor.setText("");
 			const args = command.text.replace(/^\/watch\s*/i, "");
 			runtime.ctx.showStatus(handleWatchCommand(args));
+		},
+	},
+	{
+		name: "budget",
+		description: "View monthly usage ledger report or set a monthly USD spending cap",
+		inlineHint: "[report | set <usd> | clear]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/budget\s*/i, "");
+			runtime.ctx.showStatus(handleBudgetCommand(args));
+		},
+	},
+	{
+		name: "bugreport",
+		description: "Generate a redacted diagnostic report (strips keys, emails, URLs, paths)",
+		inlineHint: "[optional notes]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/bugreport\s*/i, "");
+			runtime.ctx.showStatus(handleBugReportCommand(args));
 		},
 	},
 	{

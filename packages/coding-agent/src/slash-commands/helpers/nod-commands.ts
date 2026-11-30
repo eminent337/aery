@@ -7,8 +7,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDbPath, getAgentDir } from "@aryee337/aery-utils/dirs";
 import { ProactivityObserver } from "../../cron/proactivity-observer";
+import { buildRedactedBugReport, formatBugReportMarkdown } from "../../debug/bug-report";
 import { TrustRulesStore } from "../../security/trust-rules-store";
 import { ZeroLlmVault } from "../../security/vault";
+import { UsageLedger } from "../../session/usage-ledger";
 
 export function handleAccountCommand(argsText: string, dbPath = getAgentDbPath()): string {
 	const parts = argsText.trim().split(/\s+/).filter(Boolean);
@@ -171,4 +173,51 @@ export function handleWatchCommand(
 	} finally {
 		observer.close();
 	}
+}
+
+export function handleBudgetCommand(
+	argsText: string,
+	dbPath = path.join(getAgentDir(), "usage-ledger.db"),
+): string {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "report").toLowerCase();
+	const ledger = new UsageLedger(dbPath);
+	try {
+		if (sub === "set") {
+			const val = Number(parts[1]);
+			if (!Number.isFinite(val) || val < 0) {
+				return "Usage: /budget set <monthly-usd-limit>";
+			}
+			ledger.setMonthlyLimitUsd(val);
+			return `Monthly API spending cap set to $${val.toFixed(2)}.`;
+		}
+		if (sub === "clear" || sub === "unset") {
+			ledger.setMonthlyLimitUsd(null);
+			return "Cleared monthly API spending cap.";
+		}
+		return ledger.exportMarkdownReport();
+	} finally {
+		ledger.close();
+	}
+}
+
+export function handleBugReportCommand(argsText: string, logDir = path.join(path.dirname(getAgentDir()), "logs")): string {
+	const notes = argsText.trim() || undefined;
+	let recentLogLines: string[] = [];
+	try {
+		if (fs.existsSync(logDir)) {
+			const files = fs
+				.readdirSync(logDir)
+				.filter(f => f.endsWith(".log"))
+				.sort();
+			const latest = files.at(-1);
+			if (latest) {
+				recentLogLines = fs.readFileSync(path.join(logDir, latest), "utf8").split("\n").slice(-200);
+			}
+		}
+	} catch {
+		// Best effort log read
+	}
+	const report = buildRedactedBugReport({ recentLogLines, extraNotes: notes });
+	return formatBugReportMarkdown(report);
 }
