@@ -6,8 +6,10 @@
  * and secure local credential persistence (0600 permissions).
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { GmailImapClient } from "./gmail-imap";
 
 export const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 export const GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -25,6 +27,8 @@ export interface GmailCredentials {
 	clientSecret?: string;
 	expiresAt?: number;
 	email?: string;
+	imapEmail?: string;
+	imapAppPassword?: string;
 }
 
 export interface GmailMessageSummary {
@@ -154,12 +158,18 @@ export class GmailCredentialStore {
 
 	load(): GmailCredentials | null {
 		// Environment variables take precedence for headless/CI usage.
-		if (process.env.AERY_GMAIL_ACCESS_TOKEN || process.env.AERY_GMAIL_REFRESH_TOKEN) {
+		if (
+			process.env.AERY_GMAIL_ACCESS_TOKEN ||
+			process.env.AERY_GMAIL_REFRESH_TOKEN ||
+			(process.env.AERY_GMAIL_EMAIL && process.env.AERY_GMAIL_APP_PASSWORD)
+		) {
 			return {
 				accessToken: process.env.AERY_GMAIL_ACCESS_TOKEN,
 				refreshToken: process.env.AERY_GMAIL_REFRESH_TOKEN,
 				clientId: process.env.AERY_GMAIL_CLIENT_ID,
 				clientSecret: process.env.AERY_GMAIL_CLIENT_SECRET,
+				imapEmail: process.env.AERY_GMAIL_EMAIL,
+				imapAppPassword: process.env.AERY_GMAIL_APP_PASSWORD,
 			};
 		}
 		if (!fs.existsSync(this.#filePath)) return null;
@@ -259,6 +269,17 @@ export class GmailClient {
 		this.#fetch = fetchImpl;
 	}
 
+	#getImapClient(): GmailImapClient | null {
+		const creds = this.#store.load();
+		if (creds?.imapEmail && creds?.imapAppPassword) {
+			return new GmailImapClient({
+				email: creds.imapEmail,
+				appPassword: creds.imapAppPassword,
+			});
+		}
+		return null;
+	}
+
 	async #getValidAccessToken(): Promise<string> {
 		const creds = this.#store.load();
 		if (!creds) {
@@ -317,10 +338,14 @@ export class GmailClient {
 	}
 
 	async getProfile(): Promise<{ emailAddress: string; messagesTotal: number; threadsTotal: number }> {
+		const imap = this.#getImapClient();
+		if (imap) return imap.getProfile();
 		return this.#request("/profile");
 	}
 
 	async listLabels(): Promise<Array<{ id: string; name: string; type?: string }>> {
+		const imap = this.#getImapClient();
+		if (imap) return imap.listLabels();
 		const data = await this.#request<{ labels?: Array<{ id: string; name: string; type?: string }> }>("/labels");
 		return data.labels ?? [];
 	}
@@ -330,6 +355,8 @@ export class GmailClient {
 		maxResults?: number;
 		labelIds?: string[];
 	}): Promise<GmailMessageSummary[]> {
+		const imap = this.#getImapClient();
+		if (imap) return imap.searchMessages(options);
 		const params = new URLSearchParams();
 		if (options?.query) params.set("q", options.query);
 		params.set("maxResults", String(Math.min(Math.max(options?.maxResults ?? 10, 1), 50)));
@@ -360,6 +387,8 @@ export class GmailClient {
 	}
 
 	async readMessage(messageId: string): Promise<GmailFullMessage> {
+		const imap = this.#getImapClient();
+		if (imap) return imap.readMessage(messageId);
 		const msg = await this.#request<RawGmailMessage>(`/messages/${encodeURIComponent(messageId)}?format=full`);
 		const { body, attachments } = extractBodyAndAttachments(msg.payload);
 		return {
@@ -391,6 +420,8 @@ export class GmailClient {
 	}
 
 	async sendMessage(input: GmailComposeInput): Promise<{ id: string; threadId: string }> {
+		const imap = this.#getImapClient();
+		if (imap) return imap.sendMessage(input);
 		const raw = encodeMimeMessage(input);
 		return this.#request<{ id: string; threadId: string }>("/messages/send", {
 			method: "POST",
@@ -415,5 +446,94 @@ export class GmailClient {
 				}),
 			},
 		);
+	}
+}
+
+export interface LocalhostOAuthLoginOptions {
+	clientId: string;
+	clientSecret: string;
+	store: GmailCredentialStore;
+	timeoutMs?: number;
+	onAuthUrl?: (url: string, redirectUri: string) => void;
+	fetchImpl?: typeof fetch;
+}
+
+/**
+ * Start a temporary localhost callback server (`127.0.0.1:0`), return the
+ * authorization URL via `onAuthUrl`, wait for Google's redirect with CSRF
+ * state validation, exchange the code, and persist the credentials.
+ */
+export async function runGmailLocalhostOAuthLogin(options: LocalhostOAuthLoginOptions): Promise<GmailCredentials> {
+	const state = crypto.randomBytes(16).toString("hex");
+	const timeoutMs = options.timeoutMs ?? 120_000;
+
+	let resolveCode!: (code: string) => void;
+	let rejectCode!: (err: Error) => void;
+	const codePromise = new Promise<string>((resolve, reject) => {
+		resolveCode = resolve;
+		rejectCode = reject;
+	});
+
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(req) {
+			const url = new URL(req.url);
+			if (url.pathname !== "/oauth2callback") {
+				return new Response("Not Found", { status: 404 });
+			}
+			const errParam = url.searchParams.get("error");
+			if (errParam) {
+				rejectCode(new Error(`Google OAuth denied: ${errParam}`));
+				return new Response("<h1>Authorization denied</h1><p>You may close this tab.</p>", {
+					status: 400,
+					headers: { "Content-Type": "text/html" },
+				});
+			}
+			const returnedState = url.searchParams.get("state");
+			const code = url.searchParams.get("code");
+			if (!code || returnedState !== state) {
+				rejectCode(new Error("Invalid OAuth callback state or missing authorization code."));
+				return new Response("<h1>Invalid OAuth state</h1>", {
+					status: 400,
+					headers: { "Content-Type": "text/html" },
+				});
+			}
+			resolveCode(code);
+			return new Response(
+				"<h1>Aery Gmail Connected</h1><p>Authorization complete. You may close this tab and return to Aery.</p>",
+				{ status: 200, headers: { "Content-Type": "text/html" } },
+			);
+		},
+	});
+
+	const redirectUri = `http://127.0.0.1:${server.port}/oauth2callback`;
+	const authUrl = buildGmailOAuthUrl({
+		clientId: options.clientId,
+		redirectUri,
+		state,
+	});
+	options.onAuthUrl?.(authUrl, redirectUri);
+
+	const timer = setTimeout(() => {
+		rejectCode(new Error(`Gmail OAuth login timed out after ${Math.round(timeoutMs / 1000)}s`));
+	}, timeoutMs);
+
+	try {
+		const code = await codePromise;
+		const creds = await exchangeGmailOAuthCode(
+			{
+				clientId: options.clientId,
+				clientSecret: options.clientSecret,
+				code,
+				redirectUri,
+			},
+			options.fetchImpl ?? fetch,
+		);
+		options.store.save(creds);
+		return creds;
+	} finally {
+		clearTimeout(timer);
+		void server.stop();
 	}
 }

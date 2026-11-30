@@ -6,7 +6,29 @@
  * allowlisted JIDs flow into the owner's unified thread.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { UnifiedThreadBridge } from "./unified-thread";
+
+/**
+ * Render a scannable terminal QR code if `qrcode` is installed; otherwise
+ * return the raw payload string so the user can still inspect/render it.
+ */
+export async function renderTerminalQr(payload: string): Promise<string> {
+	try {
+		const qrMod = (await import("qrcode")) as {
+			toString?: (text: string, opts: { type: "terminal"; small?: boolean }) => Promise<string>;
+			default?: { toString?: (text: string, opts: { type: "terminal"; small?: boolean }) => Promise<string> };
+		};
+		const toStringFn = qrMod.toString ?? qrMod.default?.toString;
+		if (toStringFn) {
+			return await toStringFn(payload, { type: "terminal", small: true });
+		}
+	} catch {
+		// `qrcode` optional package not installed; fall back to plain payload.
+	}
+	return `[QR payload - install 'qrcode' package for terminal rendering]\n${payload}`;
+}
 
 export interface WhatsAppIncomingMessage {
 	jid: string;
@@ -86,4 +108,113 @@ export class WhatsAppConnector {
 		this.#connected = false;
 		await this.#transport.disconnect();
 	}
+}
+
+export interface BaileysAdapterOptions {
+	authDir: string;
+	moduleLoader?: () => Promise<unknown>;
+}
+
+/**
+ * Concrete WhatsApp Linked-Device adapter backed by `@whiskeysockets/baileys`.
+ * Persists multi-file auth state under `authDir` so scanning the QR once keeps
+ * Aery linked across restarts.
+ */
+export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
+	readonly #authDir: string;
+	readonly #moduleLoader?: () => Promise<unknown>;
+	#sock: {
+		sendMessage?: (jid: string, content: { text: string }) => Promise<unknown>;
+		end?: (err?: Error) => void;
+	} | null = null;
+
+	constructor(options: BaileysAdapterOptions) {
+		this.#authDir = options.authDir;
+		this.#moduleLoader = options.moduleLoader;
+	}
+
+	async connect(callbacks: {
+		onQr: (qrPayload: string) => void;
+		onMessage: (msg: WhatsAppIncomingMessage) => Promise<void> | void;
+	}): Promise<void> {
+		let mod: Record<string, unknown>;
+		try {
+			const loader =
+				this.#moduleLoader ?? (async () => import(/* @vite-ignore */ ("@whiskeysockets/baileys" as string)));
+			mod = (await loader()) as Record<string, unknown>;
+		} catch {
+			throw new Error(
+				"WhatsApp QR pairing requires '@whiskeysockets/baileys'. Install it with: bun add @whiskeysockets/baileys qrcode",
+			);
+		}
+
+		const makeWASocket = (mod.default ?? mod.makeWASocket) as (opts: Record<string, unknown>) => {
+			ev: { on: (event: string, handler: (...args: unknown[]) => void) => void };
+			sendMessage: (jid: string, content: { text: string }) => Promise<unknown>;
+			end?: (err?: Error) => void;
+		};
+		const useMultiFileAuthState = mod.useMultiFileAuthState as (dir: string) => Promise<{
+			state: unknown;
+			saveCreds: () => Promise<void>;
+		}>;
+
+		fs.mkdirSync(this.#authDir, { recursive: true, mode: 0o700 });
+		const { state, saveCreds } = await useMultiFileAuthState(this.#authDir);
+		const sock = makeWASocket({ auth: state, printQRInTerminal: false });
+		this.#sock = sock;
+
+		sock.ev.on("creds.update", () => {
+			void saveCreds();
+		});
+		sock.ev.on("connection.update", (update: unknown) => {
+			const u = update as { qr?: string };
+			if (u?.qr) {
+				callbacks.onQr(u.qr);
+			}
+		});
+		sock.ev.on("messages.upsert", (upsert: unknown) => {
+			const payload = upsert as {
+				messages?: Array<{
+					key?: { remoteJid?: string; fromMe?: boolean };
+					pushName?: string;
+					message?: { conversation?: string; extendedTextMessage?: { text?: string } };
+					messageTimestamp?: number;
+				}>;
+			};
+			for (const m of payload?.messages ?? []) {
+				if (m.key?.fromMe || !m.key?.remoteJid) continue;
+				const text = m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? "";
+				if (!text.trim()) continue;
+				void callbacks.onMessage({
+					jid: m.key.remoteJid,
+					senderName: m.pushName,
+					text,
+					timestamp: typeof m.messageTimestamp === "number" ? m.messageTimestamp * 1000 : Date.now(),
+				});
+			}
+		});
+	}
+
+	async sendMessage(jid: string, text: string): Promise<void> {
+		if (!this.#sock?.sendMessage) {
+			throw new Error("WhatsApp socket is not connected.");
+		}
+		await this.#sock.sendMessage(jid, { text });
+	}
+
+	async disconnect(): Promise<void> {
+		this.#sock?.end?.();
+		this.#sock = null;
+	}
+}
+
+export function getWhatsAppAuthStatus(authDir: string): { linked: boolean; authDir: string } {
+	const credsFile = path.join(authDir, "creds.json");
+	return { linked: fs.existsSync(credsFile), authDir };
+}
+
+export function clearWhatsAppAuth(authDir: string): boolean {
+	if (!fs.existsSync(authDir)) return false;
+	fs.rmSync(authDir, { recursive: true, force: true });
+	return true;
 }

@@ -33,6 +33,7 @@ import {
 	handleBudgetCommand,
 	handleBugReportCommand,
 	handleGmailCommand,
+	handleWhatsAppCommand,
 	handleTrustCommand,
 	handleVaultCommand,
 	handleWatchCommand,
@@ -1345,13 +1346,24 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "gmail",
-		description: "Connect and query Gmail (status, auth-url, connect, connect-oauth, inbox, disconnect)",
-		inlineHint: "<status|auth-url|connect|connect-oauth|inbox|disconnect>",
+		description: "Connect and query Gmail (status, connect-imap, login, auth-url, connect, inbox, disconnect)",
+		inlineHint: "<status|connect-imap|login|connect|inbox|disconnect>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
 			runtime.ctx.editor.setText("");
 			const args = command.text.replace(/^\/gmail\s*/i, "");
 			runtime.ctx.showStatus(await handleGmailCommand(args));
+		},
+	},
+	{
+		name: "whatsapp",
+		description: "Link WhatsApp via QR code (status, login, disconnect)",
+		inlineHint: "<status|login|disconnect>",
+		allowArgs: true,
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/whatsapp\s*/i, "");
+			runtime.ctx.showStatus(await handleWhatsAppCommand(args));
 		},
 	},
 	{

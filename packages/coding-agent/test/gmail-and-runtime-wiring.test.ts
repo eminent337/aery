@@ -9,12 +9,14 @@ import {
 	encodeMimeMessage,
 	GmailClient,
 	GmailCredentialStore,
+	runGmailLocalhostOAuthLogin,
 } from "../src/connectors/gmail";
+import { extractPlainTextFromRfc822, parseRawEmailHeaders } from "../src/connectors/gmail-imap";
 import { ProactivityDispatcher } from "../src/cron/proactivity-dispatcher";
 import { ProactivityObserver } from "../src/cron/proactivity-observer";
 import { createCronScheduler } from "../src/cron/scheduler";
 import type { CronJobStore } from "../src/cron/types";
-import { handleGmailCommand } from "../src/slash-commands/helpers/nod-commands";
+import { handleGmailCommand, handleWhatsAppCommand } from "../src/slash-commands/helpers/nod-commands";
 import { SpendingLimitError, UsageLedger } from "../src/session/usage-ledger";
 import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
@@ -288,5 +290,111 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		await expect(
 			tool.execute("b2", { action: "vault_fill", name: "nonexistent-tab", entry_id: "entry-1" }),
 		).rejects.toThrow(/No open browser tab/);
+	});
+
+	test("parses RFC 822 headers and multipart base64 plain-text body for Gmail IMAP", () => {
+		const b64 = Buffer.from("Hello from IMAP body!", "utf8").toString("base64");
+		const raw = [
+			"From: sender@gmail.com",
+			"Subject: Weekly",
+			" Update",
+			'Content-Type: multipart/alternative; boundary="bnd123"',
+			"",
+			"--bnd123",
+			'Content-Type: text/plain; charset="UTF-8"',
+			"Content-Transfer-Encoding: base64",
+			"",
+			b64,
+			"--bnd123--",
+		].join("\r\n");
+
+		const headers = parseRawEmailHeaders(raw.split("\r\n\r\n")[0]);
+		expect(headers.from).toBe("sender@gmail.com");
+		expect(headers.subject).toBe("Weekly Update");
+		expect(extractPlainTextFromRfc822(raw)).toBe("Hello from IMAP body!");
+	});
+
+	test("/gmail connect-imap saves App Password credentials cleanly", async () => {
+		const dir = makeTempDir("aery-gmail-imap-cmd-");
+		const authPath = path.join(dir, "gmail-auth.json");
+		const res = await handleGmailCommand("connect-imap user@gmail.com abcd efgh ijkl mnop", authPath);
+		expect(res).toContain("Saved Gmail App Password (IMAP/SMTP) for user@gmail.com");
+		const store = new GmailCredentialStore(authPath);
+		const creds = store.load();
+		expect(creds?.imapEmail).toBe("user@gmail.com");
+		expect(creds?.imapAppPassword).toBe("abcdefghijklmnop");
+	});
+
+	test("runGmailLocalhostOAuthLogin catches localhost redirect, verifies CSRF state, and saves tokens", async () => {
+		const dir = makeTempDir("aery-gmail-oauth-cb-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+
+		const mockFetch = (async () =>
+			new Response(
+				JSON.stringify({ access_token: "ya29.live", refresh_token: "1//refresh-live", expires_in: 3600 }),
+				{ status: 200 },
+			)) as unknown as typeof fetch;
+
+		let callbackPromise: Promise<Response> | undefined;
+		const creds = await runGmailLocalhostOAuthLogin({
+			clientId: "cid-1",
+			clientSecret: "csec-1",
+			store,
+			fetchImpl: mockFetch,
+			onAuthUrl: (authUrl, redirectUri) => {
+				const parsed = new URL(authUrl);
+				const state = parsed.searchParams.get("state")!;
+				// Simulate Google redirecting the browser to localhost callback
+				callbackPromise = fetch(`${redirectUri}?code=auth-code-99&state=${encodeURIComponent(state)}`);
+			},
+		});
+		const cbRes = await callbackPromise;
+		expect(cbRes?.status).toBe(200);
+		expect(await cbRes?.text()).toContain("Aery Gmail Connected");
+
+		expect(creds.accessToken).toBe("ya29.live");
+		expect(creds.refreshToken).toBe("1//refresh-live");
+		expect(store.load()?.refreshToken).toBe("1//refresh-live");
+	});
+
+	test("/whatsapp command handles status, QR pairing via Baileys adapter, and disconnect", async () => {
+		const dir = makeTempDir("aery-wa-cmd-");
+		const authDir = path.join(dir, "whatsapp-auth");
+
+		const statusBefore = await handleWhatsAppCommand("status", authDir);
+		expect(statusBefore).toContain("WhatsApp is not linked");
+
+		const fakeBaileysLoader = async () => ({
+			useMultiFileAuthState: async (d: string) => {
+				fs.writeFileSync(path.join(d, "creds.json"), "{}");
+				return { state: {}, saveCreds: async () => {} };
+			},
+			makeWASocket: () => {
+				const listeners = new Map<string, (...args: unknown[]) => void>();
+				return {
+					ev: {
+						on: (event: string, handler: (...args: unknown[]) => void) => {
+							listeners.set(event, handler);
+							if (event === "connection.update") {
+								setTimeout(() => handler({ qr: "2@FAKE_WHATSAPP_QR_PAYLOAD_12345" }), 5);
+							}
+						},
+					},
+					sendMessage: async () => {},
+					end: () => {},
+				};
+			},
+		});
+
+		const qrOut = await handleWhatsAppCommand("login", authDir, { moduleLoader: fakeBaileysLoader });
+		expect(qrOut).toContain("Scan this QR code in WhatsApp");
+		expect(qrOut).toContain("FAKE_WHATSAPP_QR_PAYLOAD_12345");
+
+		const statusAfter = await handleWhatsAppCommand("status", authDir);
+		expect(statusAfter).toContain("WhatsApp linked");
+
+		const disconnected = await handleWhatsAppCommand("disconnect", authDir);
+		expect(disconnected).toContain("Disconnected WhatsApp");
+		expect(fs.existsSync(authDir)).toBe(false);
 	});
 });

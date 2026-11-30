@@ -8,7 +8,18 @@ import * as path from "node:path";
 import { getAgentDbPath, getAgentDir } from "@aryee337/aery-utils/dirs";
 import { ProactivityObserver } from "../../cron/proactivity-observer";
 import { buildRedactedBugReport, formatBugReportMarkdown } from "../../debug/bug-report";
-import { buildGmailOAuthUrl, GmailClient, GmailCredentialStore } from "../../connectors/gmail";
+import {
+	buildGmailOAuthUrl,
+	GmailClient,
+	GmailCredentialStore,
+	runGmailLocalhostOAuthLogin,
+} from "../../connectors/gmail";
+import {
+	BaileysWhatsAppAdapter,
+	clearWhatsAppAuth,
+	getWhatsAppAuthStatus,
+	renderTerminalQr,
+} from "../../connectors/whatsapp";
 import { TrustRulesStore } from "../../security/trust-rules-store";
 import { ZeroLlmVault } from "../../security/vault";
 import { UsageLedger } from "../../session/usage-ledger";
@@ -240,10 +251,45 @@ export async function handleGmailCommand(
 		return `Open this URL to authorize Gmail:\n${buildGmailOAuthUrl({ clientId, redirectUri })}`;
 	}
 
+	if (sub === "connect-imap") {
+		const email = parts[1];
+		const appPassword = parts.slice(2).join("");
+		if (!email || !appPassword) {
+			return "Usage: /gmail connect-imap <email@gmail.com> <16_char_app_password>\nCreate an App Password at https://myaccount.google.com/apppasswords";
+		}
+		store.save({ imapEmail: email, imapAppPassword: appPassword, email });
+		return `Saved Gmail App Password (IMAP/SMTP) for ${email} to ${authFilePath} (0600). Run /gmail status to verify.`;
+	}
+
+	if (sub === "login") {
+		const clientId = parts[1] || process.env.AERY_GMAIL_CLIENT_ID;
+		const clientSecret = parts[2] || process.env.AERY_GMAIL_CLIENT_SECRET;
+		if (!clientId || !clientSecret) {
+			return "Usage: /gmail login <client_id> <client_secret> (or set AERY_GMAIL_CLIENT_ID & AERY_GMAIL_CLIENT_SECRET)";
+		}
+		let shownUrl = "";
+		await runGmailLocalhostOAuthLogin({
+			clientId,
+			clientSecret,
+			store,
+			onAuthUrl: url => {
+				shownUrl = url;
+				const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+				const openerArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+				try {
+					Bun.spawn([opener, ...openerArgs], { stdout: "ignore", stderr: "ignore" });
+				} catch {
+					// Headless host; user can open URL manually.
+				}
+			},
+		});
+		return `Gmail OAuth login complete via ${shownUrl ? "localhost callback" : "OAuth"}. Run /gmail status to verify.`;
+	}
+
 	if (sub === "connect") {
 		const token = parts[1];
 		if (!token) {
-			return "Usage: /gmail connect <access_token> | /gmail connect-oauth <client_id> <client_secret> <refresh_token>";
+			return "Usage: /gmail connect-imap <email> <app_password> | /gmail connect <access_token> | /gmail login <client_id> <client_secret>";
 		}
 		store.save({ accessToken: token });
 		return `Saved Gmail access token to ${authFilePath} (0600). Run /gmail status to verify.`;
@@ -276,9 +322,10 @@ export async function handleGmailCommand(
 		return [
 			"Gmail is not connected.",
 			"Options to connect:",
-			"1. /gmail connect <access_token> (quick bearer token)",
-			"2. /gmail auth-url <client_id> then /gmail connect-oauth <client_id> <client_secret> <refresh_token>",
-			"3. Set AERY_GMAIL_ACCESS_TOKEN or AERY_GMAIL_REFRESH_TOKEN + AERY_GMAIL_CLIENT_ID + AERY_GMAIL_CLIENT_SECRET",
+			"1. (Easiest - no Google Cloud setup) /gmail connect-imap <email> <app_password>",
+			"2. /gmail login <client_id> <client_secret> (auto-opens browser + localhost callback)",
+			"3. /gmail connect <access_token> (quick bearer token)",
+			"4. Set AERY_GMAIL_EMAIL + AERY_GMAIL_APP_PASSWORD (or AERY_GMAIL_ACCESS_TOKEN)",
 		].join("\n");
 	}
 	try {
@@ -288,4 +335,55 @@ export async function handleGmailCommand(
 	} catch (err) {
 		return `Gmail credentials found, but verification failed: ${err instanceof Error ? err.message : String(err)}`;
 	}
+}
+
+export async function handleWhatsAppCommand(
+	argsText: string,
+	authDir = path.join(getAgentDir(), "whatsapp-auth"),
+	options?: { moduleLoader?: () => Promise<unknown>; qrTimeoutMs?: number },
+): Promise<string> {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "status").toLowerCase();
+
+	if (sub === "disconnect") {
+		const removed = clearWhatsAppAuth(authDir);
+		return removed ? "Disconnected WhatsApp and cleared linked-device auth state." : "WhatsApp is not linked.";
+	}
+
+	if (sub === "login" || sub === "qr") {
+		const adapter = new BaileysWhatsAppAdapter({ authDir, moduleLoader: options?.moduleLoader });
+		let qrRendered = "";
+		try {
+			const qrPromise = new Promise<string>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					reject(new Error("Timed out waiting for WhatsApp QR payload."));
+				}, options?.qrTimeoutMs ?? 15_000);
+				void adapter
+					.connect({
+						onQr: payload => {
+							clearTimeout(timer);
+							resolve(payload);
+						},
+						onMessage: () => {},
+					})
+					.catch(err => {
+						clearTimeout(timer);
+						reject(err);
+					});
+			});
+			const qrPayload = await qrPromise;
+			qrRendered = await renderTerminalQr(qrPayload);
+			return `Scan this QR code in WhatsApp (Linked Devices -> Link a Device):\n\n${qrRendered}`;
+		} catch (err) {
+			return err instanceof Error ? err.message : String(err);
+		} finally {
+			await adapter.disconnect().catch(() => {});
+		}
+	}
+
+	const status = getWhatsAppAuthStatus(authDir);
+	if (status.linked) {
+		return `WhatsApp linked (auth state at ${status.authDir}). Use /whatsapp disconnect to unlink.`;
+	}
+	return "WhatsApp is not linked. Run /whatsapp login to display a QR code (requires @whiskeysockets/baileys + qrcode).";
 }
