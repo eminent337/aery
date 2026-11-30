@@ -22,6 +22,7 @@ import {
 } from "../../connectors/whatsapp";
 import { TrustRulesStore } from "../../security/trust-rules-store";
 import { ZeroLlmVault } from "../../security/vault";
+import { requestVaultLoginViaLocalForm } from "../../security/vault-prompt";
 import { UsageLedger } from "../../session/usage-ledger";
 
 export function handleAccountCommand(argsText: string, dbPath = getAgentDbPath()): string {
@@ -115,7 +116,35 @@ export function handleVaultCommand(argsText: string, vaultPath = path.join(getAg
 			if (!id) return "Usage: /vault remove <id>";
 			return vault.remove(id) ? `Removed vault entry "${id}".` : `Vault entry "${id}" not found.`;
 		}
-		return "Usage: /vault [status | list | add-login <label> <origin> <user> <pass> [totp] | remove <id>]";
+		return "Usage: /vault [status | list | open <origin> [label] | add-login <label> <origin> <user> <pass> [totp] | remove <id>]";
+	} finally {
+		vault.close();
+	}
+}
+
+export async function handleVaultOpenCommand(
+	argsText: string,
+	vaultPath = path.join(getAgentDir(), "vault.db"),
+	options?: { openBrowser?: boolean; onUrl?: (url: string) => void; timeoutMs?: number },
+): Promise<string> {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const origin = parts[1];
+	const label = parts.slice(2).join(" ") || (origin ? new URL(origin).hostname : "");
+	if (!origin) {
+		return "Usage: /vault open <https://site.com> [label]";
+	}
+	const vault = new ZeroLlmVault(vaultPath);
+	try {
+		const meta = await requestVaultLoginViaLocalForm(vault, {
+			label,
+			origin,
+			openBrowser: options?.openBrowser ?? true,
+			onUrl: options?.onUrl,
+			timeoutMs: options?.timeoutMs,
+		});
+		return `Saved encrypted login "${meta.label}" (${meta.origin}) [id=${meta.id}] via secure local Vault form.`;
+	} catch (err) {
+		return err instanceof Error ? err.message : String(err);
 	} finally {
 		vault.close();
 	}

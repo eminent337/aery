@@ -36,6 +36,7 @@ import {
 	handleWhatsAppCommand,
 	handleTrustCommand,
 	handleVaultCommand,
+	handleVaultOpenCommand,
 	handleWatchCommand,
 } from "./helpers/nod-commands";
 import type { ShakeMode } from "../session/shake-types";
@@ -1292,11 +1293,15 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "vault",
 		description: "Manage Zero-LLM Vault logins, TOTP secrets, and cards",
-		inlineHint: "[status | list | add-login ... | remove <id>]",
+		inlineHint: "[status | list | open <origin> [label] | add-login ... | remove <id>]",
 		allowArgs: true,
-		handleTui: (command, runtime) => {
+		handleTui: async (command, runtime) => {
 			runtime.ctx.editor.setText("");
 			const args = command.text.replace(/^\/vault\s*/i, "");
+			if (/^open\b/i.test(args.trim())) {
+				runtime.ctx.showStatus(await handleVaultOpenCommand(args));
+				return;
+			}
 			runtime.ctx.showStatus(handleVaultCommand(args));
 		},
 	},

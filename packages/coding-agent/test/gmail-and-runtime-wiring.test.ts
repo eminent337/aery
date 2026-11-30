@@ -20,6 +20,8 @@ import { handleGmailCommand, handleWhatsAppCommand } from "../src/slash-commands
 import { SpendingLimitError, UsageLedger } from "../src/session/usage-ledger";
 import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
+import { VaultTool } from "../src/tools/vault";
+import { ZeroLlmVault } from "../src/security/vault";
 import type { ToolSession } from "../src/sdk";
 
 const tempDirs: string[] = [];
@@ -396,5 +398,64 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		const disconnected = await handleWhatsAppCommand("disconnect", authDir);
 		expect(disconnected).toContain("Disconnected WhatsApp");
 		expect(fs.existsSync(authDir)).toBe(false);
+	});
+
+	test("VaultTool request_login opens one-shot local form, encrypts credentials, and never leaks secrets", async () => {
+		const dir = makeTempDir("aery-vault-prompt-");
+		const dbPath = path.join(dir, "vault.db");
+
+		let submitResPromise: Promise<Response> | undefined;
+		const tool = new VaultTool(dbPath, {
+			openBrowser: false,
+			onPromptUrl: url => {
+				submitResPromise = (async () => {
+					const getRes = await fetch(url);
+					expect(getRes.status).toBe(200);
+					const html = await getRes.text();
+					expect(html).toContain("Enter Login for GitHub");
+					expect(html).toContain('type="password"');
+					const parsed = new URL(url);
+					const token = parsed.searchParams.get("token")!;
+					const form = new FormData();
+					form.set("token", token);
+					form.set("label", "GitHub");
+					form.set("username", "octocat@example.com");
+					form.set("password", "TopSecretVaultPass!42");
+					form.set("totpSecret", "JBSWY3DPEHPK3PXP");
+					return fetch(`${parsed.origin}/submit`, { method: "POST", body: form });
+				})();
+			},
+		});
+
+		const result = await tool.execute("v-req-1", {
+			action: "request_login",
+			origin: "https://github.com/login",
+			label: "GitHub",
+			reason: "Sign in to review pull requests",
+			timeout_seconds: 15,
+		});
+
+		const postRes = await submitResPromise;
+		expect(postRes?.status).toBe(200);
+		expect(await postRes?.text()).toContain("Saved to Aery Vault");
+
+		const outText = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(outText).toContain("entry_id=");
+		expect(outText).toContain("octocat@example.com");
+		expect(outText).not.toContain("TopSecretVaultPass!42");
+		expect(outText).not.toContain("JBSWY3DPEHPK3PXP");
+
+		const entryId = (result.details as { entry: { id: string } }).entry.id;
+		const vault = new ZeroLlmVault(dbPath);
+		try {
+			const used = await vault.useLogin(entryId, "https://github.com/login", async secret => ({
+				matches: secret.password === "TopSecretVaultPass!42",
+				totpOk: /^\d{6}$/.test(secret.totpCode ?? ""),
+			}));
+			expect(used.result.matches).toBe(true);
+			expect(used.result.totpOk).toBe(true);
+		} finally {
+			vault.close();
+		}
 	});
 });
