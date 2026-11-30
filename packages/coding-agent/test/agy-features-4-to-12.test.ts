@@ -14,7 +14,9 @@ import {
 } from "../src/session/compaction-threshold";
 import { DeferredModelSwitchQueue, InterruptedTurnStore } from "../src/session/interrupted-turn-store";
 import { executePythonWorkflow, RunWorkflowTool } from "../src/tools/run-workflow";
+import { resolveApproval } from "../src/tools/approval";
 import type { ToolSession } from "../src/sdk";
+import { LiveSessionController } from "../src/voice/live-session";
 import { VoiceContextCarryoverBuffer } from "../src/voice/voice-context-carryover";
 
 const tempDirs: string[] = [];
@@ -267,5 +269,38 @@ return {"squared": squared, "total": total}
 		expect(parseArgs(["-r", "abc-123"]).resume).toBe("abc-123");
 		expect(parseArgs(["--resume", "def-456"]).resume).toBe("def-456");
 		expect(parseArgs(["--conversation", "ghi-789"]).resume).toBe("ghi-789");
+	});
+
+	test("Live wiring: resolveApproval enforces outside-workspace policy and LiveSessionController flushes voice carryover on stop()", () => {
+		const ws = makeTempDir("aery-approval-ws-");
+		const looseDir = makeTempDir("aery-approval-loose-");
+		const editTool = { name: "edit_file", approval: "write" as const };
+
+		// Protected .env inside workspace -> must prompt
+		const envDecision = resolveApproval(editTool, { path: path.join(ws, ".env") }, "write", {}, ws);
+		expect(envDecision.policy).toBe("prompt");
+
+		// Replace outside non-VCS folder -> must prompt
+		const looseReplace = resolveApproval(editTool, { path: path.join(looseDir, "notes.txt") }, "write", {}, ws);
+		expect(looseReplace.policy).toBe("prompt");
+
+		// Additive write outside workspace -> allowed
+		const writeTool = { name: "write_file", approval: "write" as const };
+		const looseCreate = resolveApproval(writeTool, { path: path.join(looseDir, "new.txt") }, "write", {}, ws);
+		expect(looseCreate.policy).toBe("allow");
+
+		// LiveSessionController flushes voice carryover context on stop()
+		const live = new LiveSessionController({});
+		let emittedCarryover = "";
+		live.on("carryoverContext", (ctx: string) => {
+			emittedCarryover = ctx;
+		});
+		live.voiceCarryover.record("user", "Deploy v2 after tests pass");
+		live.voiceCarryover.record("assistant", "Understood, I will deploy v2 once green.");
+		live.stop();
+		expect(emittedCarryover).toContain("<voice_call_context>");
+		expect(emittedCarryover).toContain("Deploy v2 after tests pass");
+		expect(live.consumeCarryoverContext()).toContain("Deploy v2 after tests pass");
+		expect(live.consumeCarryoverContext()).toBeNull();
 	});
 });

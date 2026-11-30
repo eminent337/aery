@@ -28,6 +28,7 @@ import {
 import type { AuthStorage } from "../session/auth-storage";
 import { AntigravityLiveTransport, DEFAULT_ANTIGRAVITY_LIVE_MODEL } from "./antigravity-live-transport";
 import { LiveAudioIO, type LiveAudioIOOptions } from "./live-audio-io";
+import { VoiceContextCarryoverBuffer } from "./voice-context-carryover";
 import { LiveScreenFeeder, type LiveScreenSource, type ScreenFeederOptions } from "./screen-feeder";
 import { computeRms } from "./voice-daemon";
 
@@ -397,6 +398,15 @@ export class LiveSessionController extends EventEmitter {
 		await this.client.connect();
 	}
 
+	readonly voiceCarryover = new VoiceContextCarryoverBuffer();
+	#lastCarryoverContext: string | null = null;
+
+	consumeCarryoverContext(): string | null {
+		const ctx = this.#lastCarryoverContext;
+		this.#lastCarryoverContext = null;
+		return ctx;
+	}
+
 	stop(): void {
 		for (const controller of this.inFlightTools.values()) {
 			controller.abort();
@@ -405,6 +415,11 @@ export class LiveSessionController extends EventEmitter {
 		this.screen?.stop();
 		this.audio?.stop();
 		this.client?.disconnect();
+		const carryover = this.voiceCarryover.flushCarryoverMessage();
+		if (carryover) {
+			this.#lastCarryoverContext = carryover;
+			this.emit("carryoverContext", carryover);
+		}
 		this.setState("stopped");
 	}
 
@@ -523,14 +538,17 @@ export class LiveSessionController extends EventEmitter {
 		});
 
 		client.on("inputTranscript", (text: string) => {
+			this.voiceCarryover.record("user", text);
 			this.emit("transcript", { role: "user", text } satisfies LiveTranscriptEvent);
 		});
 
 		client.on("outputTranscript", (text: string) => {
+			this.voiceCarryover.record("assistant", text);
 			this.emit("transcript", { role: "model", text } satisfies LiveTranscriptEvent);
 		});
 
 		client.on("text", (text: string) => {
+			this.voiceCarryover.record("assistant", text);
 			this.emit("transcript", { role: "model", text } satisfies LiveTranscriptEvent);
 		});
 

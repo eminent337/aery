@@ -258,7 +258,9 @@ import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
+import { OrchestratorRouter } from "../config/orchestrator-router";
 import { ProviderFallbackRouter } from "../config/provider-fallback";
+import { ConversationStore, startConversationsApiServer, type ConversationsApiHandle } from "../server/conversations-api";
 import { shouldCompactWithOverride } from "./compaction-threshold";
 import { DeferredModelSwitchQueue, InterruptedTurnStore } from "./interrupted-turn-store";
 import { UsageLedger } from "./usage-ledger";
@@ -1123,9 +1125,26 @@ export class AgentSession {
 		rules: new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules(),
 	});
 	readonly usageLedger = new UsageLedger(path.join(getAgentDir(), "usage-ledger.db"));
+	readonly orchestratorRouter = new OrchestratorRouter(path.join(getAgentDir(), "orchestrator.json"));
+	readonly conversationStore = new ConversationStore(path.join(getAgentDir(), "conversations.db"));
 	readonly deferredModelSwitch = new DeferredModelSwitchQueue();
 	readonly interruptedTurnStore = new InterruptedTurnStore(path.join(getAgentDir(), "interrupted-turns.db"));
 	#providerFallbackRouter: ProviderFallbackRouter | undefined = undefined;
+	static #conversationsApiHandle: ConversationsApiHandle | undefined = undefined;
+
+	static ensureConversationsApiFromEnv(): ConversationsApiHandle | undefined {
+		const rawPort = process.env.AERY_CONVERSATIONS_API_PORT;
+		if (!rawPort) return AgentSession.#conversationsApiHandle;
+		if (AgentSession.#conversationsApiHandle) return AgentSession.#conversationsApiHandle;
+		const port = Number(rawPort);
+		if (!Number.isFinite(port) || port < 0) return undefined;
+		AgentSession.#conversationsApiHandle = startConversationsApiServer({
+			dbPath: path.join(getAgentDir(), "conversations.db"),
+			port,
+			authToken: process.env.AERY_CONVERSATIONS_API_TOKEN || undefined,
+		});
+		return AgentSession.#conversationsApiHandle;
+	}
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
@@ -2373,6 +2392,7 @@ export class AgentSession {
 			// Record token and USD spend into the persistent monthly usage ledger.
 			try {
 				this.interruptedTurnStore.markTurnCompleted(this.sessionId);
+				this.conversationStore.update(this.sessionId, { status: "idle" });
 			} catch {
 				// Best-effort cleanup.
 			}
@@ -5066,8 +5086,18 @@ export class AgentSession {
 				}
 			}
 
-			// Record active in-flight turn for crash/restart auto-resume.
+			// Record active in-flight turn for crash/restart auto-resume & Conversation Management API.
 			try {
+				AgentSession.ensureConversationsApiFromEnv();
+				if (!this.conversationStore.get(this.sessionId)) {
+					this.conversationStore.create({
+						id: this.sessionId,
+						title: expandedText.split("\n")[0]?.slice(0, 80) || "Aery Session",
+						workspace: this.cwd,
+						initialPrompt: expandedText.slice(0, 500),
+					});
+				}
+				this.conversationStore.update(this.sessionId, { status: "running" });
 				this.interruptedTurnStore.markTurnStarted(
 					this.sessionId,
 					expandedText.slice(0, 2000),

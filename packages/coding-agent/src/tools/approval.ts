@@ -7,6 +7,7 @@
  * - format the generic approval prompt body.
  */
 import type { AgentTool, ToolApprovalDecision, ToolTier } from "@aryee337/aery-core";
+import { evaluateOutsideWorkspaceFileAction, type FileEditKind } from "../security/outside-workspace-policy";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@aryee337/aery-core";
 
@@ -91,11 +92,29 @@ function modeApprovesTier(mode: ApprovalMode, tier: ToolTier): boolean {
  * In yolo mode, override-based tool prompts are ignored; user `tools.approval`
  * settings remain authoritative.
  */
+const FILE_TOOL_KINDS: Record<string, FileEditKind> = {
+	read: "read",
+	read_file: "read",
+	write: "create",
+	write_file: "create",
+	edit: "replace",
+	edit_file: "replace",
+	ast_edit: "replace",
+};
+
+function extractFileToolPath(args: unknown): string | undefined {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const rec = args as Record<string, unknown>;
+	const raw = rec.path ?? rec.Path ?? rec.file_path ?? rec.filePath;
+	return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
 export function resolveApproval(
 	tool: ApprovalSubject,
 	args: unknown,
 	mode: ApprovalMode,
 	userConfig: Record<string, unknown> = {},
+	workspaceRoot?: string,
 ): ResolvedApproval {
 	const decision = getToolDecision(tool, args);
 	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
@@ -118,6 +137,34 @@ export function resolveApproval(
 
 	if (userPolicy) {
 		return { policy: userPolicy, tier: decision.tier, override: false };
+	}
+
+	// Smart Auto-Mode outside-workspace & protected-path guard
+	if (mode === "write") {
+		const fileKind = FILE_TOOL_KINDS[tool.name];
+		const targetPath = fileKind ? extractFileToolPath(args) : undefined;
+		if (fileKind && targetPath) {
+			const effectiveKind: FileEditKind =
+				fileKind === "create" &&
+				typeof args === "object" &&
+				args !== null &&
+				(args as Record<string, unknown>).overwrite === true
+					? "replace"
+					: fileKind;
+			const policyCheck = evaluateOutsideWorkspaceFileAction({
+				targetPath,
+				workspaceRoot: workspaceRoot ?? process.cwd(),
+				kind: effectiveKind,
+			});
+			if (policyCheck.decision === "ask") {
+				return {
+					policy: "prompt",
+					tier: decision.tier,
+					override: true,
+					reason: policyCheck.reason,
+				};
+			}
+		}
 	}
 
 	if (modeApprovesTier(mode, decision.tier)) {

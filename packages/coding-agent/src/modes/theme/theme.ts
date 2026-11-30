@@ -2551,7 +2551,7 @@ export function getMarkdownTheme(): MarkdownTheme {
 		return cachedMarkdownTheme;
 	}
 	const markdownTheme: MarkdownTheme = {
-		heading: (text: string) => theme.fg("mdHeading", text),
+		heading: (text: string) => theme.fg("mdHeading", text.replace(/^\s*#{1,6}\s+/, "")),
 		link: (text: string) => theme.fg("mdLink", text),
 		linkUrl: (text: string) => theme.fg("mdLinkUrl", text),
 		code: (text: string) => theme.fg("mdCode", text),

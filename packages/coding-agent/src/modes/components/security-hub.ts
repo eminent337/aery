@@ -20,6 +20,7 @@ import {
 	Text,
 } from "@aryee337/aery-tui";
 import { getAgentDir } from "@aryee337/aery-utils";
+import { OrchestratorRouter } from "../../config/orchestrator-router";
 import { GmailCredentialStore } from "../../connectors/gmail";
 import { getWhatsAppAuthStatus } from "../../connectors/whatsapp";
 import { ProactivityObserver } from "../../cron/proactivity-observer";
@@ -58,6 +59,7 @@ type HubActionId =
 	| "watch_add"
 	| "budget_set"
 	| "budget_report"
+	| "orchestrator_set"
 	| "bugreport";
 
 export interface WizardStep {
@@ -333,6 +335,11 @@ export class SecurityHubComponent extends Container {
 				value: "budget_report",
 				label: "Monthly Usage Ledger Report",
 				description: "Per-provider and per-model token & USD cost breakdown",
+			},
+			{
+				value: "orchestrator_set",
+				label: "Orchestrator: Dual-Model Wizard (Planner -> Executor)",
+				description: "Configure separate Planner & Executor models (e.g. Neon -> Hydrogen)",
 			},
 			{
 				value: "bugreport",
@@ -733,6 +740,41 @@ export class SecurityHubComponent extends Container {
 			case "budget_report":
 				this.#setOutput(handleBudgetCommand("report", ledgerPath), "dim");
 				return;
+
+			case "orchestrator_set": {
+				const orchPath = path.join(this.#agentDir, "orchestrator.json");
+				this.#startWizard({
+					title: "Configure Dual-Model Orchestrator",
+					subtitle: "Assign separate Planner and Executor models (leave Planner empty to disable).",
+					steps: [
+						{
+							key: "planner",
+							label: "Planner Model",
+							hint: "e.g. google-antigravity/gemini-4-neon-high (leave empty to turn off)",
+							optional: true,
+						},
+						{
+							key: "executor",
+							label: "Executor Model",
+							hint: "e.g. google-antigravity/gemini-4-hydrogen-medium (leave empty to match Planner)",
+							optional: true,
+						},
+					],
+					onComplete: vals => {
+						const router = new OrchestratorRouter(orchPath);
+						if (!vals.planner) {
+							router.clear();
+							return "Disabled dual-model Orchestrator.";
+						}
+						router.setConfig({
+							plannerModel: vals.planner,
+							executorModel: vals.executor || vals.planner,
+						});
+						return router.formatStatusLine();
+					},
+				});
+				return;
+			}
 
 			case "bugreport":
 				this.#setOutput(handleBugReportCommand(""), "dim");
