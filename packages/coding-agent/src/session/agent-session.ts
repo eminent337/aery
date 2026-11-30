@@ -18,7 +18,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
+import { curateOwnerMessage } from "../memory/auto-curator";
+import { OwnerMemoryCurator } from "../memory/owner-curator";
 import { TrustGate } from "../security/trust-gate";
+import { TrustRulesStore } from "../security/trust-rules-store";
 import { stopAllContinuousEyeSessions } from "../tools/continuous-eye";
 import { ToolFailureCircuitBreaker, TurnFenceManager, type TurnLease } from "./turn-fence";
 import type {
@@ -1111,7 +1114,9 @@ export class AgentSession {
 	#turnFence = new TurnFenceManager();
 	#activeTurnLease: TurnLease | undefined = undefined;
 	#toolCircuitBreaker = new ToolFailureCircuitBreaker();
-	readonly trustGate = new TrustGate();
+	readonly trustGate = new TrustGate({
+		rules: new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules(),
+	});
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
@@ -4996,6 +5001,12 @@ export class AgentSession {
 		const generation = this.#promptGeneration;
 		this.#toolCircuitBreaker.reset();
 		this.#activeTurnLease = this.#turnFence.acquire(this.sessionId, `turn-${generation}-${Date.now()}`);
+		try {
+			const ownerCurator = new OwnerMemoryCurator(path.join(getAgentDir(), "owner-memory.json"));
+			curateOwnerMessage(ownerCurator, expandedText, `turn-${generation}-${Date.now()}`);
+		} catch {
+			// Best-effort owner memory curation; never block prompt execution.
+		}
 		try {
 			// Flush any pending bash messages before the new prompt
 			this.#flushPendingBashMessages();

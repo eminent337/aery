@@ -28,6 +28,12 @@ import { FermentStore } from "../ferment/store.js";
 import type { Ferment } from "../ferment/types.js";
 import { getMarketplaceArgumentCompletions } from "../marketplace/marketplace.js";
 import type { InteractiveModeContext } from "../modes/types";
+import {
+	handleAccountCommand,
+	handleTrustCommand,
+	handleVaultCommand,
+	handleWatchCommand,
+} from "./helpers/nod-commands";
 import type { ShakeMode } from "../session/shake-types";
 import { globalScheduler } from "../task/schedule/scheduler";
 import { getChangelogPath, parseChangelog } from "../utils/changelog";
@@ -1266,6 +1272,50 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: (_command, runtime) => {
 			void runtime.ctx.showOAuthSelector("logout");
 			runtime.ctx.editor.setText("");
+		},
+	},
+	{
+		name: "account",
+		description: "List or remove individual provider accounts without wiping all",
+		inlineHint: "[list [provider] | remove <id>]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/account\s*/i, "");
+			runtime.ctx.showStatus(handleAccountCommand(args));
+		},
+	},
+	{
+		name: "vault",
+		description: "Manage Zero-LLM Vault logins, TOTP secrets, and cards",
+		inlineHint: "[status | list | add-login ... | remove <id>]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/vault\s*/i, "");
+			runtime.ctx.showStatus(handleVaultCommand(args));
+		},
+	},
+	{
+		name: "trust",
+		description: "Manage persistent standing TrustGate rules (allow/ask/forbid)",
+		inlineHint: "[list | add <allow|ask|forbid> <pattern> <desc> | remove <id>]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/trust\s*/i, "");
+			runtime.ctx.showStatus(handleTrustCommand(args));
+		},
+	},
+	{
+		name: "watch",
+		description: "Manage change-only Proactivity Observer watched sources",
+		inlineHint: "[list | add <id> <name> | remove <id>]",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const args = command.text.replace(/^\/watch\s*/i, "");
+			runtime.ctx.showStatus(handleWatchCommand(args));
 		},
 	},
 	{

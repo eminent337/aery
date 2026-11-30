@@ -1,0 +1,173 @@
+/**
+ * Slash command helpers for /account, /vault, /trust, and /watch.
+ */
+
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getAgentDbPath, getAgentDir } from "@aryee337/aery-utils/dirs";
+import { ProactivityObserver } from "../../cron/proactivity-observer";
+import { TrustRulesStore } from "../../security/trust-rules-store";
+import { ZeroLlmVault } from "../../security/vault";
+
+export function handleAccountCommand(argsText: string, dbPath = getAgentDbPath()): string {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "list").toLowerCase();
+
+	if (!fs.existsSync(dbPath)) {
+		return "No credential database found yet. Use /login to authenticate a provider.";
+	}
+
+	const db = new Database(dbPath);
+	try {
+		if (sub === "remove" || sub === "rm" || sub === "delete") {
+			const id = Number(parts[1]);
+			if (!Number.isInteger(id) || id <= 0) {
+				return "Usage: /account remove <credential-id> (run /account list to see IDs)";
+			}
+			const res = db
+				.query(
+					"UPDATE auth_credentials SET disabled_cause = 'removed via /account' WHERE id = ? AND disabled_cause IS NULL",
+				)
+				.run(id);
+			return res.changes > 0
+				? `Removed account #${id}. Restart or run /model to refresh provider catalogs.`
+				: `No active account found with ID #${id}.`;
+		}
+
+		const providerFilter = sub === "list" ? parts[1] : parts[0];
+		const rows = (
+			providerFilter
+				? db
+						.query(
+							"SELECT id, provider, credential_type, identity_key FROM auth_credentials WHERE disabled_cause IS NULL AND provider = ? ORDER BY provider, id",
+						)
+						.all(providerFilter)
+				: db
+						.query(
+							"SELECT id, provider, credential_type, identity_key FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY provider, id",
+						)
+						.all()
+		) as Array<{ id: number; provider: string; credential_type: string; identity_key: string | null }>;
+
+		if (rows.length === 0) {
+			return providerFilter
+				? `No active stored accounts for provider "${providerFilter}".`
+				: "No active stored accounts. Use /login to sign in.";
+		}
+
+		const lines = rows.map(
+			r => `- #${r.id}  ${r.provider} (${r.credential_type})  ${r.identity_key ?? "unnamed"}`,
+		);
+		return `Active accounts (${rows.length}):\n${lines.join("\n")}\n\nTip: /account remove <id> removes one account without wiping the others.`;
+	} finally {
+		db.close();
+	}
+}
+
+export function handleVaultCommand(argsText: string, vaultPath = path.join(getAgentDir(), "vault.db")): string {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "status").toLowerCase();
+	const vault = new ZeroLlmVault(vaultPath);
+	try {
+		if (sub === "status") {
+			const all = vault.listMetadata();
+			const logins = all.filter(e => e.kind === "login").length;
+			const cards = all.filter(e => e.kind === "card").length;
+			return `Zero-LLM Vault: ${logins} logins, ${cards} cards stored (AES-256-GCM encrypted).`;
+		}
+		if (sub === "list") {
+			const all = vault.listMetadata();
+			if (all.length === 0) return "Zero-LLM Vault is empty. Use /vault add-login <label> <origin> <username> <password> [totpSecret]";
+			return all
+				.map(e =>
+					e.kind === "login"
+						? `- [${e.id}] login "${e.label}" (${e.origin}) user=${e.username} totp=${e.hasTotp ? "yes" : "no"}`
+						: `- [${e.id}] card "${e.label}" (${e.cardholder}, ending ${e.last4})`,
+				)
+				.join("\n");
+		}
+		if (sub === "add-login") {
+			const [, label, origin, username, password, totpSecret] = parts;
+			if (!label || !origin || !username || !password) {
+				return "Usage: /vault add-login <label> <origin> <username> <password> [totpSecret]";
+			}
+			const entry = vault.addLogin({ label, origin, username, password, totpSecret });
+			return `Saved login "${entry.label}" (${entry.origin}) [id=${entry.id}] in Zero-LLM Vault.`;
+		}
+		if (sub === "remove" || sub === "rm") {
+			const id = parts[1];
+			if (!id) return "Usage: /vault remove <id>";
+			return vault.remove(id) ? `Removed vault entry "${id}".` : `Vault entry "${id}" not found.`;
+		}
+		return "Usage: /vault [status | list | add-login <label> <origin> <user> <pass> [totp] | remove <id>]";
+	} finally {
+		vault.close();
+	}
+}
+
+export function handleTrustCommand(
+	argsText: string,
+	rulesPath = path.join(getAgentDir(), "trust-rules.json"),
+): string {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "list").toLowerCase();
+	const store = new TrustRulesStore(rulesPath);
+
+	if (sub === "list") {
+		const rules = store.list();
+		if (rules.length === 0) {
+			return "No standing trust rules configured. Use /trust add <allow|ask|forbid> <actionRegex> <description>";
+		}
+		return rules.map(r => `- [${r.id}] ${r.effect.toUpperCase()} /${r.pattern}/i - ${r.description}`).join("\n");
+	}
+	if (sub === "add") {
+		const effect = parts[1]?.toLowerCase();
+		const pattern = parts[2];
+		const description = parts.slice(3).join(" ");
+		if ((effect !== "allow" && effect !== "ask" && effect !== "forbid") || !pattern) {
+			return "Usage: /trust add <allow|ask|forbid> <actionRegex> <description>";
+		}
+		const created = store.add({ effect, pattern, description });
+		return `Added standing rule [${created.id}]: ${created.effect.toUpperCase()} /${created.pattern}/i (${created.description})`;
+	}
+	if (sub === "remove" || sub === "rm") {
+		const id = parts[1];
+		if (!id) return "Usage: /trust remove <rule-id>";
+		return store.remove(id) ? `Removed trust rule "${id}".` : `Trust rule "${id}" not found.`;
+	}
+	return "Usage: /trust [list | add <allow|ask|forbid> <pattern> <description> | remove <id>]";
+}
+
+export function handleWatchCommand(
+	argsText: string,
+	dbPath = path.join(getAgentDir(), "observer.db"),
+): string {
+	const parts = argsText.trim().split(/\s+/).filter(Boolean);
+	const sub = (parts[0] ?? "list").toLowerCase();
+	const observer = new ProactivityObserver(dbPath);
+	try {
+		if (sub === "list") {
+			const sources = observer.listSources();
+			if (sources.length === 0) return "No watched sources. Use /watch add <id> <name>";
+			return sources
+				.map(s => `- [${s.id}] ${s.name} (checks=${s.checkCount}, changes=${s.changeCount})`)
+				.join("\n");
+		}
+		if (sub === "add") {
+			const id = parts[1];
+			const name = parts.slice(2).join(" ") || id;
+			if (!id) return "Usage: /watch add <id> <name>";
+			const created = observer.registerSource(id, name);
+			return `Registered change-only watch "${created.id}" (${created.name}).`;
+		}
+		if (sub === "remove" || sub === "rm") {
+			const id = parts[1];
+			if (!id) return "Usage: /watch remove <id>";
+			return observer.removeSource(id) ? `Removed watch "${id}".` : `Watch "${id}" not found.`;
+		}
+		return "Usage: /watch [list | add <id> <name> | remove <id>]";
+	} finally {
+		observer.close();
+	}
+}

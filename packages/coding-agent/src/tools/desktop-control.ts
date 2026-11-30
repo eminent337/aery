@@ -4713,6 +4713,14 @@ async function executeLiveAction(
 	if (params.key !== undefined && params.keys === undefined) {
 		params.keys = params.key;
 	}
+	const KEYSTROKE_ACTIONS = new Set(["type_text", "type", "press_key", "press", "key", "hotkey"]);
+	if (KEYSTROKE_ACTIONS.has(action)) {
+		assertDesktopActionSafe({
+			action,
+			windowTitle: typeof params.window === "string" ? params.window : undefined,
+			appClass: typeof params.app === "string" ? params.app : undefined,
+		});
+	}
 	if (params.click_count !== undefined && params.count === undefined) {
 		params.count = params.click_count;
 	}
