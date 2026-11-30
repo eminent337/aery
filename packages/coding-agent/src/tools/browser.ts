@@ -349,29 +349,30 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					fillFields: async fields => {
 						const payloadJson = JSON.stringify(fields);
 						const fillCode = `
-const cfg = ${payloadJson};
-const fill = (selector, value) => {
-  if (!selector || typeof value !== "string") return false;
-  const el = document.querySelector(selector);
-  if (!el) return false;
-  el.focus();
-  el.value = value;
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  return true;
-};
-const filledUsername = fill(cfg.usernameSelector, cfg.username);
-const filledPassword = fill(cfg.passwordSelector, cfg.password);
-const filledTotp = cfg.totpSelector && cfg.totpCode ? fill(cfg.totpSelector, cfg.totpCode) : false;
-let submitted = false;
-if (cfg.submitSelector) {
-  const btn = document.querySelector(cfg.submitSelector);
-  if (btn && typeof btn.click === "function") {
-    btn.click();
-    submitted = true;
+return await page.evaluate((cfg) => {
+  const fill = (selector, value) => {
+    if (!selector || typeof value !== "string") return false;
+    const el = document.querySelector(selector);
+    if (!el) return false;
+    el.focus();
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  };
+  const filledUsername = fill(cfg.usernameSelector, cfg.username);
+  const filledPassword = fill(cfg.passwordSelector, cfg.password);
+  const filledTotp = cfg.totpSelector && cfg.totpCode ? fill(cfg.totpSelector, cfg.totpCode) : false;
+  let submitted = false;
+  if (cfg.submitSelector) {
+    const btn = document.querySelector(cfg.submitSelector);
+    if (btn && typeof btn.click === "function") {
+      btn.click();
+      submitted = true;
+    }
   }
-}
-return { filledUsername, filledPassword, filledTotp, submitted };
+  return { filledUsername, filledPassword, filledTotp, submitted };
+}, ${payloadJson});
 `;
 						const { returnValue } = await runInTab(name, {
 							code: fillCode,

@@ -15,6 +15,8 @@ import { ProactivityObserver } from "../src/cron/proactivity-observer";
 import { createCronScheduler } from "../src/cron/scheduler";
 import type { CronJobStore } from "../src/cron/types";
 import { handleGmailCommand } from "../src/slash-commands/helpers/nod-commands";
+import { SpendingLimitError, UsageLedger } from "../src/session/usage-ledger";
+import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
 import type { ToolSession } from "../src/sdk";
 
@@ -251,5 +253,40 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(alerts[0]).toContain("Degraded performance on API");
 
 		observer.close();
+	});
+
+	test("UsageLedger enforces monthly spending cap and throws SpendingLimitError when exceeded", () => {
+		const dir = makeTempDir("aery-budget-gate-");
+		const ledger = new UsageLedger(path.join(dir, "usage-ledger.db"));
+		try {
+			ledger.setMonthlyLimitUsd(1.0);
+			ledger.record({
+				provider: "openai",
+				modelId: "gpt-5.4",
+				inputTokens: 1000,
+				outputTokens: 500,
+				costUsd: 0.4,
+			});
+			expect(() => ledger.assertWithinMonthlyBudget()).not.toThrow();
+
+			ledger.record({
+				provider: "openai",
+				modelId: "gpt-5.4",
+				inputTokens: 2000,
+				outputTokens: 1000,
+				costUsd: 0.65,
+			});
+			expect(() => ledger.assertWithinMonthlyBudget()).toThrow(SpendingLimitError);
+		} finally {
+			ledger.close();
+		}
+	});
+
+	test("BrowserTool validates vault_fill entry_id and open tab before touching vault", async () => {
+		const tool = new BrowserTool({ cwd: process.cwd() } as ToolSession);
+		await expect(tool.execute("b1", { action: "vault_fill" })).rejects.toThrow(/Missing required parameter 'entry_id'/);
+		await expect(
+			tool.execute("b2", { action: "vault_fill", name: "nonexistent-tab", entry_id: "entry-1" }),
+		).rejects.toThrow(/No open browser tab/);
 	});
 });
