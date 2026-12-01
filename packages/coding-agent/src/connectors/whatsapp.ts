@@ -288,6 +288,19 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			state: unknown;
 			saveCreds: () => Promise<void>;
 		}>;
+		const fetchLatestBaileysVersion = mod.fetchLatestBaileysVersion as
+			| (() => Promise<{ version: [number, number, number] }>)
+			| undefined;
+
+		let version: [number, number, number] | undefined;
+		if (fetchLatestBaileysVersion) {
+			try {
+				const latest = await fetchLatestBaileysVersion();
+				version = latest.version;
+			} catch {
+				// Fall back to Baileys bundled default version if offline.
+			}
+		}
 
 		const noop = () => {};
 		const silentLogger: Record<string, unknown> = {
@@ -305,6 +318,7 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		const { state, saveCreds } = await useMultiFileAuthState(this.#authDir);
 		const sock = makeWASocket({
 			auth: state,
+			...(version ? { version } : {}),
 			printQRInTerminal: false,
 			logger: silentLogger,
 			browser: ["Aery", "Desktop", "1.0.0"],
@@ -315,11 +329,21 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			void saveCreds();
 		});
 		sock.ev.on("connection.update", (update: unknown) => {
-			const u = update as { qr?: string; connection?: "open" | "close" | "connecting" };
+			const u = update as {
+				qr?: string;
+				connection?: "open" | "close" | "connecting";
+				lastDisconnect?: { error?: { output?: { statusCode?: number } } };
+			};
 			if (u?.qr) {
 				callbacks.onQr(u.qr);
 			}
 			if (u?.connection) {
+				const statusCode = u.lastDisconnect?.error?.output?.statusCode;
+				if (u.connection === "close" && statusCode === 515) {
+					// WhatsApp requires a single stream restart right after QR scan completes.
+					void this.connect(callbacks);
+					return;
+				}
 				callbacks.onConnectionChange?.(u.connection);
 			}
 		});
