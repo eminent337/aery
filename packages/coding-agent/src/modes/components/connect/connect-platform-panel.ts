@@ -422,18 +422,27 @@ export class ConnectPlatformPanel extends Container {
 					? "Set Slack App Token"
 					: "Set Security Passcode";
 
-		this.#inputPrompt = new Text(theme.bold(`  ${title}:`), 0, 0);
+		this.#inputPrompt = new Text(theme.bold(`  ${title} (masked):`), 0, 0);
 		this.addChild(this.#inputPrompt);
 		this.addChild(new Spacer(1));
 
+		this.#maskedBuffer = "";
 		this.#input = new Input();
 		this.#input.onSubmit = async val => {
-			const trimmed = val.trim();
+			const trimmed = (this.#maskedBuffer ?? val).trim();
+			this.#maskedBuffer = null;
 			if (mode === "add-bot-token" && trimmed) {
 				this.stateManager.addBotToken(this.platform.id, trimmed);
 				this.#statusText = new Text(theme.fg("success", `  ✓ Added ${getBotDisplayName(trimmed)}.`), 0, 0);
 			} else if (mode === "app-token") {
-				// save app token
+				this.stateManager.setSlackAppToken(trimmed || undefined);
+				this.#statusText = new Text(
+					trimmed
+						? theme.fg("success", "  ✓ Slack App Token saved.")
+						: theme.fg("muted", "  ○ Slack App Token cleared."),
+					0,
+					0,
+				);
 			} else if (mode === "passcode") {
 				this.stateManager.setPasscode(trimmed || undefined);
 				this.#statusText = new Text(

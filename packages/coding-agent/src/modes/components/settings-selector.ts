@@ -935,6 +935,13 @@ export class SettingsSelectorComponent extends Container {
 		}
 
 		if (this.#connectComponent) {
+			if (
+				!this.#connectComponent.isSubpanelActive() &&
+				(matchesKey(data, "tab") || matchesKey(data, "shift+tab"))
+			) {
+				this.#tabBar.handleInput(data);
+				return;
+			}
 			this.#connectComponent.handleInput(data);
 			return;
 		}

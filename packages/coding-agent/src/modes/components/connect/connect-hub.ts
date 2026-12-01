@@ -26,6 +26,7 @@ export class ConnectHub extends Container {
 
 	#tabBar!: TabBar;
 	#footer: Component[] = [];
+	#contentContainer = new Container();
 	#selectList: SelectList | null = null;
 	#activePanel: ConnectPlatformPanel | null = null;
 
@@ -38,27 +39,32 @@ export class ConnectHub extends Container {
 	) {
 		super();
 		this.#stateManager = new ConnectStateManager(cwd, sessionFile);
+		const initialPlatforms = this.#stateManager.loadPlatformsSync();
 		this.#state = {
 			activeTab: "platforms",
-			platforms: [],
+			platforms: initialPlatforms,
 			selectedPlatform: null,
-			isLoading: true,
+			isLoading: false,
 		};
 		this.#buildShell();
-		void this.#load();
+		this.#refreshTabCounts();
+		this.#refreshContent();
+	}
+
+	isSubpanelActive(): boolean {
+		return this.#activePanel !== null;
 	}
 
 	#buildShell(): void {
 		this.clear();
 
-		// Top chrome: border + title
-		this.addChild(new DynamicBorder());
-		this.addChild(new Text(theme.bold(theme.fg("accent", "  ⚡ Chat Platform Connectors Hub")), 0, 0));
+		// Clean header (no duplicate outer DynamicBorder — SettingsSelectorComponent provides it)
+		this.addChild(new Text(theme.bold(theme.fg("accent", "⚡ Platform Connectors")), 0, 0));
 		this.addChild(
-			new Text(theme.fg("dim", "  Bridge your live Aery agent to Slack, Telegram, WhatsApp, and Gmail"), 0, 0),
+			new Text(theme.fg("muted", "Bridge your live Aery agent to Slack, Telegram, WhatsApp, and Gmail"), 0, 0),
 		);
 
-		// Tab bar at top
+		// Sub-tab bar: All Platforms vs Active Connections
 		const tabs = this.#buildTabs();
 		this.#tabBar = new TabBar("", tabs, getTabBarTheme());
 		this.#tabBar.showHint = false;
@@ -72,12 +78,12 @@ export class ConnectHub extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(this.#tabBar);
 		this.addChild(new Spacer(1));
+		this.addChild(this.#contentContainer);
 
-		// Footer: hint + bottom border
+		// Footer hint
 		this.#footer = [
 			new Spacer(1),
-			new Text(theme.fg("dim", "  ↑/↓: navigate · Enter: configure/connect · Tab: switch tab · Esc: close"), 0, 0),
-			new DynamicBorder(),
+			new Text(theme.fg("dim", "↑/↓: select · Enter: open · ←/→: filter active · Tab: next settings tab · Esc: close"), 0, 0),
 		];
 		for (const child of this.#footer) {
 			this.addChild(child);
@@ -88,7 +94,7 @@ export class ConnectHub extends Container {
 		const activeCount = this.#state.platforms.filter(p => p.status === "connected").length;
 		return [
 			{ id: "platforms", label: `✦ All Platforms (${this.#state.platforms.length})` },
-			{ id: "active", label: `● Active Connections (${activeCount})` },
+			{ id: "active", label: `● Active (${activeCount})` },
 		];
 	}
 
@@ -99,36 +105,11 @@ export class ConnectHub extends Container {
 		this.#tabBar.setActiveIndex(tabIds.indexOf(this.#state.activeTab));
 	}
 
-	async #load(): Promise<void> {
-		this.#setContent(() => {
-			this.addChild(new Text(theme.fg("accent", "  Loading platform connectors..."), 0, 0));
-		});
-		this.onRequestRender?.();
-
-		this.#state.platforms = await this.#stateManager.loadPlatforms();
-		this.#state.isLoading = false;
-		this.#refreshTabCounts();
-		this.#refreshContent();
-		this.onRequestRender?.();
-	}
-
 	#setContent(build: () => void): void {
-		if (this.#selectList) {
-			this.removeChild(this.#selectList);
-			this.#selectList = null;
-		}
-		if (this.#activePanel) {
-			this.removeChild(this.#activePanel);
-			this.#activePanel = null;
-		}
-
-		for (const child of this.#footer) {
-			this.removeChild(child);
-		}
+		this.#contentContainer.clear();
+		this.#selectList = null;
+		this.#activePanel = null;
 		build();
-		for (const child of this.#footer) {
-			this.addChild(child);
-		}
 	}
 
 	#refreshContent(): void {
@@ -139,13 +120,13 @@ export class ConnectHub extends Container {
 
 		if (displayedPlatforms.length === 0) {
 			this.#setContent(() => {
-				this.addChild(
+				this.#contentContainer.addChild(
 					new Text(
 						theme.fg(
 							"muted",
 							this.#state.activeTab === "active"
-								? "  No active platform connections. Select a platform to connect."
-								: "  No platforms available.",
+								? "No active connections yet. Press ← to view All Platforms and connect one."
+								: "No platforms available.",
 						),
 						0,
 						0,
@@ -175,7 +156,7 @@ export class ConnectHub extends Container {
 					if (found) this.#openPlatformPanel(found);
 				};
 				this.#selectList.onCancel = () => this.onClose?.();
-				this.addChild(this.#selectList);
+				this.#contentContainer.addChild(this.#selectList);
 			});
 		}
 
@@ -187,22 +168,15 @@ export class ConnectHub extends Container {
 			this.#activePanel = new ConnectPlatformPanel(
 				platform,
 				this.#stateManager,
-				async statusMsg => {
+				statusMsg => {
 					this.#state.statusMessage = statusMsg;
-					this.#state.isLoading = true;
-					this.#setContent(() => {
-						this.addChild(new Text(theme.fg("accent", "  Updating connector state..."), 0, 0));
-					});
-					this.onRequestRender?.();
-
-					this.#state.platforms = await this.#stateManager.loadPlatforms();
-					this.#state.isLoading = false;
+					this.#state.platforms = this.#stateManager.loadPlatformsSync();
 					this.#refreshTabCounts();
 					this.#refreshContent();
 				},
 				() => this.onRequestRender?.(),
 			);
-			this.addChild(this.#activePanel);
+			this.#contentContainer.addChild(this.#activePanel);
 		});
 		this.onRequestRender?.();
 	}
@@ -213,12 +187,7 @@ export class ConnectHub extends Container {
 			return;
 		}
 
-		if (
-			matchesKey(data, "tab") ||
-			matchesKey(data, "shift+tab") ||
-			matchesKey(data, "left") ||
-			matchesKey(data, "right")
-		) {
+		if (matchesKey(data, "left") || matchesKey(data, "right")) {
 			this.#tabBar.handleInput(data);
 			this.onRequestRender?.();
 			return;

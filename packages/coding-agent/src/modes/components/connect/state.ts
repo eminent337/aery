@@ -91,7 +91,7 @@ export class ConnectStateManager {
 		this.saveBotTokens(platformId, current);
 	}
 
-	async loadPlatforms(): Promise<PlatformConfig[]> {
+	loadPlatformsSync(): PlatformConfig[] {
 		const slackTokens = this.getBotTokens("slack");
 		const telegramTokens = this.getBotTokens("telegram");
 		const slackAppToken = settings.get("connectors.slack.appToken" as any) as string | undefined;
@@ -165,6 +165,14 @@ export class ConnectStateManager {
 				bots: [],
 			},
 		];
+	}
+
+	async loadPlatforms(): Promise<PlatformConfig[]> {
+		return this.loadPlatformsSync();
+	}
+
+	setSlackAppToken(appToken?: string): void {
+		settings.set("connectors.slack.appToken" as any, appToken?.trim() || (undefined as any));
 	}
 
 	getPasscode(): string {
