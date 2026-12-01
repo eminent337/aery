@@ -236,10 +236,26 @@ export class GmailBrowserClient {
 		const maxResults = Math.min(Math.max(options.maxResults ?? 10, 1), 50);
 		const url = buildGmailSearchUrl(options.query);
 		return this.#withGmailPage(url, async page => {
-			// Wait a bit more for search results rows to populate
-			await new Promise(r => setTimeout(r, 1_000));
+			// Gmail's SPA loads search results asynchronously after div[role="main"] mounts.
+			// Poll until either message rows (tr.zA) appear or Gmail's empty-state cell (td.TC) renders.
+			const waitDeadline = Date.now() + 18_000;
+			while (Date.now() < waitDeadline) {
+				const state = await page
+					.evaluate(() => {
+						const mains = Array.from(document.querySelectorAll('div[role="main"]'));
+						const activeMain = mains.find(m => (m as HTMLElement).offsetParent !== null) ?? mains[0];
+						const rowCount = activeMain ? activeMain.querySelectorAll("tr.zA").length : 0;
+						const emptyCell = activeMain?.querySelector("td.TC")?.textContent?.trim() ?? "";
+						return { rowCount, hasEmptyState: emptyCell.length > 0 };
+					})
+					.catch(() => ({ rowCount: 0, hasEmptyState: false }));
+				if (state.rowCount > 0 || state.hasEmptyState) break;
+				await new Promise(r => setTimeout(r, 400));
+			}
 			const rows = await page.evaluate((limit: number) => {
-				const trs = Array.from(document.querySelectorAll('div[role="main"] tr.zA')).slice(0, limit);
+				const mains = Array.from(document.querySelectorAll('div[role="main"]'));
+				const activeMain = mains.find(m => (m as HTMLElement).offsetParent !== null) ?? mains[0];
+				const trs = Array.from((activeMain ?? document).querySelectorAll("tr.zA")).slice(0, limit);
 				return trs.map((tr, idx) => {
 					const senderEl =
 						tr.querySelector("span[email]") ??
