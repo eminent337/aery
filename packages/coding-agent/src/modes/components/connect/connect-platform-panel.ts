@@ -7,7 +7,14 @@
 import * as path from "node:path";
 import { Container, Input, type SelectItem, SelectList, Spacer, Text } from "@aryee337/aery-tui";
 import { getAgentDir } from "@aryee337/aery-utils";
-import { clearWhatsAppAuth, getWhatsAppAuthStatus, startWhatsAppQrPairingSession } from "../../../connectors/whatsapp.js";
+import {
+	clearWhatsAppAuth,
+	getWhatsAppAuthStatus,
+	isLiveWhatsAppListenerRunning,
+	startLiveWhatsAppListener,
+	startWhatsAppQrPairingSession,
+	stopLiveWhatsAppListener,
+} from "../../../connectors/whatsapp.js";
 import { getSelectListTheme, theme } from "../../../modes/theme/theme.js";
 import { handleGmailCommand } from "../../../slash-commands/helpers/nod-commands.js";
 import { DynamicBorder } from "../dynamic-border.js";
@@ -466,10 +473,15 @@ export class ConnectPlatformPanel extends Container {
 	#buildWhatsAppMenu(): void {
 		const waDir = path.join(getAgentDir(), "whatsapp-auth");
 		const linked = getWhatsAppAuthStatus(waDir).linked;
+		const listening = isLiveWhatsAppListenerRunning();
 		this.platform.status = linked ? "connected" : "disconnected";
 
 		this.addChild(new DynamicBorder());
-		const statusIcon = linked ? theme.fg("success", "● Linked") : theme.fg("muted", "○ Disconnected");
+		const statusIcon = listening
+			? theme.fg("success", "● Live Listening")
+			: linked
+				? theme.fg("success", "● Linked (Idle)")
+				: theme.fg("muted", "○ Disconnected");
 		this.addChild(
 			new Text(
 				`${this.platform.icon} ${theme.bold(this.platform.name)}  ${theme.fg("dim", `[${this.platform.mode}]`)}  ${statusIcon}`,
@@ -484,9 +496,27 @@ export class ConnectPlatformPanel extends Container {
 		}
 
 		const options: SelectItem[] = [
+			...(linked && !listening
+				? [
+						{
+							value: "wa-start-listener",
+							label: "▶ Start Live WhatsApp Chat Listener",
+							description: "Chat with Aery directly from WhatsApp (Message Yourself)",
+						},
+					]
+				: []),
+			...(listening
+				? [
+						{
+							value: "wa-stop-listener",
+							label: "■ Stop Live WhatsApp Listener",
+							description: "Pause incoming WhatsApp message handling (stays paired)",
+						},
+					]
+				: []),
 			{
 				value: "wa-qr",
-				label: "▶ Pair / Connect via QR Code",
+				label: linked ? "↻ Re-Pair via QR Code" : "▶ Pair / Connect via QR Code",
 				description: "Opens crisp auto-refreshing SVG QR code in your browser",
 			},
 			...(linked
@@ -494,7 +524,7 @@ export class ConnectPlatformPanel extends Container {
 						{
 							value: "wa-disconnect",
 							label: "✖ Unlink / Disconnect Device",
-							description: "Clear ~/.aery/agent/whatsapp-auth and unlink device",
+							description: "Stop listener, clear ~/.aery/agent/whatsapp-auth, and unlink device",
 						},
 					]
 				: []),
@@ -511,7 +541,51 @@ export class ConnectPlatformPanel extends Container {
 				this.onDone();
 				return;
 			}
+			if (item.value === "wa-start-listener") {
+				this.#statusText = new Text(theme.fg("accent", "  ⏳ Starting live WhatsApp listener..."), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				try {
+					const { selfJid } = await startLiveWhatsAppListener({
+						authDir: waDir,
+						onPrompt: async text => {
+							const proc = Bun.spawn(["aery", "-p", text, "--no-session"], {
+								stdout: "pipe",
+								stderr: "pipe",
+							});
+							const [out, err] = await Promise.all([
+								new Response(proc.stdout).text(),
+								new Response(proc.stderr).text(),
+							]);
+							await proc.exited;
+							return out.trim() || err.trim() || "Done.";
+						},
+					});
+					this.#statusText = new Text(
+						theme.fg("success", `  ✓ Live listener active for ${selfJid ?? "your account"}. Message Yourself on WhatsApp to chat with Aery!`),
+						0,
+						0,
+					);
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✖ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+				}
+				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
+			if (item.value === "wa-stop-listener") {
+				await stopLiveWhatsAppListener();
+				this.#statusText = new Text(theme.fg("success", "  ✓ Live WhatsApp listener stopped."), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
 			if (item.value === "wa-disconnect") {
+				await stopLiveWhatsAppListener();
 				clearWhatsAppAuth(waDir);
 				this.#statusText = new Text(theme.fg("success", "  ✓ WhatsApp unlinked."), 0, 0);
 				this.#buildMenu();

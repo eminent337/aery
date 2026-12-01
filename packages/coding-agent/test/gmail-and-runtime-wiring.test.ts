@@ -20,6 +20,8 @@ import { handleGmailCommand, handleWhatsAppCommand } from "../src/slash-commands
 import { SpendingLimitError, UsageLedger } from "../src/session/usage-ledger";
 import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
+import { WhatsAppTool } from "../src/tools/whatsapp";
+import { normalizeWhatsAppJid } from "../src/connectors/whatsapp";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
 import { SecurityHubComponent } from "../src/modes/components/security-hub";
@@ -540,5 +542,23 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		const platforms = await connectMgr.loadPlatforms();
 		const platformIds = platforms.map(p => p.id);
 		expect(platformIds).toEqual(["slack", "telegram", "whatsapp", "gmail"]);
+	});
+
+	test("WhatsAppTool normalizes phone numbers, reports status, and blocks external send via TrustGate", async () => {
+		expect(normalizeWhatsAppJid("+233 55 955 0641")).toBe("233559550641@s.whatsapp.net");
+		expect(normalizeWhatsAppJid("12345@g.us")).toBe("12345@g.us");
+
+		const dir = makeTempDir("aery-wa-tool-");
+		fs.writeFileSync(path.join(dir, "creds.json"), JSON.stringify({ me: { id: "233559550641:19@s.whatsapp.net" } }));
+
+		const tool = new WhatsAppTool(undefined, dir);
+		const statusRes = await tool.execute("wa-1", { action: "status" });
+		const statusText = statusRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(statusText).toContain("WhatsApp linked (233559550641@s.whatsapp.net)");
+
+		// External recipient must be blocked by TrustGate without confirmation
+		await expect(
+			tool.execute("wa-2", { action: "send", to: "+15551234567", text: "Hello stranger" }),
+		).rejects.toThrow(/TrustGate/);
 	});
 });

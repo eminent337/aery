@@ -354,19 +354,28 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		});
 		sock.ev.on("messages.upsert", (upsert: unknown) => {
 			const payload = upsert as {
+				type?: string;
 				messages?: Array<{
-					key?: { remoteJid?: string; fromMe?: boolean };
+					key?: { id?: string; remoteJid?: string; fromMe?: boolean };
 					pushName?: string;
 					message?: { conversation?: string; extendedTextMessage?: { text?: string } };
 					messageTimestamp?: number;
 				}>;
 			};
+			if (payload?.type && payload.type !== "notify") return;
+			const selfJid = getSelfWhatsAppJid(this.#authDir);
 			for (const m of payload?.messages ?? []) {
-				if (m.key?.fromMe || !m.key?.remoteJid) continue;
+				const remoteJid = m.key?.remoteJid;
+				if (!remoteJid) continue;
+				const msgId = m.key?.id;
+				if (msgId && this.#sentMessageIds.has(msgId)) continue;
+				const isSelfChat = Boolean(selfJid && remoteJid === selfJid);
+				if (m.key?.fromMe && !isSelfChat) continue;
 				const text = m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? "";
 				if (!text.trim()) continue;
+				if (text.startsWith(AERY_WHATSAPP_REPLY_PREFIX)) continue;
 				void callbacks.onMessage({
-					jid: m.key.remoteJid,
+					jid: remoteJid,
 					senderName: m.pushName,
 					text,
 					timestamp: typeof m.messageTimestamp === "number" ? m.messageTimestamp * 1000 : Date.now(),
@@ -375,16 +384,181 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		});
 	}
 
+	readonly #sentMessageIds = new Set<string>();
+
 	async sendMessage(jid: string, text: string): Promise<void> {
 		if (!this.#sock?.sendMessage) {
 			throw new Error("WhatsApp socket is not connected.");
 		}
-		await this.#sock.sendMessage(jid, { text });
+		const sent = (await this.#sock.sendMessage(jid, { text })) as { key?: { id?: string } } | undefined;
+		if (sent?.key?.id) {
+			this.#sentMessageIds.add(sent.key.id);
+			if (this.#sentMessageIds.size > 200) {
+				const first = this.#sentMessageIds.values().next().value;
+				if (first) this.#sentMessageIds.delete(first);
+			}
+		}
 	}
 
 	async disconnect(): Promise<void> {
 		this.#sock?.end?.();
 		this.#sock = null;
+	}
+}
+
+export const AERY_WHATSAPP_REPLY_PREFIX = "[Aery] ";
+
+export function normalizeWhatsAppJid(recipient: string): string {
+	const trimmed = recipient.trim();
+	if (trimmed.includes("@")) return trimmed;
+	const digits = trimmed.replace(/[^\d]/g, "");
+	if (!digits) {
+		throw new Error(`Invalid WhatsApp recipient: ${recipient}`);
+	}
+	return `${digits}@s.whatsapp.net`;
+}
+
+export function getSelfWhatsAppJid(authDir: string): string | null {
+	const credsFile = path.join(authDir, "creds.json");
+	if (!fs.existsSync(credsFile)) return null;
+	try {
+		const parsed = JSON.parse(fs.readFileSync(credsFile, "utf8")) as { me?: { id?: string } };
+		const raw = parsed.me?.id;
+		if (!raw) return null;
+		return raw.replace(/:\d+@/, "@");
+	} catch {
+		return null;
+	}
+}
+
+let activeLiveWhatsAppAdapter: BaileysWhatsAppAdapter | null = null;
+let activeLiveWhatsAppRunning = false;
+
+export function isLiveWhatsAppListenerRunning(): boolean {
+	return activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter !== null;
+}
+
+export async function stopLiveWhatsAppListener(): Promise<boolean> {
+	if (!activeLiveWhatsAppAdapter) {
+		activeLiveWhatsAppRunning = false;
+		return false;
+	}
+	const adapter = activeLiveWhatsAppAdapter;
+	activeLiveWhatsAppAdapter = null;
+	activeLiveWhatsAppRunning = false;
+	await adapter.disconnect().catch(() => {});
+	return true;
+}
+
+/**
+ * Start a live always-on WhatsApp listener using the saved `~/.aery/agent/whatsapp-auth/`
+ * credentials. By default allowlists your own JID (`Message Yourself`) so strangers
+ * cannot prompt your agent.
+ */
+export async function startLiveWhatsAppListener(options: {
+	authDir: string;
+	allowedJids?: string[];
+	onPrompt: (text: string, jid: string) => Promise<string>;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ selfJid: string | null }> {
+	if (!getWhatsAppAuthStatus(options.authDir).linked) {
+		throw new Error("WhatsApp is not linked yet. Pair via /settings -> Connect -> WhatsApp first.");
+	}
+	await stopLiveWhatsAppListener();
+	const selfJid = getSelfWhatsAppJid(options.authDir);
+	const allowed =
+		options.allowedJids && options.allowedJids.length > 0
+			? options.allowedJids.map(normalizeWhatsAppJid)
+			: selfJid
+				? [selfJid]
+				: [];
+
+	const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+	const connector = new WhatsAppConnector({
+		allowedJids: allowed,
+		transport: adapter,
+		onPrompt: async (text, jid) => {
+			const reply = await options.onPrompt(text, jid);
+			return reply.startsWith(AERY_WHATSAPP_REPLY_PREFIX) ? reply : `${AERY_WHATSAPP_REPLY_PREFIX}${reply}`;
+		},
+	});
+
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error("Timed out connecting WhatsApp live listener.")), 20_000);
+		void adapter
+			.connect({
+				onQr: () => {
+					clearTimeout(timer);
+					reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+				},
+				onConnectionChange: state => {
+					if (state === "open") {
+						clearTimeout(timer);
+						resolve();
+					}
+				},
+				onMessage: async msg => {
+					await connector.handleIncoming(msg);
+				},
+			})
+			.catch(err => {
+				clearTimeout(timer);
+				reject(err);
+			});
+	});
+
+	activeLiveWhatsAppAdapter = adapter;
+	activeLiveWhatsAppRunning = true;
+	return { selfJid };
+}
+
+/**
+ * Send a WhatsApp message using the active live listener socket if running, or
+ * a clean one-shot connection if idle.
+ */
+export async function sendWhatsAppMessage(options: {
+	authDir: string;
+	to: string;
+	text: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+		await activeLiveWhatsAppAdapter.sendMessage(jid, options.text);
+		return { jid };
+	}
+	if (!getWhatsAppAuthStatus(options.authDir).linked) {
+		throw new Error("WhatsApp is not linked. Pair in /settings -> Connect -> WhatsApp first.");
+	}
+	const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("Timed out connecting to WhatsApp.")), 20_000);
+			void adapter
+				.connect({
+					onQr: () => {
+						clearTimeout(timer);
+						reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+					},
+					onConnectionChange: state => {
+						if (state === "open") {
+							clearTimeout(timer);
+							resolve();
+						}
+					},
+					onMessage: () => {},
+				})
+				.catch(err => {
+					clearTimeout(timer);
+					reject(err);
+				});
+		});
+		await adapter.sendMessage(jid, options.text);
+		// Brief flush window so WhatsApp servers acknowledge the frame before closing.
+		await new Promise(r => setTimeout(r, 1_500));
+		return { jid };
+	} finally {
+		await adapter.disconnect().catch(() => {});
 	}
 }
 

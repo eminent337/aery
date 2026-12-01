@@ -206,6 +206,19 @@ export function getGlobalCronScheduler(): CronScheduler {
 					}
 				},
 			},
+			{
+				name: "whatsapp-self-sink",
+				send: async message => {
+					const { getSelfWhatsAppJid, getWhatsAppAuthStatus, sendWhatsAppMessage } = await import(
+						"../connectors/whatsapp.js"
+					);
+					const waDir = path.join(getAgentDir(), "whatsapp-auth");
+					if (!getWhatsAppAuthStatus(waDir).linked) return;
+					const selfJid = getSelfWhatsAppJid(waDir);
+					if (!selfJid) return;
+					await sendWhatsAppMessage({ authDir: waDir, to: selfJid, text: `[Aery Watch] ${message}` });
+				},
+			},
 		]);
 		const proactivity: ProactivityPollConfig = {
 			observer,
