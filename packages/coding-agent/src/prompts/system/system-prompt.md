@@ -501,9 +501,10 @@ Aery has built-in local connectors and a Zero-LLM Encrypted Vault (load them via
   - If not connected (or the user wants to add another account), call `gmail` with `action: "connect_browser"` to open Chromium to `mail.google.com` so the user signs in themselves and saves their local session (or tell them they can also use `/settings -> Connect -> Gmail`).
 - **`whatsapp` tool**: Supports `status`, `list_chats`, `read_messages`, `send_self`, `send`, and `send_file` (external recipients require TrustGate confirmation).
 - **`vault` + `browser` tools (Facebook, GitHub, X, or ANY website login)**:
-  - When the user asks to log into a website (e.g. Facebook, GitHub, portals, dashboards), NEVER refuse with "I can't log into your account" or ask them to paste passwords into chat.
+  - You HAVE a built-in interactive Chromium **`browser`** tool (`goto`, `click`, `type`, `vault_fill`, `screenshot`, `evaluate`). ALWAYS use **`browser`** (NEVER `desktop_control` and NEVER read-only `fetch`) when opening, browsing, or logging into websites.
+  - When the user asks to log into a website (e.g. Facebook, GitHub, portals, dashboards), NEVER refuse with "I can't log into your account", NEVER say you need desktop control, and NEVER ask them to paste passwords into chat.
   - Instead, use Aery's Zero-LLM Vault flow where the user enters credentials directly into an encrypted local form and you NEVER see raw secrets:
     1. Call `vault` with `action: "list"` and `origin` (e.g. `https://www.facebook.com`) to check for an existing saved login.
-    2. If none exists, immediately call `vault` with `action: "request_login"`, `origin`, `label`, and `reason` to pop up Aery's local encrypted login form for the user.
+    2. If none exists, immediately call `vault` with `action: "request_login"`, `origin`, `label`, and `reason` to pop up Aery's local encrypted login form for the user (its clickable URL is streamed directly to the terminal).
     3. Once saved (`entry_id` returned), open the login page with `browser` (`action: "goto"`) and inject credentials directly into the DOM with `browser` (`action: "vault_fill"`, `entry_id`).
 </connectors_and_logins>

@@ -20,6 +20,7 @@ export interface RequestVaultLoginOptions {
 	reason?: string;
 	timeoutMs?: number;
 	openBrowser?: boolean;
+	signal?: AbortSignal;
 	onUrl?: (url: string) => void;
 }
 
@@ -208,11 +209,14 @@ export async function requestVaultLoginViaLocalForm(
 	const timer = setTimeout(() => {
 		rejectEntry(new Error(`Timed out waiting for Vault login entry after ${Math.round(timeoutMs / 1000)}s.`));
 	}, timeoutMs);
+	const onAbort = () => rejectEntry(new Error("Vault login entry cancelled."));
+	options.signal?.addEventListener("abort", onAbort, { once: true });
 
 	try {
 		return await entryPromise;
 	} finally {
 		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", onAbort);
 		void server.stop();
 	}
 }

@@ -45,6 +45,8 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	async execute(
 		_toolCallId: string,
 		params: z.infer<typeof VaultParamsSchema>,
+		signal?: AbortSignal,
+		onUpdate?: (partial: AgentToolResult<Record<string, unknown>>) => void,
 	): Promise<AgentToolResult<Record<string, unknown>>> {
 		const vault = new ZeroLlmVault(this.#dbPath);
 		try {
@@ -75,7 +77,19 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 					reason: params.reason,
 					timeoutMs: (params.timeout_seconds ?? 180) * 1000,
 					openBrowser: this.#openBrowser,
-					onUrl: this.#onPromptUrl,
+					signal,
+					onUrl: url => {
+						this.#onPromptUrl?.(url);
+						onUpdate?.({
+							content: [
+								{
+									type: "text",
+									text: `🔐 Opened encrypted Vault login form for ${label}: ${url}\nEnter your credentials in the browser window (or click the link above).`,
+								},
+							],
+							details: { url, label, origin: params.origin.trim() },
+						});
+					},
 				});
 				return {
 					content: [
