@@ -164,11 +164,37 @@ export function registerLifecycleTools(api: ExtensionAPI): void {
 				const result = applyTransition(ferment, cmd);
 				if ("error" in result) return errorWithRecovery(result.error);
 
+				// In interactive TUI mode, show a 1-click Plan Approval popup before locking in execution
+				if (_ctx?.hasUI && _ctx.ui?.select) {
+					const APPROVE = `✓ Approve & Begin Execution (${result.phases.length} phase${result.phases.length === 1 ? "" : "s"})`;
+					const REVISE = "✎ Request Changes (revise plan)";
+					const CANCEL = "✖ Cancel / Keep Draft";
+					const phasePreview = result.phases
+						.map((p, i) => `  ${i + 1}. ${p.name} (${p.steps.length} steps)`)
+						.join("\n");
+					const choice = await _ctx.ui.select(
+						`Approve Ferment Plan: "${result.name}"\n${phasePreview}`,
+						[APPROVE, REVISE, CANCEL],
+						{ signal: _signal },
+					);
+					if (choice === REVISE) {
+						const feedback = _ctx.ui.editor
+							? await _ctx.ui.editor(`Requested changes for "${result.name}"`, "")
+							: undefined;
+						return error(
+							`User requested revisions to the Ferment plan${feedback?.trim() ? `: ${feedback.trim()}` : ""}. Update the plan and call ferment_scope again.`,
+						);
+					}
+					if (choice !== APPROVE) {
+						return error("User did not approve the Ferment plan yet. Ask what they want changed or continue inline.");
+					}
+				}
+
 				FermentStore.open().save(result);
 				setActive(result);
 
 				return successWithHint(
-					`Ferment "${result.name}" scoped with ${result.phases.length} phase(s). Status: ${result.status}.\n\nPhases:\n${listPhases(result)}`,
+					`Ferment "${result.name}" scoped and approved with ${result.phases.length} phase(s). Status: ${result.status}.\n\nPhases:\n${listPhases(result)}`,
 					result,
 				);
 			} catch (err) {
@@ -350,10 +376,10 @@ export function registerLifecycleTools(api: ExtensionAPI): void {
 	api.registerTool({
 		name: "request_ferment_workflow",
 		label: "Request Ferment Workflow",
-		loadMode: "discoverable",
+		loadMode: "essential",
 		summary: "Request the ferment workflow for substantive multi-step work",
 		description:
-			"Request the ferment workflow for substantive multi-step work. Provide a concise title and the full original user intent. The host asks the user for confirmation before creating the draft. Refuses if another ferment is already active. This is the ONLY recommended way to start a ferment.",
+			"Request the ferment workflow for substantive multi-step work. Provide a concise title and the full original user intent. The host opens a 1-click interactive approval popup for the user before creating the draft. Refuses if another ferment is already active. This is the ONLY recommended way to start a ferment.",
 		parameters: z.object({
 			title: z.string().describe("Concise 3-5 word title for the ferment (e.g. 'Rewrite login flow')."),
 			intent: z.string().describe("Full original user request, preserving all constraints and scope details."),
@@ -371,22 +397,40 @@ export function registerLifecycleTools(api: ExtensionAPI): void {
 				);
 			}
 
-			// Ask the user for confirmation
+			// Ask the user for confirmation via 1-click interactive popup
 			let approved = true;
-			if (_ctx?.ui?.confirm) {
+			let inlineRequested = false;
+			if (_ctx?.hasUI && _ctx.ui?.select) {
+				try {
+					const START = `✓ Approve & Start Ferment ("${title}")`;
+					const INLINE = "→ Handle inline instead (no Ferment)";
+					const CANCEL = "✖ Cancel";
+					const choice = await _ctx.ui.select(
+						`Start Ferment workflow for "${title}"?\n${intent.slice(0, 180)}`,
+						[START, INLINE, CANCEL],
+						{ signal: _signal },
+					);
+					approved = choice === START;
+					inlineRequested = choice === INLINE;
+				} catch {
+					// select not available - fall back to confirm or approve
+				}
+			} else if (_ctx?.ui?.confirm) {
 				try {
 					approved = await _ctx.ui.confirm(
 						"Start Ferment Workflow",
 						`Start a Ferment workflow for "${title}"?\n\n${intent}`,
 					);
 				} catch {
-					// confirm not available — assume approved
+					// confirm not available - assume approved
 				}
 			}
 
 			if (!approved) {
 				return error(
-					"request_ferment_workflow cancelled - the user declined. Continue inline or ask only decision-blocking clarification.",
+					inlineRequested
+						? "User chose to handle this task inline without Ferment. Proceed directly inline."
+						: "request_ferment_workflow cancelled - the user declined. Continue inline or ask only decision-blocking clarification.",
 				);
 			}
 

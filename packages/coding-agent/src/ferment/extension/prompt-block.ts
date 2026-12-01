@@ -27,7 +27,7 @@ Before starting work, classify the user's request:
 Do not call analysis tools or file reads *until* you have classified the request and either called \`request_ferment_workflow\`, chosen inline work, or asked necessary non-ferment clarification.
 Treat open-ended analysis of an existing app as substantive: call \`request_ferment_workflow\` before analysis, file reads, or phase tagging.
 
-Call \`request_ferment_workflow\` with a concise \`title\` and an \`intent\` containing the full original user request, then stop; the host handles confirmation and queues scoping. If the user declines, continue inline. Never block on this.
+Call \`request_ferment_workflow\` with a concise \`title\` and an \`intent\` containing the full original user request, then stop; the host opens a 1-click interactive approval popup for the user and queues scoping. NEVER ask in a plain chat message whether to start Ferment or approve the plan - call \`request_ferment_workflow\` and \`ferment_scope\` directly so the terminal popup appears. If the user declines, continue inline. Never block on this.
 
 Lifecycle: \`request_ferment_workflow\` → \`ferment_scope\` → \`ferment_activate_phase\` → \`ferment_start_step\` → \`ferment_complete_step\` → \`ferment_complete_phase\` → \`ferment_complete_ferment\`.
 Use \`ferment_add_decision\` and \`ferment_add_memory\` to record key findings during execution.
