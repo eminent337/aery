@@ -144,6 +144,7 @@ export class SecurityHubComponent extends Container {
 	readonly #agentDir: string;
 
 	onClose?: () => void;
+	onRequestRender?: () => void;
 
 	constructor(agentDir = getAgentDir()) {
 		super();
@@ -378,6 +379,7 @@ export class SecurityHubComponent extends Container {
 					? theme.fg("error", `✖ ${this.#statusMessage}`)
 					: theme.fg("dim", this.#statusMessage);
 		this.addChild(new Text(statusRendered, 0, 0));
+		this.onRequestRender?.();
 	}
 
 	#setOutput(message: string, tone: "dim" | "success" | "error" = "success"): void {

@@ -112,12 +112,14 @@ export async function startWhatsAppQrPairingSession(options: {
 		finish(false, `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for QR scan.`);
 	}, timeoutMs);
 
-	// Wait for the first QR payload before opening the browser so the SVG is immediately visible
+	// Wait for the first QR payload (or immediate open if already linked) before opening the browser
+	let gotQr = false;
 	await new Promise<void>((resolveFirstQr, rejectFirstQr) => {
 		const firstTimer = setTimeout(() => rejectFirstQr(new Error("Timed out waiting for WhatsApp QR.")), 20_000);
 		void adapter
 			.connect({
 				onQr: payload => {
+					gotQr = true;
 					void renderQrSvg(payload).then(svg => {
 						latestQrSvg = svg;
 						clearTimeout(firstTimer);
@@ -142,7 +144,7 @@ export async function startWhatsAppQrPairingSession(options: {
 			});
 	});
 
-	if (options.openBrowser !== false) {
+	if (options.openBrowser !== false && gotQr) {
 		const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 		const openerArgs = process.platform === "win32" ? ["/c", "start", "", pageUrl] : [pageUrl];
 		try {

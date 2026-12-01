@@ -274,6 +274,8 @@ export interface SettingsCallbacks {
 	getStatusLinePreview?: () => string;
 	/** Called when plugins change */
 	onPluginsChanged?: () => void;
+	/** Called when async sub-views (Connect, Vault) need a TUI repaint */
+	onRequestRender?: () => void;
 	/** Called when settings panel is closed */
 	onCancel: () => void;
 }
@@ -899,12 +901,14 @@ export class SettingsSelectorComponent extends Container {
 	#showConnectTab(): void {
 		this.#connectComponent = new ConnectHub(this.context.cwd);
 		this.#connectComponent.onClose = () => this.callbacks.onCancel();
+		this.#connectComponent.onRequestRender = () => this.callbacks.onRequestRender?.();
 		this.addChild(this.#connectComponent);
 	}
 
 	#showHubTab(): void {
 		this.#hubComponent = new SecurityHubComponent();
 		this.#hubComponent.onClose = () => this.callbacks.onCancel();
+		this.#hubComponent.onRequestRender = () => this.callbacks.onRequestRender?.();
 		this.addChild(this.#hubComponent);
 	}
 
