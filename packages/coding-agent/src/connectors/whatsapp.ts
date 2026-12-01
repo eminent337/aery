@@ -480,6 +480,12 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			const payload = data as {
 				chats?: Array<{ id?: string; name?: string; unreadCount?: number; conversationTimestamp?: number }>;
 				contacts?: Array<{ id?: string; name?: string; notify?: string }>;
+				messages?: Array<{
+					key?: { id?: string; remoteJid?: string; participant?: string; fromMe?: boolean };
+					pushName?: string;
+					message?: Record<string, unknown>;
+					messageTimestamp?: number | { low?: number; toNumber?: () => number };
+				}>;
 			};
 			const updates: WhatsAppChatSummary[] = [];
 			for (const c of payload?.chats ?? []) {
@@ -499,6 +505,32 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 				updates.push({ jid: ct.id, name: displayName });
 			}
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
+
+			const msgUpdates: WhatsAppCachedMessage[] = [];
+			for (const m of payload?.messages ?? []) {
+				const rawJid = m.key?.remoteJid;
+				if (!rawJid) continue;
+				const text = extractWhatsAppMessageText(m.message);
+				if (!text.trim()) continue;
+				const rawTs = m.messageTimestamp;
+				const tsSec =
+					typeof rawTs === "number"
+						? rawTs
+						: typeof rawTs === "object" && rawTs !== null
+							? typeof rawTs.toNumber === "function"
+								? rawTs.toNumber()
+								: (rawTs.low ?? 0)
+							: 0;
+				msgUpdates.push({
+					id: m.key?.id ?? `${rawJid}-${tsSec}`,
+					jid: rawJid.replace(/:\d+@/, "@"),
+					sender: m.pushName || m.key?.participant?.split("@")[0] || (m.key?.fromMe ? "You" : rawJid.split("@")[0] || rawJid),
+					fromMe: Boolean(m.key?.fromMe),
+					text: text.trim(),
+					timestamp: tsSec > 0 ? tsSec * 1000 : Date.now(),
+				});
+			}
+			if (msgUpdates.length > 0) upsertWhatsAppMessageCache(this.#authDir, msgUpdates);
 		});
 		sock.ev.on("chats.upsert", (chats: unknown) => {
 			if (!Array.isArray(chats)) return;
@@ -601,6 +633,22 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 						lastMessageAt: timestampMs,
 					},
 				]);
+				const extractedForCache = extractWhatsAppMessageText(m.message);
+				if (extractedForCache.trim()) {
+					upsertWhatsAppMessageCache(this.#authDir, [
+						{
+							id: m.key?.id ?? `${normalizedJid}-${timestampMs}`,
+							jid: normalizedJid,
+							sender:
+								m.pushName ||
+								(m.key as { participant?: string } | undefined)?.participant?.split("@")[0] ||
+								(m.key?.fromMe ? "You" : normalizedJid.split("@")[0] || normalizedJid),
+							fromMe: Boolean(m.key?.fromMe),
+							text: extractedForCache.trim(),
+							timestamp: timestampMs,
+						},
+					]);
+				}
 				const msgId = m.key?.id;
 				if (msgId && (this.#sentMessageIds.has(msgId) || this.#processedMessageIds.has(msgId))) continue;
 				const isSelfChat = selfJids.has(normalizedJid) || (altJid ? selfJids.has(altJid) : false);
@@ -1115,4 +1163,143 @@ export async function listWhatsAppChats(options: {
 		? chats.filter(c => c.name.toLowerCase().includes(q) || c.jid.toLowerCase().includes(q))
 		: chats;
 	return filtered.slice(0, Math.min(Math.max(options.limit ?? 25, 1), 100));
+}
+
+export interface WhatsAppCachedMessage {
+	id: string;
+	jid: string;
+	sender: string;
+	fromMe: boolean;
+	text: string;
+	timestamp: number;
+}
+
+const MAX_CACHED_MESSAGES_PER_CHAT = 200;
+
+export function loadWhatsAppMessageCache(authDir: string): Record<string, WhatsAppCachedMessage[]> {
+	const cachePath = path.join(authDir, "messages-cache.json");
+	if (!fs.existsSync(cachePath)) return {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Record<string, WhatsAppCachedMessage[]>;
+		return parsed && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+export function upsertWhatsAppMessageCache(authDir: string, incoming: WhatsAppCachedMessage[]): void {
+	if (incoming.length === 0) return;
+	const store = loadWhatsAppMessageCache(authDir);
+	for (const msg of incoming) {
+		if (!msg.jid || !msg.text) continue;
+		const key = msg.jid.replace(/:\d+@/, "@");
+		const existing = store[key] ?? [];
+		const byId = new Map<string, WhatsAppCachedMessage>();
+		for (const item of existing) byId.set(item.id, item);
+		byId.set(msg.id, { ...msg, jid: key });
+		const merged = Array.from(byId.values())
+			.sort((a, b) => a.timestamp - b.timestamp)
+			.slice(-MAX_CACHED_MESSAGES_PER_CHAT);
+		store[key] = merged;
+	}
+	fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(authDir, "messages-cache.json"), JSON.stringify(store, null, 2), { mode: 0o600 });
+}
+
+/**
+ * Read cached/synced messages for a WhatsApp chat or group.
+ * `chat` may be a JID (`120363...@g.us`), phone number, or partial chat/group
+ * name (e.g. `"MM20 Alumni"`).
+ */
+export async function readWhatsAppMessages(options: {
+	authDir: string;
+	chat: string;
+	limit?: number;
+	refresh?: boolean;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; chatName: string; messages: WhatsAppCachedMessage[] }> {
+	const query = options.chat.trim();
+	if (!query) {
+		throw new Error("Provide a chat name, group name, phone number, or JID.");
+	}
+
+	// Resolve chat JID from chat cache (or normalize directly if JID / phone)
+	let chats = loadWhatsAppChatCache(options.authDir);
+	if (chats.length === 0 && getWhatsAppAuthStatus(options.authDir).linked) {
+		chats = await listWhatsAppChats({
+			authDir: options.authDir,
+			refresh: true,
+			limit: 100,
+			moduleLoader: options.moduleLoader,
+		});
+	}
+
+	const lower = query.toLowerCase();
+	const matched =
+		chats.find(c => c.jid.toLowerCase() === lower) ??
+		chats.find(c => c.name.toLowerCase() === lower) ??
+		chats.find(c => c.name.toLowerCase().includes(lower) || c.jid.toLowerCase().includes(lower));
+
+	let targetJid: string;
+	let chatName: string;
+	if (matched) {
+		targetJid = matched.jid.replace(/:\d+@/, "@");
+		chatName = matched.name;
+	} else if (query.includes("@") || /^\+?\d[\d\s-]{6,}$/.test(query)) {
+		targetJid = normalizeWhatsAppJid(query);
+		chatName = targetJid;
+	} else {
+		const sample = chats
+			.slice(0, 8)
+			.map(c => c.name)
+			.join(", ");
+		throw new Error(
+			`WhatsApp chat "${query}" not found in synced chats.${sample ? ` Known chats: ${sample}` : ""}`,
+		);
+	}
+
+	let store = loadWhatsAppMessageCache(options.authDir);
+	let msgs = store[targetJid] ?? [];
+
+	// If no cached messages yet (or refresh requested), open a brief sync window to collect history frames
+	if ((msgs.length === 0 || options.refresh) && getWhatsAppAuthStatus(options.authDir).linked) {
+		if (!activeLiveWhatsAppRunning) {
+			const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+			try {
+				await new Promise<void>((resolve, reject) => {
+					const timer = setTimeout(() => reject(new Error("Timed out syncing WhatsApp messages.")), 15_000);
+					void adapter
+						.connect({
+							onQr: () => {
+								clearTimeout(timer);
+								reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+							},
+							onConnectionChange: state => {
+								if (state === "open") {
+									clearTimeout(timer);
+									resolve();
+								}
+							},
+							onMessage: () => {},
+						})
+						.catch(err => {
+							clearTimeout(timer);
+							reject(err);
+						});
+				});
+				await new Promise(r => setTimeout(r, 3_500));
+				store = loadWhatsAppMessageCache(options.authDir);
+				msgs = store[targetJid] ?? [];
+			} finally {
+				await adapter.disconnect().catch(() => {});
+			}
+		}
+	}
+
+	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
+	return {
+		jid: targetJid,
+		chatName,
+		messages: msgs.slice(-maxCount),
+	};
 }

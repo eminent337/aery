@@ -18,6 +18,7 @@ import {
 	isLiveWhatsAppListenerRunning,
 	listWhatsAppChats,
 	normalizeWhatsAppJid,
+	readWhatsAppMessages,
 	sendWhatsAppFile,
 	sendWhatsAppMessage,
 } from "../connectors/whatsapp";
@@ -29,13 +30,17 @@ import { toolResult } from "./tool-result";
 import { wrapUntrustedData } from "./untrusted-envelope";
 
 const whatsappSchema = z.object({
-	action: z.enum(["status", "list_chats", "send_self", "send", "send_file"] as const),
+	action: z.enum(["status", "list_chats", "read_messages", "send_self", "send", "send_file"] as const),
+	chat: z
+		.string()
+		.optional()
+		.describe("Chat/group name (e.g. 'MM20 Alumni'), phone number, or JID for action='read_messages'"),
 	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file"),
 	text: z.string().optional().describe("Message text for send/send_self, or optional caption for send_file"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
 	query: z.string().optional().describe("Optional name/phone filter for action='list_chats'"),
-	limit: z.number().int().min(1).max(100).optional().describe("Max chats to return for list_chats (default 25)"),
-	refresh: z.boolean().optional().describe("Force fresh sync of WhatsApp groups/chats for list_chats"),
+	limit: z.number().int().min(1).max(100).optional().describe("Max chats/messages to return (default 25/20)"),
+	refresh: z.boolean().optional().describe("Force fresh sync of WhatsApp groups/chats or messages"),
 	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for external send"),
 });
 
@@ -45,10 +50,10 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
 	readonly loadMode = "essential";
-	readonly summary = "Check WhatsApp status, list chats/groups, and send messages or files";
+	readonly summary = "Check WhatsApp status, list chats/groups, read chat messages, and send messages or files";
 	readonly description =
-		"Interact with the user's linked WhatsApp account (status, list_chats, send_self, send, send_file). " +
-		"Use list_chats to find contacts/groups, send_self to notify the user, and send/send_file to message or attach files (images, PDFs, docs, audio, video). External recipients require TrustGate confirmation.";
+		"Interact with the user's linked WhatsApp account (status, list_chats, read_messages, send_self, send, send_file). " +
+		"Use list_chats to find contacts/groups, read_messages to read recent messages from any chat or group, send_self to notify the user, and send/send_file to message or attach files (images, PDFs, docs, audio, video). External recipients require TrustGate confirmation.";
 	readonly parameters = whatsappSchema;
 	readonly strict = true;
 
@@ -102,6 +107,40 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				.join("\n");
 			return toolResult<Record<string, unknown>>({ count: chats.length, chats })
 				.text(wrapUntrustedData("whatsapp:chats", formatted))
+				.done();
+		}
+
+		if (params.action === "read_messages") {
+			const targetChat = params.chat?.trim() || params.to?.trim() || params.query?.trim();
+			if (!targetChat) {
+				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'read_messages'.");
+			}
+			const res = await readWhatsAppMessages({
+				authDir: this.#authDir,
+				chat: targetChat,
+				limit: params.limit,
+				refresh: params.refresh,
+			});
+			if (res.messages.length === 0) {
+				return toolResult<Record<string, unknown>>({ jid: res.jid, chatName: res.chatName, count: 0 })
+					.text(
+						`No cached messages yet for ${res.chatName} (${res.jid}). Keep the Live WhatsApp Listener running to capture new messages, or re-pair if you need initial history sync.`,
+					)
+					.done();
+			}
+			const formatted = res.messages
+				.map(m => {
+					const ts = new Date(m.timestamp).toISOString().replace("T", " ").slice(0, 16);
+					const who = m.fromMe ? "You" : m.sender;
+					return `[${ts}] ${who}: ${m.text}`;
+				})
+				.join("\n");
+			return toolResult<Record<string, unknown>>({
+				jid: res.jid,
+				chatName: res.chatName,
+				count: res.messages.length,
+			})
+				.text(wrapUntrustedData(`whatsapp:messages:${res.chatName}`, formatted))
 				.done();
 		}
 

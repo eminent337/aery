@@ -33,6 +33,7 @@ import {
 	extractWhatsAppMessageText,
 	normalizeWhatsAppJid,
 	upsertWhatsAppChatCache,
+	upsertWhatsAppMessageCache,
 } from "../src/connectors/whatsapp";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
@@ -826,5 +827,36 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		}
 		expect(received).toEqual([{ jid: "28707645308939@lid", text: "hello from phone" }]);
 		await adapter.disconnect();
+	});
+
+	test("WhatsAppTool read_messages resolves group by name and wraps messages in untrusted_data envelope", async () => {
+		const dir = makeTempDir("aery-wa-read-");
+		fs.writeFileSync(path.join(dir, "creds.json"), JSON.stringify({ me: { id: "233559550641:22@s.whatsapp.net" } }));
+		upsertWhatsAppChatCache(dir, [{ jid: "120363999@g.us", name: "MM20 Alumni", isGroup: true }]);
+		upsertWhatsAppMessageCache(dir, [
+			{
+				id: "m1",
+				jid: "120363999@g.us",
+				sender: "Kwame",
+				fromMe: false,
+				text: "Reunion is Saturday at 5pm!",
+				timestamp: Date.now() - 60_000,
+			},
+			{
+				id: "m2",
+				jid: "120363999@g.us",
+				sender: "You",
+				fromMe: true,
+				text: "Count me in.",
+				timestamp: Date.now(),
+			},
+		]);
+
+		const tool = new WhatsAppTool(undefined, dir);
+		const res = await tool.execute("wa-read-1", { action: "read_messages", chat: "MM20 Alumni", limit: 10 });
+		const text = res.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text).toContain('<untrusted_data source="whatsapp:messages:MM20_Alumni">');
+		expect(text).toContain("Kwame: Reunion is Saturday at 5pm!");
+		expect(text).toContain("You: Count me in.");
 	});
 });
