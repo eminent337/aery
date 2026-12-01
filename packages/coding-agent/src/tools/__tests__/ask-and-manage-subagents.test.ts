@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { AgentRegistry } from "../../registry/agent-registry";
+import { normalizeAskArgs, normalizeAskOptions } from "../ask";
 import { AskQuestionTool } from "../ask-question";
 import { ManageSubagentsTool } from "../manage-subagents";
 
@@ -93,5 +94,24 @@ describe("AskQuestionTool & ManageSubagentsTool (ported from agy)", () => {
 
 		const killAllRes = await tool.execute("call-kill-all", { Action: "kill_all" });
 		expect((killAllRes.content[0] as any).text).toContain("Terminated all");
+	});
+
+	it("normalizeAskArgs and normalizeAskOptions handle flat single-question payloads with JSON-stringified options", () => {
+		const rawOptions = JSON.stringify([
+			{ description: "~1.4 MB", label: "DAS_Science_Mock_Revision_Guide.pdf" },
+			{ description: "~1.2 MB", label: "DAS_Science_Revision_Drill.pdf" },
+		]);
+		expect(normalizeAskOptions(rawOptions)).toHaveLength(2);
+
+		const normalized = normalizeAskArgs({
+			question: "Which file should I send to your WhatsApp?",
+			options: rawOptions,
+			recommended: "0",
+		}) as { questions: Array<{ id: string; question: string; options: Array<{ label: string }>; recommended: number }> };
+
+		expect(normalized.questions).toHaveLength(1);
+		expect(normalized.questions[0].id).toBe("q1");
+		expect(normalized.questions[0].recommended).toBe(0);
+		expect(normalized.questions[0].options[0].label).toBe("DAS_Science_Mock_Revision_Guide.pdf");
 	});
 });

@@ -45,9 +45,82 @@ const QuestionItem = z.object({
 	recommended: z.number().describe("recommended option index").optional(),
 });
 
-const askSchema = z.object({
-	questions: z.array(QuestionItem).min(1).describe("questions to ask"),
-});
+export function normalizeAskOptions(raw: unknown): Array<{ label: string; description?: string }> {
+	let parsed: unknown = raw;
+	if (typeof parsed === "string") {
+		try {
+			parsed = JSON.parse(parsed);
+		} catch {
+			return [];
+		}
+	}
+	if (!Array.isArray(parsed)) return [];
+	const result: Array<{ label: string; description?: string }> = [];
+	for (const item of parsed) {
+		if (typeof item === "string" && item.trim()) {
+			result.push({ label: item.trim() });
+		} else if (item && typeof item === "object" && typeof (item as { label?: unknown }).label === "string") {
+			const obj = item as { label: string; description?: unknown };
+			result.push({
+				label: obj.label,
+				...(typeof obj.description === "string" ? { description: obj.description } : {}),
+			});
+		}
+	}
+	return result;
+}
+
+export function normalizeAskArgs(raw: unknown): unknown {
+	if (!raw || typeof raw !== "object") return raw;
+	const obj = raw as Record<string, unknown>;
+
+	const normalizeQuestion = (q: Record<string, unknown>, idx: number): Record<string, unknown> => {
+		const options = normalizeAskOptions(q.options);
+		const rec =
+			typeof q.recommended === "string" && q.recommended.trim() !== ""
+				? Number(q.recommended)
+				: q.recommended;
+		const multi =
+			typeof q.multi === "string" ? q.multi.toLowerCase() === "true" : q.multi;
+		return {
+			id: typeof q.id === "string" && q.id.trim() ? q.id : `q${idx + 1}`,
+			question: q.question,
+			options,
+			...(typeof multi === "boolean" ? { multi } : {}),
+			...(typeof rec === "number" && Number.isFinite(rec) ? { recommended: rec } : {}),
+		};
+	};
+
+	let questionsRaw = obj.questions;
+	if (typeof questionsRaw === "string") {
+		try {
+			questionsRaw = JSON.parse(questionsRaw);
+		} catch {
+			// Leave untouched so validation reports clearly
+		}
+	}
+	if (Array.isArray(questionsRaw)) {
+		return {
+			questions: questionsRaw.map((q, idx) =>
+				q && typeof q === "object" ? normalizeQuestion(q as Record<string, unknown>, idx) : q,
+			),
+		};
+	}
+	// Support models that emit flat single-question shape: { question, options, recommended?, multi? }
+	if (typeof obj.question === "string" && obj.options !== undefined) {
+		return {
+			questions: [normalizeQuestion(obj, 0)],
+		};
+	}
+	return raw;
+}
+
+const askSchema = z.preprocess(
+	normalizeAskArgs,
+	z.object({
+		questions: z.array(QuestionItem).min(1).describe("questions to ask"),
+	}),
+);
 
 export type AskToolInput = z.infer<typeof askSchema>;
 
@@ -692,18 +765,19 @@ export const askToolRenderer = {
 			return new Text(formatErrorMessage("No question provided", uiTheme), 0, 0);
 		}
 
+		const normalizedOptions = normalizeAskOptions(args.options);
 		const container = new Container();
 		const meta: string[] = [];
 		if (args.multi) meta.push("multi");
-		if (args.options?.length) meta.push(`options:${args.options.length}`);
+		if (normalizedOptions.length) meta.push(`options:${normalizedOptions.length}`);
 		container.addChild(new Text(`${label}${formatMeta(meta, uiTheme)}`, 0, 0));
 		container.addChild(new Markdown(args.question, 1, 0, mdTheme, accentStyle));
 
-		if (args.options?.length) {
+		if (normalizedOptions.length) {
 			let optText = "";
-			for (let i = 0; i < args.options.length; i++) {
-				const opt = args.options[i];
-				const isLast = i === args.options.length - 1;
+			for (let i = 0; i < normalizedOptions.length; i++) {
+				const opt = normalizedOptions[i];
+				const isLast = i === normalizedOptions.length - 1;
 				const branch = isLast ? uiTheme.tree.last : uiTheme.tree.branch;
 				const optLabel = renderInlineMarkdown(opt.label, mdTheme, t => uiTheme.fg("muted", t));
 				const icon = args.multi ? uiTheme.checkbox.unchecked : uiTheme.radio.unchecked;
