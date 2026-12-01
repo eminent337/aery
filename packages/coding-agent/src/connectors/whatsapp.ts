@@ -128,7 +128,10 @@ export async function startWhatsAppQrPairingSession(options: {
 					if (state === "open") {
 						clearTimeout(firstTimer);
 						resolveFirstQr();
-						finish(true, "WhatsApp linked successfully!");
+						// Give Baileys 4s after "open" to finish initial device sync & creds.update.
+						setTimeout(() => {
+							finish(true, "WhatsApp linked successfully!");
+						}, 4_000);
 					}
 				},
 				onMessage: () => {},
