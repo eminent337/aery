@@ -72,6 +72,7 @@ export interface GmailComposeInput {
 	bcc?: string;
 	inReplyTo?: string;
 	threadId?: string;
+	attachments?: string[];
 }
 
 export function encodeBase64Url(input: string): string {
@@ -612,10 +613,94 @@ export class GmailClient {
 		});
 	}
 
+	async scheduleSend(
+		input: GmailComposeInput & { sendAt: string },
+	): Promise<{ id: string; scheduledFor: string }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.scheduleSend(input);
+		throw new Error("Native Gmail Schedule Send requires Browser Sign-In mode (/settings -> Connect -> Gmail).");
+	}
+
+	async replyMessage(options: {
+		messageId: string;
+		body: string;
+		replyAll?: boolean;
+		attachments?: string[];
+		draftOnly?: boolean;
+	}): Promise<{ id: string; mode: "sent" | "draft" }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.replyMessage(options);
+		// REST API fallback: read original message and send/draft with threadId & In-Reply-To
+		const orig = await this.readMessage(options.messageId);
+		const subject = /^re:/i.test(orig.subject) ? orig.subject : `Re: ${orig.subject}`;
+		const compose: GmailComposeInput = {
+			to: orig.from,
+			subject,
+			body: options.body,
+			threadId: orig.threadId,
+		};
+		if (options.draftOnly) {
+			const res = await this.createDraft(compose);
+			return { id: res.id, mode: "draft" };
+		}
+		const res = await this.sendMessage(compose);
+		return { id: res.id, mode: "sent" };
+	}
+
+	async forwardMessage(options: {
+		messageId: string;
+		to: string;
+		body?: string;
+		attachments?: string[];
+		draftOnly?: boolean;
+	}): Promise<{ id: string; mode: "sent" | "draft" }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.forwardMessage(options);
+		const orig = await this.readMessage(options.messageId);
+		const subject = /^fwd:/i.test(orig.subject) ? orig.subject : `Fwd: ${orig.subject}`;
+		const forwardedBody = `${options.body ? `${options.body}\n\n` : ""}---------- Forwarded message ---------\nFrom: ${orig.from}\nDate: ${orig.date}\nSubject: ${orig.subject}\n\n${orig.body}`;
+		const compose: GmailComposeInput = { to: options.to, subject, body: forwardedBody };
+		if (options.draftOnly) {
+			const res = await this.createDraft(compose);
+			return { id: res.id, mode: "draft" };
+		}
+		const res = await this.sendMessage(compose);
+		return { id: res.id, mode: "sent" };
+	}
+
+	async manageMessage(
+		messageId: string,
+		action: "archive" | "mark_read" | "mark_unread" | "star" | "unstar" | "trash",
+	): Promise<void> {
+		const browser = this.#getBrowserClient();
+		if (browser) {
+			await browser.manageMessage(messageId, action);
+			return;
+		}
+		if (action === "archive") {
+			await this.modifyLabels(messageId, { removeLabelIds: ["INBOX"] });
+		} else if (action === "mark_read") {
+			await this.modifyLabels(messageId, { removeLabelIds: ["UNREAD"] });
+		} else if (action === "mark_unread") {
+			await this.modifyLabels(messageId, { addLabelIds: ["UNREAD"] });
+		} else if (action === "star") {
+			await this.modifyLabels(messageId, { addLabelIds: ["STARRED"] });
+		} else if (action === "unstar") {
+			await this.modifyLabels(messageId, { removeLabelIds: ["STARRED"] });
+		} else if (action === "trash") {
+			await this.modifyLabels(messageId, { addLabelIds: ["TRASH"] });
+		}
+	}
+
 	async modifyLabels(
 		messageId: string,
 		options: { addLabelIds?: string[]; removeLabelIds?: string[] },
 	): Promise<{ id: string; labelIds: string[] }> {
+		const browser = this.#getBrowserClient();
+		if (browser) {
+			await browser.modifyLabels(messageId, options.addLabelIds, options.removeLabelIds);
+			return { id: messageId, labelIds: options.addLabelIds ?? [] };
+		}
 		return this.#request<{ id: string; labelIds: string[] }>(
 			`/messages/${encodeURIComponent(messageId)}/modify`,
 			{

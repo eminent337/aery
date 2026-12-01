@@ -29,6 +29,15 @@ const gmailSchema = z.object({
 		"read",
 		"draft",
 		"send",
+		"schedule_send",
+		"reply",
+		"forward",
+		"archive",
+		"mark_read",
+		"mark_unread",
+		"star",
+		"unstar",
+		"trash",
 		"label",
 		"labels",
 	] as const),
@@ -38,17 +47,24 @@ const gmailSchema = z.object({
 		.describe("Optional Gmail account email (or partial match, e.g. 'work') to target or switch to"),
 	query: z.string().optional().describe("Gmail search query, e.g. 'is:unread from:boss@example.com'"),
 	max_results: z.number().int().min(1).max(50).optional().describe("Max messages to return (default 10)"),
-	message_id: z.string().optional().describe("Gmail message ID for read or label"),
-	to: z.string().optional().describe("Recipient email address for draft/send"),
+	message_id: z.string().optional().describe("Gmail message ID for read, reply, forward, archive, star, trash, or label"),
+	to: z.string().optional().describe("Recipient email address for draft, send, schedule_send, or forward"),
 	cc: z.string().optional().describe("CC recipients"),
 	bcc: z.string().optional().describe("BCC recipients"),
-	subject: z.string().optional().describe("Email subject for draft/send"),
-	body: z.string().optional().describe("Plain-text email body for draft/send"),
+	subject: z.string().optional().describe("Email subject for draft, send, or schedule_send"),
+	body: z.string().optional().describe("Plain-text email body for draft, send, schedule_send, reply, or forward"),
+	attachments: z.array(z.string()).optional().describe("Local file paths to attach to draft, send, schedule_send, reply, or forward"),
+	send_at: z
+		.string()
+		.optional()
+		.describe("Future date/time for native Gmail schedule_send, e.g. '2026-12-02 09:00' or 'Dec 2, 2026 9:00 AM'"),
+	reply_all: z.boolean().optional().describe("For action='reply', reply to all recipients instead of sender only"),
+	draft_only: z.boolean().optional().describe("For action='reply' or 'forward', save as a Gmail draft instead of sending"),
 	in_reply_to: z.string().optional().describe("Message-ID header when replying"),
 	thread_id: z.string().optional().describe("Gmail thread ID when replying"),
 	add_labels: z.array(z.string()).optional().describe("Label IDs to add"),
 	remove_labels: z.array(z.string()).optional().describe("Label IDs to remove"),
-	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for send"),
+	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for outbound send/schedule/reply/forward"),
 });
 
 export type GmailToolParams = z.infer<typeof gmailSchema>;
@@ -63,10 +79,10 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 	readonly name = "gmail";
 	readonly label = "Gmail";
 	readonly loadMode = "essential";
-	readonly summary = "Read, search, draft, send, and label Gmail messages";
+	readonly summary = "Full Gmail control: search, read, draft, send, schedule_send, reply, forward, attachments, archive, star, trash, and multi-account switching";
 	readonly description =
-		"Interact with Gmail (status, search, read, draft, send, label, labels). " +
-		"Inbound email content is wrapped in an untrusted-data envelope; outbound sends require TrustGate confirmation.";
+		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, send, schedule_send, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +
+		"Inbound email content is wrapped in an untrusted-data envelope; outbound sends/schedules/replies/forwards require TrustGate confirmation (or pass draft_only=true).";
 	readonly parameters = gmailSchema;
 	readonly strict = true;
 
@@ -206,11 +222,14 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					bcc: params.bcc,
 					subject: params.subject,
 					body: params.body,
+					attachments: params.attachments,
 					inReplyTo: params.in_reply_to,
 					threadId: params.thread_id,
 				});
 				return toolResult<GmailToolDetails>({ action: "draft", messageId: draft.messageId })
-					.text(`Created Gmail draft ${draft.id} to ${params.to} (subject: "${params.subject}").`)
+					.text(
+						`Created Gmail draft ${draft.id} to ${params.to} (subject: "${params.subject}"${params.attachments?.length ? `, ${params.attachments.length} attachment(s)` : ""}).`,
+					)
 					.done();
 			}
 
@@ -239,11 +258,134 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					bcc: params.bcc,
 					subject: params.subject,
 					body: params.body,
+					attachments: params.attachments,
 					inReplyTo: params.in_reply_to,
 					threadId: params.thread_id,
 				});
 				return toolResult<GmailToolDetails>({ action: "send", messageId: sent.id })
 					.text(`Sent Gmail message ${sent.id} (thread ${sent.threadId}) to ${params.to}.`)
+					.done();
+			}
+
+			case "schedule_send": {
+				if (!params.to || !params.subject || !params.body || !params.send_at) {
+					throw new ToolError("Action 'schedule_send' requires 'to', 'subject', 'body', and 'send_at'.");
+				}
+				const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+				const gate = new TrustGate({ rules });
+				const decision = gate.evaluate(
+					{
+						action: "gmail:schedule_send",
+						args: { to: params.to, subject: params.subject, send_at: params.send_at },
+						confirmToken: params.confirm_token,
+					},
+					"confirm",
+				);
+				if (decision.status !== "allowed") {
+					throw new ToolError(
+						`Gmail schedule_send blocked by TrustGate (${decision.reason}). Ask the user to confirm scheduling an email to ${params.to} for ${params.send_at}, or create a draft first using action="draft".`,
+					);
+				}
+				const scheduled = await client.scheduleSend({
+					to: params.to,
+					cc: params.cc,
+					bcc: params.bcc,
+					subject: params.subject,
+					body: params.body,
+					attachments: params.attachments,
+					sendAt: params.send_at,
+				});
+				return toolResult<GmailToolDetails>({ action: "schedule_send", messageId: scheduled.id })
+					.text(`Scheduled Gmail message ${scheduled.id} to ${params.to} for ${scheduled.scheduledFor}.`)
+					.done();
+			}
+
+			case "reply": {
+				if (!params.message_id?.trim() || !params.body) {
+					throw new ToolError("Action 'reply' requires 'message_id' and 'body'.");
+				}
+				if (!params.draft_only) {
+					const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+					const gate = new TrustGate({ rules });
+					const decision = gate.evaluate(
+						{
+							action: "gmail:reply",
+							args: { message_id: params.message_id },
+							confirmToken: params.confirm_token,
+						},
+						"confirm",
+					);
+					if (decision.status !== "allowed") {
+						throw new ToolError(
+							`Gmail reply blocked by TrustGate (${decision.reason}). Ask the user to confirm replying, or pass draft_only=true to save a draft reply.`,
+						);
+					}
+				}
+				const res = await client.replyMessage({
+					messageId: params.message_id.trim(),
+					body: params.body,
+					replyAll: params.reply_all,
+					attachments: params.attachments,
+					draftOnly: params.draft_only,
+				});
+				return toolResult<GmailToolDetails>({ action: "reply", messageId: res.id })
+					.text(
+						res.mode === "draft"
+							? `Saved inline Gmail reply draft (${res.id}) on thread ${params.message_id}.`
+							: `Sent inline Gmail reply (${res.id}) on thread ${params.message_id}.`,
+					)
+					.done();
+			}
+
+			case "forward": {
+				if (!params.message_id?.trim() || !params.to) {
+					throw new ToolError("Action 'forward' requires 'message_id' and 'to'.");
+				}
+				if (!params.draft_only) {
+					const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+					const gate = new TrustGate({ rules });
+					const decision = gate.evaluate(
+						{
+							action: "gmail:forward",
+							args: { message_id: params.message_id, to: params.to },
+							confirmToken: params.confirm_token,
+						},
+						"confirm",
+					);
+					if (decision.status !== "allowed") {
+						throw new ToolError(
+							`Gmail forward blocked by TrustGate (${decision.reason}). Ask the user to confirm forwarding to ${params.to}, or pass draft_only=true to save a draft.`,
+						);
+					}
+				}
+				const res = await client.forwardMessage({
+					messageId: params.message_id.trim(),
+					to: params.to,
+					body: params.body,
+					attachments: params.attachments,
+					draftOnly: params.draft_only,
+				});
+				return toolResult<GmailToolDetails>({ action: "forward", messageId: res.id })
+					.text(
+						res.mode === "draft"
+							? `Saved Gmail forward draft (${res.id}) to ${params.to}.`
+							: `Forwarded Gmail message ${params.message_id} to ${params.to} (${res.id}).`,
+					)
+					.done();
+			}
+
+			case "archive":
+			case "mark_read":
+			case "mark_unread":
+			case "star":
+			case "unstar":
+			case "trash": {
+				if (!params.message_id?.trim()) {
+					throw new ToolError(`Missing required 'message_id' for action '${params.action}'.`);
+				}
+				await client.manageMessage(params.message_id.trim(), params.action);
+				return toolResult<GmailToolDetails>({ action: params.action, messageId: params.message_id.trim() })
+					.text(`Applied '${params.action}' to Gmail message ${params.message_id.trim()}.`)
 					.done();
 			}
 

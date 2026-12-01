@@ -12,7 +12,12 @@ import {
 	runGmailLocalhostOAuthLogin,
 } from "../src/connectors/gmail";
 import { extractPlainTextFromRfc822, parseRawEmailHeaders } from "../src/connectors/gmail-imap";
-import { buildGmailSearchUrl, extractGmailEmailFromMeta, GMAIL_INBOX_URL } from "../src/connectors/gmail-browser";
+import {
+	buildGmailSearchUrl,
+	extractGmailEmailFromMeta,
+	formatGmailScheduleParts,
+	GMAIL_INBOX_URL,
+} from "../src/connectors/gmail-browser";
 import { ProactivityDispatcher } from "../src/cron/proactivity-dispatcher";
 import { ProactivityObserver } from "../src/cron/proactivity-observer";
 import { createCronScheduler } from "../src/cron/scheduler";
@@ -722,5 +727,39 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(store.removeAccount()).toBe("work@company.com");
 		expect(store.listAccounts()).toHaveLength(0);
 		expect(store.load()).toBeNull();
+	});
+
+	test("Gmail schedule_send formats dates/times cleanly and enforces TrustGate on schedule_send, reply, and forward", async () => {
+		const morning = formatGmailScheduleParts("2026-12-02 09:05");
+		expect(morning.dateStr).toBe("Dec 2, 2026");
+		expect(morning.timeStr).toBe("9:05 AM");
+		const evening = formatGmailScheduleParts("2026-12-02 21:30");
+		expect(evening.timeStr).toBe("9:30 PM");
+		expect(() => formatGmailScheduleParts("not-a-date")).toThrow(/Invalid schedule date/);
+
+		const tool = new GmailTool({ cwd: process.cwd() } as ToolSession);
+		await expect(
+			tool.execute("g-sched-1", {
+				action: "schedule_send",
+				to: "someone@example.com",
+				subject: "Follow-up",
+				body: "Checking in",
+				send_at: "2026-12-02 09:00",
+			}),
+		).rejects.toThrow(/TrustGate/);
+		await expect(
+			tool.execute("g-reply-1", {
+				action: "reply",
+				message_id: "msg-123",
+				body: "Sounds good!",
+			}),
+		).rejects.toThrow(/TrustGate/);
+		await expect(
+			tool.execute("g-fwd-1", {
+				action: "forward",
+				message_id: "msg-123",
+				to: "someone@example.com",
+			}),
+		).rejects.toThrow(/TrustGate/);
 	});
 });

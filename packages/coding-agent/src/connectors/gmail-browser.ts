@@ -70,6 +70,32 @@ export function extractGmailEmailFromMeta(title: string, accountLabel?: string):
 	return null;
 }
 
+const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * Parse an ISO-8601 or natural date/time string into Gmail's native Schedule Send
+ * dialog format (e.g. dateStr: "Dec 2, 2026", timeStr: "9:00 AM").
+ */
+export function formatGmailScheduleParts(sendAt: string): { dateStr: string; timeStr: string; iso: string } {
+	const parsed = new Date(sendAt.trim());
+	if (Number.isNaN(parsed.getTime())) {
+		throw new Error(`Invalid schedule date/time "${sendAt}". Use e.g. "2026-12-02 09:00" or "Dec 2, 2026 9:00 AM".`);
+	}
+	const month = MONTHS_SHORT[parsed.getMonth()];
+	const day = parsed.getDate();
+	const year = parsed.getFullYear();
+	let hours = parsed.getHours();
+	const minutes = String(parsed.getMinutes()).padStart(2, "0");
+	const ampm = hours >= 12 ? "PM" : "AM";
+	hours = hours % 12;
+	if (hours === 0) hours = 12;
+	return {
+		dateStr: `${month} ${day}, ${year}`,
+		timeStr: `${hours}:${minutes} ${ampm}`,
+		iso: parsed.toISOString(),
+	};
+}
+
 async function launchGmailChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
 	const puppeteer = await loadPuppeteer();
@@ -336,7 +362,14 @@ export class GmailBrowserClient {
 		});
 	}
 
-	async createDraft(options: { to: string; subject: string; body: string }): Promise<{ id: string; messageId: string }> {
+	async createDraft(options: {
+		to: string;
+		subject: string;
+		body: string;
+		cc?: string;
+		bcc?: string;
+		attachments?: string[];
+	}): Promise<{ id: string; messageId: string }> {
 		return this.#withGmailPage(`${GMAIL_INBOX_URL}?compose=new`, async page => {
 			await this.#fillComposeDialog(page, options);
 			// Wait for Gmail auto-save draft
@@ -345,31 +378,341 @@ export class GmailBrowserClient {
 		});
 	}
 
-	async sendMessage(options: { to: string; subject: string; body: string }): Promise<{ id: string; threadId: string }> {
+	async sendMessage(options: {
+		to: string;
+		subject: string;
+		body: string;
+		cc?: string;
+		bcc?: string;
+		attachments?: string[];
+	}): Promise<{ id: string; threadId: string }> {
 		return this.#withGmailPage(`${GMAIL_INBOX_URL}?compose=new`, async page => {
 			await this.#fillComposeDialog(page, options);
-			// Click Gmail Send button
-			const clicked = await page.evaluate(() => {
+			await this.#clickSendButton(page);
+			return { id: `browser-sent-${Date.now()}`, threadId: `browser-sent-${Date.now()}` };
+		});
+	}
+
+	async scheduleSend(options: {
+		to: string;
+		subject: string;
+		body: string;
+		sendAt: string;
+		cc?: string;
+		bcc?: string;
+		attachments?: string[];
+	}): Promise<{ id: string; scheduledFor: string }> {
+		const { dateStr, timeStr, iso } = formatGmailScheduleParts(options.sendAt);
+		return this.#withGmailPage(`${GMAIL_INBOX_URL}?compose=new`, async page => {
+			await this.#fillComposeDialog(page, options);
+
+			// 1. Open "More send options" dropdown next to Send
+			const openedMenu = await page.evaluate(() => {
 				const btn =
-					document.querySelector('div[role="button"][data-tooltip^="Send"]') ??
-					document.querySelector('div[role="button"][aria-label^="Send"]');
+					document.querySelector('div[aria-label="More send options"]') ??
+					document.querySelector('div[data-tooltip="More send options"]');
 				if (btn instanceof HTMLElement) {
 					btn.click();
 					return true;
 				}
 				return false;
 			});
-			if (!clicked) {
-				await page.keyboard.down("Control");
-				await page.keyboard.press("Enter");
-				await page.keyboard.up("Control");
+			if (!openedMenu) {
+				throw new Error("Could not find Gmail 'More send options' dropdown for Schedule Send.");
+			}
+			await new Promise(r => setTimeout(r, 600));
+
+			// 2. Click "Schedule send"
+			const clickedSchedule = await page.evaluate(() => {
+				const items = Array.from(document.querySelectorAll('div[role="menuitem"], div[selector="scheduledSend"]'));
+				const item = items.find(el => /schedule send/i.test(el.textContent ?? ""));
+				if (item instanceof HTMLElement) {
+					item.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedSchedule) {
+				throw new Error("Could not find 'Schedule send' menu item in Gmail.");
+			}
+			await new Promise(r => setTimeout(r, 800));
+
+			// 3. Click "Pick date & time"
+			const clickedPick = await page.evaluate(() => {
+				const nodes = Array.from(document.querySelectorAll('div[role="menuitem"], button, div[role="button"]'));
+				const pick = nodes.find(el => /pick date\s*&?\s*time/i.test(el.textContent ?? ""));
+				if (pick instanceof HTMLElement) {
+					pick.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedPick) {
+				throw new Error("Could not find 'Pick date & time' button in Gmail Schedule Send modal.");
+			}
+			await new Promise(r => setTimeout(r, 800));
+
+			// 4. Fill Date and Time inputs inside the schedule modal
+			const filled = await page.evaluate(
+				(d: string, t: string) => {
+					const dialog =
+						document.querySelector('div[role="dialog"][aria-label*="Pick date"]') ??
+						document.querySelector('div[role="dialog"]');
+					if (!dialog) return false;
+					const inputs = Array.from(dialog.querySelectorAll('input[type="text"], input:not([type])')).filter(
+						el => (el as HTMLElement).offsetParent !== null,
+					) as HTMLInputElement[];
+					if (inputs.length < 2) return false;
+					const setVal = (el: HTMLInputElement, val: string) => {
+						el.focus();
+						el.select();
+						el.value = val;
+						el.dispatchEvent(new Event("input", { bubbles: true }));
+						el.dispatchEvent(new Event("change", { bubbles: true }));
+					};
+					setVal(inputs[0], d);
+					setVal(inputs[1], t);
+					return true;
+				},
+				dateStr,
+				timeStr,
+			);
+			if (!filled) {
+				throw new Error("Could not fill date/time fields in Gmail Schedule Send dialog.");
+			}
+			await new Promise(r => setTimeout(r, 500));
+
+			// 5. Click confirm "Schedule send" button inside dialog
+			const confirmed = await page.evaluate(() => {
+				const dialog = document.querySelector('div[role="dialog"]');
+				const btns = Array.from((dialog ?? document).querySelectorAll('button, div[role="button"]'));
+				const confirmBtn = btns.find(el => /^schedule send$/i.test((el.textContent ?? "").trim()));
+				if (confirmBtn instanceof HTMLElement) {
+					confirmBtn.click();
+					return true;
+				}
+				return false;
+			});
+			if (!confirmed) {
+				throw new Error("Could not click confirm 'Schedule send' button.");
 			}
 			await new Promise(r => setTimeout(r, 3_000));
-			return { id: `browser-sent-${Date.now()}`, threadId: `browser-sent-${Date.now()}` };
+			return { id: `browser-scheduled-${Date.now()}`, scheduledFor: `${dateStr} ${timeStr} (${iso})` };
 		});
 	}
 
-	async #fillComposeDialog(page: Page, options: { to: string; subject: string; body: string }): Promise<void> {
+	async replyMessage(options: {
+		messageId: string;
+		body: string;
+		replyAll?: boolean;
+		attachments?: string[];
+		draftOnly?: boolean;
+	}): Promise<{ id: string; mode: "sent" | "draft" }> {
+		const cleanId = options.messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 500));
+
+			const clickedReply = await page.evaluate((replyAll: boolean) => {
+				const targetRe = replyAll ? /^reply all$/i : /^reply$/i;
+				const candidates = Array.from(
+					document.querySelectorAll('span[role="link"], div[role="button"], button'),
+				);
+				const btn = candidates.find(el => {
+					const text = (el.textContent ?? "").trim();
+					const label = el.getAttribute("aria-label") ?? el.getAttribute("data-tooltip") ?? "";
+					return targetRe.test(text) || targetRe.test(label);
+				});
+				if (btn instanceof HTMLElement) {
+					btn.click();
+					return true;
+				}
+				return false;
+			}, Boolean(options.replyAll));
+			if (!clickedReply) {
+				await page.keyboard.press(options.replyAll ? "a" : "r");
+			}
+
+			await page.waitForSelector('div[role="textbox"][aria-label="Message Body"]', { timeout: 12_000 });
+			const bodyBox = await page.$('div[role="textbox"][aria-label="Message Body"]');
+			if (!bodyBox) throw new Error("Could not open inline reply editor in Gmail.");
+			await bodyBox.click();
+			await bodyBox.type(options.body, { delay: 5 });
+
+			if (options.attachments?.length) {
+				await this.#uploadAttachments(page, options.attachments);
+			}
+			if (options.draftOnly) {
+				await new Promise(r => setTimeout(r, 2_500));
+				return { id: `browser-reply-draft-${Date.now()}`, mode: "draft" };
+			}
+			await this.#clickSendButton(page);
+			return { id: `browser-reply-sent-${Date.now()}`, mode: "sent" };
+		});
+	}
+
+	async forwardMessage(options: {
+		messageId: string;
+		to: string;
+		body?: string;
+		attachments?: string[];
+		draftOnly?: boolean;
+	}): Promise<{ id: string; mode: "sent" | "draft" }> {
+		const cleanId = options.messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 500));
+
+			const clickedForward = await page.evaluate(() => {
+				const candidates = Array.from(
+					document.querySelectorAll('span[role="link"], div[role="button"], button'),
+				);
+				const btn = candidates.find(el => {
+					const text = (el.textContent ?? "").trim();
+					const label = el.getAttribute("aria-label") ?? el.getAttribute("data-tooltip") ?? "";
+					return /^forward$/i.test(text) || /^forward$/i.test(label);
+				});
+				if (btn instanceof HTMLElement) {
+					btn.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedForward) {
+				await page.keyboard.press("f");
+			}
+
+			await page.waitForSelector('div[role="textbox"][aria-label="Message Body"]', { timeout: 12_000 });
+			const toInput =
+				(await page.$('input[aria-label="To recipients"]')) ??
+				(await page.$('input[peoplekit-id]')) ??
+				(await page.$('textarea[name="to"]'));
+			if (!toInput) throw new Error("Could not locate 'To' field in Gmail Forward editor.");
+			await toInput.click();
+			await toInput.type(options.to, { delay: 15 });
+			await page.keyboard.press("Enter");
+
+			if (options.body?.trim()) {
+				const bodyBox = await page.$('div[role="textbox"][aria-label="Message Body"]');
+				if (bodyBox) {
+					await bodyBox.click();
+					await page.keyboard.type(`${options.body}\n\n`, { delay: 5 });
+				}
+			}
+			if (options.attachments?.length) {
+				await this.#uploadAttachments(page, options.attachments);
+			}
+			if (options.draftOnly) {
+				await new Promise(r => setTimeout(r, 2_500));
+				return { id: `browser-fwd-draft-${Date.now()}`, mode: "draft" };
+			}
+			await this.#clickSendButton(page);
+			return { id: `browser-fwd-sent-${Date.now()}`, mode: "sent" };
+		});
+	}
+
+	async manageMessage(
+		messageId: string,
+		action: "archive" | "mark_read" | "mark_unread" | "star" | "unstar" | "trash",
+	): Promise<void> {
+		const cleanId = messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(cleanId)}`;
+		await this.#withGmailPage(url, async page => {
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 400));
+
+			if (action === "star" || action === "unstar") {
+				await page.evaluate((wantStar: boolean) => {
+					const starBtn = document.querySelector('span[aria-label*="starred" i], div[aria-label*="star" i]');
+					if (!(starBtn instanceof HTMLElement)) return;
+					const label = (starBtn.getAttribute("aria-label") ?? "").toLowerCase();
+					const isStarred = label.includes("starred") && !label.includes("not starred");
+					if (wantStar !== isStarred) starBtn.click();
+				}, action === "star");
+				await new Promise(r => setTimeout(r, 1_000));
+				return;
+			}
+
+			const tooltipMap: Record<string, string[]> = {
+				archive: ["Archive"],
+				mark_read: ["Mark as read"],
+				mark_unread: ["Mark as unread"],
+				trash: ["Delete"],
+			};
+			const targets = tooltipMap[action] ?? [];
+			await page.evaluate((labels: string[]) => {
+				const btns = Array.from(document.querySelectorAll('div[role="button"], button'));
+				const btn = btns.find(el => {
+					const tip = el.getAttribute("data-tooltip") ?? el.getAttribute("aria-label") ?? "";
+					return labels.some(l => tip.toLowerCase() === l.toLowerCase()) && (el as HTMLElement).offsetParent !== null;
+				});
+				if (btn instanceof HTMLElement) btn.click();
+			}, targets);
+			await new Promise(r => setTimeout(r, 1_500));
+		});
+	}
+
+	async modifyLabels(messageId: string, addLabels?: string[], removeLabels?: string[]): Promise<void> {
+		const adds = (addLabels ?? []).map(l => l.toUpperCase());
+		const removes = (removeLabels ?? []).map(l => l.toUpperCase());
+		if (removes.includes("INBOX")) await this.manageMessage(messageId, "archive");
+		if (removes.includes("UNREAD")) await this.manageMessage(messageId, "mark_read");
+		if (adds.includes("UNREAD")) await this.manageMessage(messageId, "mark_unread");
+		if (adds.includes("STARRED")) await this.manageMessage(messageId, "star");
+		if (removes.includes("STARRED")) await this.manageMessage(messageId, "unstar");
+		if (adds.includes("TRASH")) await this.manageMessage(messageId, "trash");
+	}
+
+	async #clickSendButton(page: Page): Promise<void> {
+		const clicked = await page.evaluate(() => {
+			const btn =
+				document.querySelector('div[role="button"][data-tooltip^="Send"]') ??
+				document.querySelector('div[role="button"][aria-label^="Send"]');
+			if (btn instanceof HTMLElement) {
+				btn.click();
+				return true;
+			}
+			return false;
+		});
+		if (!clicked) {
+			await page.keyboard.down("Control");
+			await page.keyboard.press("Enter");
+			await page.keyboard.up("Control");
+		}
+		await new Promise(r => setTimeout(r, 3_000));
+	}
+
+	async #uploadAttachments(page: Page, filePaths: string[]): Promise<void> {
+		const resolved = filePaths.map(p => path.resolve(p));
+		for (const fp of resolved) {
+			if (!fs.existsSync(fp)) {
+				throw new Error(`Attachment file not found: ${fp}`);
+			}
+		}
+		const fileInput =
+			(await page.$('input[type="file"][name="Filedata"]')) ?? (await page.$('input[type="file"]'));
+		if (!fileInput) {
+			throw new Error("Could not locate Gmail file attachment input.");
+		}
+		await fileInput.uploadFile(...resolved);
+		// Wait for Gmail attachment upload progress bars to finish
+		const deadline = Date.now() + 25_000;
+		while (Date.now() < deadline) {
+			const uploading = await page
+				.evaluate(() => document.querySelectorAll('div[role="progressbar"]').length > 0)
+				.catch(() => false);
+			if (!uploading) break;
+			await new Promise(r => setTimeout(r, 400));
+		}
+		await new Promise(r => setTimeout(r, 1_000));
+	}
+
+	async #fillComposeDialog(
+		page: Page,
+		options: { to: string; subject: string; body: string; cc?: string; bcc?: string; attachments?: string[] },
+	): Promise<void> {
 		// Wait for compose dialog inputs
 		await page.waitForSelector('input[name="subjectbox"]', { timeout: 15_000 });
 		const toInput =
@@ -383,6 +726,35 @@ export class GmailBrowserClient {
 		await toInput.type(options.to, { delay: 15 });
 		await page.keyboard.press("Enter");
 
+		if (options.cc?.trim()) {
+			await page.evaluate(() => {
+				const btn = document.querySelector('span[aria-label*="Add Cc" i], span[data-tooltip*="Add Cc" i]');
+				if (btn instanceof HTMLElement) btn.click();
+			});
+			await new Promise(r => setTimeout(r, 300));
+			const ccInput = (await page.$('input[aria-label="CC recipients"]')) ?? (await page.$('textarea[name="cc"]'));
+			if (ccInput) {
+				await ccInput.click();
+				await ccInput.type(options.cc, { delay: 15 });
+				await page.keyboard.press("Enter");
+			}
+		}
+
+		if (options.bcc?.trim()) {
+			await page.evaluate(() => {
+				const btn = document.querySelector('span[aria-label*="Add Bcc" i], span[data-tooltip*="Add Bcc" i]');
+				if (btn instanceof HTMLElement) btn.click();
+			});
+			await new Promise(r => setTimeout(r, 300));
+			const bccInput =
+				(await page.$('input[aria-label="BCC recipients"]')) ?? (await page.$('textarea[name="bcc"]'));
+			if (bccInput) {
+				await bccInput.click();
+				await bccInput.type(options.bcc, { delay: 15 });
+				await page.keyboard.press("Enter");
+			}
+		}
+
 		const subjectInput = await page.$('input[name="subjectbox"]');
 		if (subjectInput) {
 			await subjectInput.click();
@@ -395,6 +767,10 @@ export class GmailBrowserClient {
 		if (bodyBox) {
 			await bodyBox.click();
 			await bodyBox.type(options.body, { delay: 5 });
+		}
+
+		if (options.attachments?.length) {
+			await this.#uploadAttachments(page, options.attachments);
 		}
 	}
 }
