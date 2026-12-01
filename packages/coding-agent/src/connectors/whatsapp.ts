@@ -206,7 +206,8 @@ export class WhatsAppConnector {
 	}
 
 	isAllowed(jid: string): boolean {
-		return this.#allowed.size === 0 || this.#allowed.has(jid.trim().toLowerCase());
+		const normalized = jid.trim().toLowerCase().replace(/:\d+@/, "@");
+		return this.#allowed.size === 0 || this.#allowed.has(normalized);
 	}
 
 	async start(): Promise<void> {
@@ -230,7 +231,12 @@ export class WhatsAppConnector {
 		if (this.#bridge) {
 			await this.#bridge.publish({ channel: "telegram", role: "owner", content: `[WhatsApp] ${text}` });
 		}
-		const reply = await this.#onPrompt(text, msg.jid);
+		let reply: string;
+		try {
+			reply = await this.#onPrompt(text, msg.jid);
+		} catch (err) {
+			reply = `${AERY_WHATSAPP_REPLY_PREFIX}Error: ${err instanceof Error ? err.message : String(err)}`;
+		}
 		await this.#transport.sendMessage(msg.jid, reply);
 		if (this.#bridge) {
 			await this.#bridge.publish({ channel: "telegram", role: "assistant", content: reply });
@@ -560,42 +566,69 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			const payload = upsert as {
 				type?: string;
 				messages?: Array<{
-					key?: { id?: string; remoteJid?: string; fromMe?: boolean };
+					key?: { id?: string; remoteJid?: string; remoteJidAlt?: string; fromMe?: boolean };
 					pushName?: string;
-					message?: { conversation?: string; extendedTextMessage?: { text?: string } };
-					messageTimestamp?: number;
+					message?: Record<string, unknown>;
+					messageTimestamp?: number | { low?: number; toNumber?: () => number };
 				}>;
 			};
-			if (payload?.type && payload.type !== "notify") return;
+			const isNotify = !payload?.type || payload.type === "notify";
+			const isAppend = payload?.type === "append";
+			if (!isNotify && !isAppend) return;
 			const selfJids = new Set(getSelfWhatsAppJids(this.#authDir));
+			const now = Date.now();
 			for (const m of payload?.messages ?? []) {
-				const remoteJid = m.key?.remoteJid;
-				if (!remoteJid) continue;
+				const rawJid = m.key?.remoteJid;
+				if (!rawJid) continue;
+				const normalizedJid = rawJid.replace(/:\d+@/, "@");
+				const altJid = m.key?.remoteJidAlt?.replace(/:\d+@/, "@");
+				const rawTs = m.messageTimestamp;
+				const tsSeconds =
+					typeof rawTs === "number"
+						? rawTs
+						: typeof rawTs === "object" && rawTs !== null
+							? typeof rawTs.toNumber === "function"
+								? rawTs.toNumber()
+								: (rawTs.low ?? 0)
+							: 0;
+				const timestampMs = tsSeconds > 0 ? tsSeconds * 1000 : now;
+
 				upsertWhatsAppChatCache(this.#authDir, [
 					{
-						jid: remoteJid,
-						name: m.pushName || remoteJid.split("@")[0] || remoteJid,
-						lastMessageAt: typeof m.messageTimestamp === "number" ? m.messageTimestamp * 1000 : Date.now(),
+						jid: normalizedJid,
+						name: m.pushName || normalizedJid.split("@")[0] || normalizedJid,
+						lastMessageAt: timestampMs,
 					},
 				]);
 				const msgId = m.key?.id;
-				if (msgId && this.#sentMessageIds.has(msgId)) continue;
-				const isSelfChat = selfJids.has(remoteJid);
+				if (msgId && (this.#sentMessageIds.has(msgId) || this.#processedMessageIds.has(msgId))) continue;
+				const isSelfChat = selfJids.has(normalizedJid) || (altJid ? selfJids.has(altJid) : false);
+				// In Baileys v7, phone-sent Message Yourself frames can arrive as type="append" with fromMe=true.
+				// Accept recent (<90s) self-chat append frames while ignoring old history syncs.
+				if (isAppend && (!isSelfChat || now - timestampMs > 90_000)) continue;
 				if (m.key?.fromMe && !isSelfChat) continue;
-				const text = m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? "";
+				const text = extractWhatsAppMessageText(m.message);
 				if (!text.trim()) continue;
 				if (text.startsWith(AERY_WHATSAPP_REPLY_PREFIX)) continue;
+				if (msgId) {
+					this.#processedMessageIds.add(msgId);
+					if (this.#processedMessageIds.size > 300) {
+						const first = this.#processedMessageIds.values().next().value;
+						if (first) this.#processedMessageIds.delete(first);
+					}
+				}
 				void callbacks.onMessage({
-					jid: remoteJid,
+					jid: normalizedJid,
 					senderName: m.pushName,
 					text,
-					timestamp: typeof m.messageTimestamp === "number" ? m.messageTimestamp * 1000 : Date.now(),
+					timestamp: timestampMs,
 				});
 			}
 		});
 	}
 
 	readonly #sentMessageIds = new Set<string>();
+	readonly #processedMessageIds = new Set<string>();
 
 	async sendMessage(jid: string, text: string): Promise<void> {
 		await this.sendRawContent(jid, { text });
@@ -642,6 +675,44 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 }
 
 export const AERY_WHATSAPP_REPLY_PREFIX = "[Aery] ";
+
+/**
+ * Recursively unwrap WhatsApp message wrappers (`ephemeralMessage`,
+ * `deviceSentMessage`, `viewOnceMessage`, `documentWithCaptionMessage`) so
+ * phone-sent `Message Yourself` prompts are always extracted cleanly.
+ */
+export function extractWhatsAppMessageText(message: unknown, depth = 0): string {
+	if (!message || typeof message !== "object" || depth > 5) return "";
+	const msg = message as Record<string, unknown>;
+	if (typeof msg.conversation === "string" && msg.conversation.trim()) {
+		return msg.conversation;
+	}
+	const ext = msg.extendedTextMessage as { text?: unknown } | undefined;
+	if (ext && typeof ext.text === "string" && ext.text.trim()) {
+		return ext.text;
+	}
+	for (const wrapperKey of [
+		"deviceSentMessage",
+		"ephemeralMessage",
+		"viewOnceMessage",
+		"viewOnceMessageV2",
+		"viewOnceMessageV2Extension",
+		"documentWithCaptionMessage",
+	]) {
+		const wrapped = msg[wrapperKey] as { message?: unknown } | undefined;
+		if (wrapped?.message) {
+			const inner = extractWhatsAppMessageText(wrapped.message, depth + 1);
+			if (inner) return inner;
+		}
+	}
+	for (const mediaKey of ["imageMessage", "videoMessage", "documentMessage"]) {
+		const media = msg[mediaKey] as { caption?: unknown } | undefined;
+		if (media && typeof media.caption === "string" && media.caption.trim()) {
+			return media.caption;
+		}
+	}
+	return "";
+}
 
 export function normalizeWhatsAppJid(recipient: string): string {
 	const trimmed = recipient.trim();

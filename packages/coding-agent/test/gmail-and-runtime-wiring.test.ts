@@ -30,6 +30,7 @@ import { WhatsAppTool } from "../src/tools/whatsapp";
 import {
 	BaileysWhatsAppAdapter,
 	buildWhatsAppMediaPayload,
+	extractWhatsAppMessageText,
 	normalizeWhatsAppJid,
 	upsertWhatsAppChatCache,
 } from "../src/connectors/whatsapp";
@@ -761,5 +762,69 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 				to: "someone@example.com",
 			}),
 		).rejects.toThrow(/TrustGate/);
+	});
+
+	test("WhatsApp extracts wrapped deviceSentMessage/ephemeralMessage text and handles recent self-chat append frames", async () => {
+		expect(
+			extractWhatsAppMessageText({
+				deviceSentMessage: {
+					message: {
+						ephemeralMessage: {
+							message: { extendedTextMessage: { text: "send me the science pdf" } },
+						},
+					},
+				},
+			}),
+		).toBe("send me the science pdf");
+
+		const dir = makeTempDir("aery-wa-self-");
+		fs.writeFileSync(
+			path.join(dir, "creds.json"),
+			JSON.stringify({ me: { id: "233559550641:22@s.whatsapp.net", lid: "28707645308939:22@lid" } }),
+		);
+
+		const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+		const received: Array<{ jid: string; text: string }> = [];
+		const adapter = new BaileysWhatsAppAdapter({
+			authDir: dir,
+			moduleLoader: async () => ({
+				useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+				makeWASocket: () => ({
+					ev: {
+						on: (event: string, fn: (...args: unknown[]) => void) => {
+							const list = handlers.get(event) ?? [];
+							list.push(fn);
+							handlers.set(event, list);
+						},
+					},
+					sendMessage: async () => ({ key: { id: "sent-1" } }),
+					end: () => {},
+				}),
+			}),
+		});
+
+		await adapter.connect({
+			onQr: () => {},
+			onMessage: msg => {
+				received.push({ jid: msg.jid, text: msg.text });
+			},
+		});
+
+		// Simulate phone-sent Message Yourself arriving as type="append" with device suffix ":22@lid" and deviceSentMessage wrapper
+		const nowSec = Math.floor(Date.now() / 1000);
+		for (const fn of handlers.get("messages.upsert") ?? []) {
+			fn({
+				type: "append",
+				messages: [
+					{
+						key: { id: "phone-msg-1", remoteJid: "28707645308939:22@lid", fromMe: true },
+						message: { deviceSentMessage: { message: { conversation: "hello from phone" } } },
+						messageTimestamp: nowSec,
+					},
+				],
+			});
+		}
+		expect(received).toEqual([{ jid: "28707645308939@lid", text: "hello from phone" }]);
+		await adapter.disconnect();
 	});
 });
