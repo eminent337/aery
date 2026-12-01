@@ -16,7 +16,9 @@ import {
 	getSelfWhatsAppJid,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
+	listWhatsAppChats,
 	normalizeWhatsAppJid,
+	sendWhatsAppFile,
 	sendWhatsAppMessage,
 } from "../connectors/whatsapp";
 import type { ToolSession } from "../sdk";
@@ -24,11 +26,16 @@ import { TrustGate } from "../security/trust-gate";
 import { TrustRulesStore } from "../security/trust-rules-store";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { wrapUntrustedData } from "./untrusted-envelope";
 
 const whatsappSchema = z.object({
-	action: z.enum(["status", "send_self", "send"] as const),
-	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID for action='send'"),
-	text: z.string().optional().describe("Message text to send"),
+	action: z.enum(["status", "list_chats", "send_self", "send", "send_file"] as const),
+	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file"),
+	text: z.string().optional().describe("Message text for send/send_self, or optional caption for send_file"),
+	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
+	query: z.string().optional().describe("Optional name/phone filter for action='list_chats'"),
+	limit: z.number().int().min(1).max(100).optional().describe("Max chats to return for list_chats (default 25)"),
+	refresh: z.boolean().optional().describe("Force fresh sync of WhatsApp groups/chats for list_chats"),
 	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for external send"),
 });
 
@@ -38,16 +45,18 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
 	readonly loadMode = "discoverable";
-	readonly summary = "Check WhatsApp status or send messages to yourself or confirmed contacts";
+	readonly summary = "Check WhatsApp status, list chats/groups, and send messages or files";
 	readonly description =
-		"Interact with the user's linked WhatsApp account (status, send_self, send). " +
-		"Use send_self to notify the user on their own WhatsApp; external sends require TrustGate confirmation.";
+		"Interact with the user's linked WhatsApp account (status, list_chats, send_self, send, send_file). " +
+		"Use list_chats to find contacts/groups, send_self to notify the user, and send/send_file to message or attach files (images, PDFs, docs, audio, video). External recipients require TrustGate confirmation.";
 	readonly parameters = whatsappSchema;
 	readonly strict = true;
 
 	readonly #authDir: string;
+	readonly #cwd: string;
 
-	constructor(_session?: ToolSession, authDir?: string) {
+	constructor(session?: ToolSession, authDir?: string) {
+		this.#cwd = session?.cwd ?? process.cwd();
 		this.#authDir = authDir ?? path.join(getAgentDir(), "whatsapp-auth");
 	}
 
@@ -72,6 +81,71 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 		if (!status.linked) {
 			throw new ToolError("WhatsApp is not linked. Pair via /settings -> Connect -> WhatsApp first.");
 		}
+
+		if (params.action === "list_chats") {
+			const chats = await listWhatsAppChats({
+				authDir: this.#authDir,
+				query: params.query,
+				limit: params.limit,
+				refresh: params.refresh,
+			});
+			if (chats.length === 0) {
+				return toolResult<Record<string, unknown>>({ count: 0 })
+					.text("No WhatsApp chats found matching that query.")
+					.done();
+			}
+			const formatted = chats
+				.map(
+					c =>
+						`- ${c.name} [${c.jid}]${c.isGroup ? " (group)" : ""}${c.unreadCount ? ` (${c.unreadCount} unread)` : ""}`,
+				)
+				.join("\n");
+			return toolResult<Record<string, unknown>>({ count: chats.length, chats })
+				.text(wrapUntrustedData("whatsapp:chats", formatted))
+				.done();
+		}
+
+		if (params.action === "send_file") {
+			if (!params.file_path?.trim()) {
+				throw new ToolError("Missing required 'file_path' parameter for action 'send_file'.");
+			}
+			const resolvedPath = path.isAbsolute(params.file_path.trim())
+				? params.file_path.trim()
+				: path.resolve(this.#cwd, params.file_path.trim());
+			const targetRaw = params.to?.trim() || selfJid;
+			if (!targetRaw) {
+				throw new ToolError("Could not resolve recipient JID.");
+			}
+			const targetJid = normalizeWhatsAppJid(targetRaw);
+			const isSelf = Boolean(selfJid && targetJid === selfJid);
+			if (!isSelf) {
+				const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+				const gate = new TrustGate({ rules });
+				const decision = gate.evaluate(
+					{
+						action: "whatsapp:send",
+						args: { to: targetJid, file: path.basename(resolvedPath) },
+						confirmToken: params.confirm_token,
+					},
+					"confirm",
+				);
+				if (decision.status !== "allowed") {
+					throw new ToolError(
+						`WhatsApp file send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Confirm first or allow whatsapp:send in /settings -> Vault -> Policies.`,
+					);
+				}
+			}
+			const sent = await sendWhatsAppFile({
+				authDir: this.#authDir,
+				to: targetJid,
+				filePath: resolvedPath,
+				caption: params.text?.trim() || undefined,
+			});
+			return toolResult<Record<string, unknown>>({ sent: true, ...sent })
+				.text(`Sent ${sent.mediaType} "${sent.fileName}" via WhatsApp to ${sent.jid}.`)
+				.done();
+		}
+
 		const messageText = params.text?.trim();
 		if (!messageText) {
 			throw new ToolError("Missing required 'text' parameter.");

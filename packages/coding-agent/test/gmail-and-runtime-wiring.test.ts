@@ -21,7 +21,11 @@ import { SpendingLimitError, UsageLedger } from "../src/session/usage-ledger";
 import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
 import { WhatsAppTool } from "../src/tools/whatsapp";
-import { normalizeWhatsAppJid } from "../src/connectors/whatsapp";
+import {
+	buildWhatsAppMediaPayload,
+	normalizeWhatsAppJid,
+	upsertWhatsAppChatCache,
+} from "../src/connectors/whatsapp";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
 import { SecurityHubComponent } from "../src/modes/components/security-hub";
@@ -559,6 +563,28 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		// External recipient must be blocked by TrustGate without confirmation
 		await expect(
 			tool.execute("wa-2", { action: "send", to: "+15551234567", text: "Hello stranger" }),
+		).rejects.toThrow(/TrustGate/);
+
+		// Chat list caching + untrusted-data envelope wrapping
+		upsertWhatsAppChatCache(dir, [
+			{ jid: "15559998888@s.whatsapp.net", name: "Alice Project", unreadCount: 2, lastMessageAt: Date.now() },
+			{ jid: "12036300001@g.us", name: "Engineering Team", isGroup: true, lastMessageAt: Date.now() - 1000 },
+		]);
+		const listRes = await tool.execute("wa-3", { action: "list_chats", query: "Alice" });
+		const listText = listRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(listText).toContain("<untrusted_data source=\"whatsapp:chats\">");
+		expect(listText).toContain("Alice Project");
+		expect(listText).not.toContain("Engineering Team");
+
+		// File media payload detection (image vs PDF document) + TrustGate block for external file send
+		const pdfPath = path.join(dir, "report.pdf");
+		const pngPath = path.join(dir, "shot.png");
+		fs.writeFileSync(pdfPath, "fake-pdf-bytes");
+		fs.writeFileSync(pngPath, "fake-png-bytes");
+		expect(buildWhatsAppMediaPayload(pdfPath, "Q4").mediaType).toBe("document");
+		expect(buildWhatsAppMediaPayload(pngPath, "UI").mediaType).toBe("image");
+		await expect(
+			tool.execute("wa-4", { action: "send_file", to: "+15551234567", file_path: pdfPath }),
 		).rejects.toThrow(/TrustGate/);
 	});
 });

@@ -259,7 +259,8 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	readonly #authDir: string;
 	readonly #moduleLoader?: () => Promise<unknown>;
 	#sock: {
-		sendMessage?: (jid: string, content: { text: string }) => Promise<unknown>;
+		sendMessage?: (jid: string, content: Record<string, unknown>) => Promise<unknown>;
+		groupFetchAllParticipating?: () => Promise<Record<string, { id: string; subject?: string }>>;
 		end?: (err?: Error) => void;
 	} | null = null;
 
@@ -286,7 +287,8 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 
 		const makeWASocket = (mod.default ?? mod.makeWASocket) as (opts: Record<string, unknown>) => {
 			ev: { on: (event: string, handler: (...args: unknown[]) => void) => void };
-			sendMessage: (jid: string, content: { text: string }) => Promise<unknown>;
+			sendMessage: (jid: string, content: Record<string, unknown>) => Promise<unknown>;
+			groupFetchAllParticipating?: () => Promise<Record<string, { id: string; subject?: string }>>;
 			end?: (err?: Error) => void;
 		};
 		const useMultiFileAuthState = mod.useMultiFileAuthState as (dir: string) => Promise<{
@@ -333,6 +335,53 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		sock.ev.on("creds.update", () => {
 			void saveCreds();
 		});
+		sock.ev.on("messaging-history.set", (data: unknown) => {
+			const payload = data as {
+				chats?: Array<{ id?: string; name?: string; unreadCount?: number; conversationTimestamp?: number }>;
+				contacts?: Array<{ id?: string; name?: string; notify?: string }>;
+			};
+			const updates: WhatsAppChatSummary[] = [];
+			for (const c of payload?.chats ?? []) {
+				if (!c.id) continue;
+				updates.push({
+					jid: c.id,
+					name: c.name || c.id.split("@")[0] || c.id,
+					unreadCount: typeof c.unreadCount === "number" ? c.unreadCount : undefined,
+					lastMessageAt:
+						typeof c.conversationTimestamp === "number" ? c.conversationTimestamp * 1000 : undefined,
+				});
+			}
+			for (const ct of payload?.contacts ?? []) {
+				if (!ct.id) continue;
+				const displayName = ct.name || ct.notify;
+				if (!displayName) continue;
+				updates.push({ jid: ct.id, name: displayName });
+			}
+			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
+		});
+		sock.ev.on("chats.upsert", (chats: unknown) => {
+			if (!Array.isArray(chats)) return;
+			const updates: WhatsAppChatSummary[] = [];
+			for (const c of chats as Array<{ id?: string; name?: string; unreadCount?: number }>) {
+				if (!c.id) continue;
+				updates.push({
+					jid: c.id,
+					name: c.name || c.id.split("@")[0] || c.id,
+					unreadCount: typeof c.unreadCount === "number" ? c.unreadCount : undefined,
+				});
+			}
+			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
+		});
+		sock.ev.on("contacts.upsert", (contacts: unknown) => {
+			if (!Array.isArray(contacts)) return;
+			const updates: WhatsAppChatSummary[] = [];
+			for (const ct of contacts as Array<{ id?: string; name?: string; notify?: string }>) {
+				if (!ct.id) continue;
+				const name = ct.name || ct.notify;
+				if (name) updates.push({ jid: ct.id, name });
+			}
+			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
+		});
 		sock.ev.on("connection.update", (update: unknown) => {
 			const u = update as {
 				qr?: string;
@@ -367,6 +416,13 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			for (const m of payload?.messages ?? []) {
 				const remoteJid = m.key?.remoteJid;
 				if (!remoteJid) continue;
+				upsertWhatsAppChatCache(this.#authDir, [
+					{
+						jid: remoteJid,
+						name: m.pushName || remoteJid.split("@")[0] || remoteJid,
+						lastMessageAt: typeof m.messageTimestamp === "number" ? m.messageTimestamp * 1000 : Date.now(),
+					},
+				]);
 				const msgId = m.key?.id;
 				if (msgId && this.#sentMessageIds.has(msgId)) continue;
 				const isSelfChat = selfJids.has(remoteJid);
@@ -387,16 +443,36 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	readonly #sentMessageIds = new Set<string>();
 
 	async sendMessage(jid: string, text: string): Promise<void> {
+		await this.sendRawContent(jid, { text });
+	}
+
+	async sendRawContent(jid: string, content: Record<string, unknown>): Promise<void> {
 		if (!this.#sock?.sendMessage) {
 			throw new Error("WhatsApp socket is not connected.");
 		}
-		const sent = (await this.#sock.sendMessage(jid, { text })) as { key?: { id?: string } } | undefined;
+		const sent = (await this.#sock.sendMessage(jid, content)) as { key?: { id?: string } } | undefined;
 		if (sent?.key?.id) {
 			this.#sentMessageIds.add(sent.key.id);
 			if (this.#sentMessageIds.size > 200) {
 				const first = this.#sentMessageIds.values().next().value;
 				if (first) this.#sentMessageIds.delete(first);
 			}
+		}
+	}
+
+	async fetchGroups(): Promise<WhatsAppChatSummary[]> {
+		if (!this.#sock?.groupFetchAllParticipating) return [];
+		try {
+			const groups = await this.#sock.groupFetchAllParticipating();
+			const result = Object.values(groups).map(g => ({
+				jid: g.id,
+				name: g.subject || g.id,
+				isGroup: true,
+			}));
+			if (result.length > 0) upsertWhatsAppChatCache(this.#authDir, result);
+			return result;
+		} catch {
+			return [];
 		}
 	}
 
@@ -575,4 +651,223 @@ export function clearWhatsAppAuth(authDir: string): boolean {
 	if (!fs.existsSync(authDir)) return false;
 	fs.rmSync(authDir, { recursive: true, force: true });
 	return true;
+}
+
+export interface WhatsAppChatSummary {
+	jid: string;
+	name: string;
+	isGroup?: boolean;
+	unreadCount?: number;
+	lastMessageAt?: number;
+}
+
+function getChatCachePath(authDir: string): string {
+	return path.join(authDir, "chats-cache.json");
+}
+
+export function loadWhatsAppChatCache(authDir: string): WhatsAppChatSummary[] {
+	const file = getChatCachePath(authDir);
+	if (!fs.existsSync(file)) return [];
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as WhatsAppChatSummary[];
+		return Array.isArray(parsed) ? parsed : [];
+	} catch {
+		return [];
+	}
+}
+
+export function upsertWhatsAppChatCache(authDir: string, updates: WhatsAppChatSummary[]): void {
+	try {
+		fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+		const existing = loadWhatsAppChatCache(authDir);
+		const map = new Map<string, WhatsAppChatSummary>();
+		for (const item of existing) map.set(item.jid, item);
+		for (const u of updates) {
+			if (!u.jid || u.jid === "status@broadcast") continue;
+			const prev = map.get(u.jid);
+			map.set(u.jid, {
+				jid: u.jid,
+				name: u.name && u.name !== u.jid.split("@")[0] ? u.name : (prev?.name ?? u.name),
+				isGroup: u.isGroup ?? prev?.isGroup ?? u.jid.endsWith("@g.us"),
+				unreadCount: u.unreadCount ?? prev?.unreadCount,
+				lastMessageAt: Math.max(u.lastMessageAt ?? 0, prev?.lastMessageAt ?? 0) || undefined,
+			});
+		}
+		const sorted = [...map.values()].sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+		fs.writeFileSync(getChatCachePath(authDir), JSON.stringify(sorted, null, 2), { mode: 0o600 });
+	} catch {
+		// Best-effort cache write
+	}
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif": "image/gif",
+	".mp4": "video/mp4",
+	".mov": "video/quicktime",
+	".mp3": "audio/mpeg",
+	".ogg": "audio/ogg",
+	".m4a": "audio/mp4",
+	".wav": "audio/wav",
+	".pdf": "application/pdf",
+	".txt": "text/plain",
+	".md": "text/markdown",
+	".csv": "text/csv",
+	".json": "application/json",
+	".zip": "application/zip",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+};
+
+export function buildWhatsAppMediaPayload(
+	filePath: string,
+	caption?: string,
+): { payload: Record<string, unknown>; mediaType: "image" | "video" | "audio" | "document"; fileName: string; mimetype: string } {
+	if (!fs.existsSync(filePath)) {
+		throw new Error(`File not found: ${filePath}`);
+	}
+	const buffer = fs.readFileSync(filePath);
+	const fileName = path.basename(filePath);
+	const ext = path.extname(fileName).toLowerCase();
+	const mimetype = MIME_BY_EXT[ext] ?? "application/octet-stream";
+
+	if (mimetype.startsWith("image/")) {
+		return {
+			mediaType: "image",
+			fileName,
+			mimetype,
+			payload: { image: buffer, mimetype, ...(caption ? { caption } : {}) },
+		};
+	}
+	if (mimetype.startsWith("video/")) {
+		return {
+			mediaType: "video",
+			fileName,
+			mimetype,
+			payload: { video: buffer, mimetype, ...(caption ? { caption } : {}) },
+		};
+	}
+	if (mimetype.startsWith("audio/")) {
+		return {
+			mediaType: "audio",
+			fileName,
+			mimetype,
+			payload: { audio: buffer, mimetype },
+		};
+	}
+	return {
+		mediaType: "document",
+		fileName,
+		mimetype,
+		payload: { document: buffer, mimetype, fileName, ...(caption ? { caption } : {}) },
+	};
+}
+
+export async function sendWhatsAppFile(options: {
+	authDir: string;
+	to: string;
+	filePath: string;
+	caption?: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; fileName: string; mediaType: string }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const { payload, mediaType, fileName } = buildWhatsAppMediaPayload(options.filePath, options.caption);
+
+	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+		await activeLiveWhatsAppAdapter.sendRawContent(jid, payload);
+		return { jid, fileName, mediaType };
+	}
+	if (!getWhatsAppAuthStatus(options.authDir).linked) {
+		throw new Error("WhatsApp is not linked. Pair in /settings -> Connect -> WhatsApp first.");
+	}
+	const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => reject(new Error("Timed out connecting to WhatsApp.")), 20_000);
+			void adapter
+				.connect({
+					onQr: () => {
+						clearTimeout(timer);
+						reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+					},
+					onConnectionChange: state => {
+						if (state === "open") {
+							clearTimeout(timer);
+							resolve();
+						}
+					},
+					onMessage: () => {},
+				})
+				.catch(err => {
+					clearTimeout(timer);
+					reject(err);
+				});
+		});
+		await adapter.sendRawContent(jid, payload);
+		await new Promise(r => setTimeout(r, 2_500));
+		return { jid, fileName, mediaType };
+	} finally {
+		await adapter.disconnect().catch(() => {});
+	}
+}
+
+export async function listWhatsAppChats(options: {
+	authDir: string;
+	query?: string;
+	limit?: number;
+	refresh?: boolean;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<WhatsAppChatSummary[]> {
+	let chats = loadWhatsAppChatCache(options.authDir);
+	if ((chats.length === 0 || options.refresh) && getWhatsAppAuthStatus(options.authDir).linked) {
+		if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+			await activeLiveWhatsAppAdapter.fetchGroups();
+			chats = loadWhatsAppChatCache(options.authDir);
+		} else {
+			const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+			try {
+				await new Promise<void>((resolve, reject) => {
+					const timer = setTimeout(() => reject(new Error("Timed out syncing WhatsApp chats.")), 15_000);
+					void adapter
+						.connect({
+							onQr: () => {
+								clearTimeout(timer);
+								reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+							},
+							onConnectionChange: state => {
+								if (state === "open") {
+									clearTimeout(timer);
+									resolve();
+								}
+							},
+							onMessage: () => {},
+						})
+						.catch(err => {
+							clearTimeout(timer);
+							reject(err);
+						});
+				});
+				await adapter.fetchGroups();
+				// Wait briefly for initial history/contacts sync frames
+				await new Promise(r => setTimeout(r, 3_000));
+				chats = loadWhatsAppChatCache(options.authDir);
+			} finally {
+				await adapter.disconnect().catch(() => {});
+			}
+		}
+	}
+
+	const selfJid = getSelfWhatsAppJid(options.authDir);
+	if (selfJid && !chats.some(c => c.jid === selfJid)) {
+		chats = [{ jid: selfJid, name: "Message Yourself (You)", isGroup: false }, ...chats];
+	}
+
+	const q = options.query?.trim().toLowerCase();
+	const filtered = q
+		? chats.filter(c => c.name.toLowerCase().includes(q) || c.jid.toLowerCase().includes(q))
+		: chats;
+	return filtered.slice(0, Math.min(Math.max(options.limit ?? 25, 1), 100));
 }
