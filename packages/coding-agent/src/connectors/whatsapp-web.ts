@@ -144,9 +144,11 @@ export async function readWhatsAppWebMessages(options: {
 
 		// Focus search box and type the requested chat/group name
 		const searchBox =
+			(await page.$('input[data-tab="3"]')) ??
+			(await page.$('input[aria-label*="Search"]')) ??
 			(await page.$('div[contenteditable="true"][data-tab="3"]')) ??
 			(await page.$('div[aria-label="Search input textbox"]')) ??
-			(await page.$('#side div[contenteditable="true"]'));
+			(await page.$('#side [role="textbox"]'));
 		if (!searchBox) {
 			throw new Error("Could not find WhatsApp Web search input.");
 		}
@@ -158,43 +160,57 @@ export async function readWhatsAppWebMessages(options: {
 		await searchBox.type(options.chat.trim(), { delay: 20 });
 		await new Promise(r => setTimeout(r, 1_500));
 
-		// Click the matching chat row in the sidebar
-		const matchedName = await page.evaluate((target: string) => {
+		// Click the matching chat row in the sidebar using real mouse click (React synthetic events)
+		const matchedRow = await page.evaluate((target: string) => {
 			const lower = target.trim().toLowerCase();
-			const spans = Array.from(document.querySelectorAll("#pane-side span[title]"));
+			const spans = Array.from(document.querySelectorAll("#pane-side span[title]")).filter(
+				s => s.getBoundingClientRect().width > 0,
+			);
 			const best =
 				spans.find(s => (s.getAttribute("title") ?? "").toLowerCase() === lower) ??
 				spans.find(s => (s.getAttribute("title") ?? "").toLowerCase().includes(lower));
 			if (!best) return null;
-			const row = best.closest('div[role="listitem"], div[role="row"], div[tabindex="-1"]') ?? best;
-			if (row instanceof HTMLElement) {
-				row.click();
-				return best.getAttribute("title") ?? target;
-			}
-			return null;
+			const r = best.getBoundingClientRect();
+			return { name: best.getAttribute("title") ?? target, x: r.x + r.width / 2, y: r.y + r.height / 2 };
 		}, options.chat);
 
-		if (!matchedName) {
+		if (!matchedRow) {
 			throw new Error(`Could not find WhatsApp chat "${options.chat}" in WhatsApp Web.`);
 		}
+		const matchedName = matchedRow.name;
+		await page.mouse.click(matchedRow.x, matchedRow.y);
 
-		// Wait for message bubbles in the opened chat pane
-		await page.waitForSelector('div[data-pre-plain-text], div.message-in, div.message-out', { timeout: 12_000 }).catch(() => {});
-		await new Promise(r => setTimeout(r, 1_200));
+		// Wait specifically for #main chat pane rows (never scrape the sidebar)
+		await page.waitForSelector('#main [role="row"]', { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 1_500));
 
 		const rawMessages = await page.evaluate((limit: number) => {
-			const nodes = Array.from(document.querySelectorAll("div.message-in, div.message-out"));
-			return nodes.slice(-limit).map((node, idx) => {
-				const fromMe = node.classList.contains("message-out");
+			const main = document.querySelector("#main");
+			if (!main) return [];
+			const legacyNodes = Array.from(main.querySelectorAll("div.message-in, div.message-out"));
+			const nodes = legacyNodes.length > 0 ? legacyNodes : Array.from(main.querySelectorAll('[role="row"]'));
+			const skipRe = /^(today|yesterday|syncing older messages\.?|messages and calls are end-to-end encrypted)/i;
+
+			const extracted: Array<{ idx: number; fromMe: boolean; prePlain: string; text: string }> = [];
+			for (let idx = 0; idx < nodes.length; idx++) {
+				const node = nodes[idx]!;
+				const fromMe =
+					node.classList.contains("message-out") ||
+					Boolean(node.querySelector('[data-icon="msg-dblcheck"], [data-icon="msg-check"]'));
 				const metaEl = node.querySelector("[data-pre-plain-text]");
 				const prePlain = metaEl?.getAttribute("data-pre-plain-text") ?? "";
+				const rawInner = ((node as HTMLElement).innerText ?? "").trim();
+				if (!rawInner || skipRe.test(rawInner)) continue;
 				const textNodes = Array.from(node.querySelectorAll("span.selectable-text"));
-				const text = textNodes
+				const selectable = textNodes
 					.map(n => (n as HTMLElement).innerText?.trim() ?? n.textContent?.trim() ?? "")
 					.filter(Boolean)
 					.join("\n");
-				return { idx, fromMe, prePlain, text };
-			});
+				const text = (selectable || rawInner).replace(/\n{3,}/g, "\n").trim();
+				if (!text) continue;
+				extracted.push({ idx, fromMe, prePlain, text });
+			}
+			return extracted.slice(-limit);
 		}, maxCount);
 
 		const messages: WhatsAppCachedMessage[] = rawMessages
