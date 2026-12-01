@@ -507,4 +507,8 @@ Aery has built-in local connectors and a Zero-LLM Encrypted Vault (load them via
     1. Call `vault` with `action: "list"` and `origin` (e.g. `https://www.facebook.com`) to check for an existing saved login.
     2. If none exists, immediately call `vault` with `action: "request_login"`, `origin`, `label`, and `reason` to pop up Aery's local encrypted login form for the user (its clickable URL is streamed directly to the terminal).
     3. Once saved (`entry_id` returned), open the login page with `browser` (`action: "goto"`) and inject credentials directly into the DOM with `browser` (`action: "vault_fill"`, `entry_id`).
+- **API keys, tokens, & work secrets (`vault` `request_secret` + `run_with_secrets`)**:
+  - When you need an API key, token, database URL, or other secret from the user to complete a task, NEVER ask the user to paste the raw key into chat.
+  - Instead, call `vault` with `action: "request_secret"`, `env_var` (e.g. `STRIPE_API_KEY`), `label`, and `reason` to open a masked (`••••`) terminal popup directly in Aery.
+  - Then run scripts/commands using `vault` with `action: "run_with_secrets"`, `secrets: ["STRIPE_API_KEY"]`, and `command` - secrets are injected only into the child process env and automatically redacted from stdout/stderr so you never see raw keys.
 </connectors_and_logins>

@@ -18,7 +18,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export type VaultEntryKind = "login" | "card";
+export type VaultEntryKind = "login" | "card" | "secret";
 
 export interface VaultEntryMetadata {
 	id: string;
@@ -26,6 +26,7 @@ export interface VaultEntryMetadata {
 	label: string;
 	origin?: string;
 	username?: string;
+	envVar?: string;
 	hasTotp?: boolean;
 	cardholder?: string;
 	last4?: string;
@@ -33,6 +34,13 @@ export interface VaultEntryMetadata {
 	expiryYear?: number;
 	createdAt: number;
 	updatedAt: number;
+}
+
+export interface AddSecretInput {
+	label: string;
+	envVar: string;
+	value: string;
+	scope?: string;
 }
 
 export interface AddLoginInput {
@@ -207,7 +215,8 @@ export class ZeroLlmVault {
 			kind: row.kind,
 			label: row.label,
 			...(row.origin ? { origin: row.origin } : {}),
-			...(row.username ? { username: row.username } : {}),
+			...(row.kind === "secret" && row.username ? { envVar: row.username } : {}),
+			...(row.kind !== "secret" && row.username ? { username: row.username } : {}),
 			...(row.kind === "login" ? { hasTotp: row.has_totp === 1 } : {}),
 			...(row.cardholder ? { cardholder: row.cardholder } : {}),
 			...(row.last4 ? { last4: row.last4 } : {}),
@@ -357,6 +366,117 @@ export class ZeroLlmVault {
 		const payload = this.#open<DecryptedCardSecret>(row);
 		const result = await executor(payload);
 		return { ok: true, entry: this.#toMetadata(row), result };
+	}
+
+	/**
+	 * Store an encrypted API key, token, or arbitrary secret bound to an
+	 * environment variable name (e.g. `STRIPE_API_KEY`). Replaces any existing
+	 * secret with the same `envVar`.
+	 */
+	addSecret(input: AddSecretInput): VaultEntryMetadata {
+		const envVar = input.envVar
+			.trim()
+			.toUpperCase()
+			.replace(/[^A-Z0-9_]+/g, "_");
+		if (!envVar || !/^[A-Z_][A-Z0-9_]*$/.test(envVar)) {
+			throw new Error(`Invalid secret envVar "${input.envVar}". Use e.g. STRIPE_API_KEY.`);
+		}
+		if (!input.value) {
+			throw new Error("Secret value cannot be empty.");
+		}
+		const now = Date.now();
+		const existing = this.#db
+			.query("SELECT id, created_at FROM vault_entries WHERE kind = 'secret' AND username = ?")
+			.get(envVar) as { id: string; created_at: number } | null;
+		const id = existing?.id ?? crypto.randomUUID();
+		const createdAt = existing?.created_at ?? now;
+		const sealed = this.#seal({
+			envVar,
+			value: input.value,
+			scope: input.scope?.trim() || undefined,
+		});
+		if (existing) {
+			this.#db
+				.query(
+					`UPDATE vault_entries SET label = ?, origin = ?, ciphertext = ?, iv = ?, auth_tag = ?, updated_at = ?
+					 WHERE id = ?`,
+				)
+				.run(
+					input.label.trim() || envVar,
+					input.scope?.trim() || null,
+					sealed.ciphertext,
+					sealed.iv,
+					sealed.authTag,
+					now,
+					id,
+				);
+		} else {
+			this.#db
+				.query(
+					`INSERT INTO vault_entries (id, kind, label, origin, username, has_totp, ciphertext, iv, auth_tag, created_at, updated_at)
+					 VALUES (?, 'secret', ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					id,
+					input.label.trim() || envVar,
+					input.scope?.trim() || null,
+					envVar,
+					sealed.ciphertext,
+					sealed.iv,
+					sealed.authTag,
+					createdAt,
+					now,
+				);
+		}
+		return this.getMetadata(id)!;
+	}
+
+	/**
+	 * Decrypt one or more secrets ONLY into an executor callback's env map, and
+	 * return a `redact(text)` scrubber that strips any accidental echo of the
+	 * secret values before output is returned to the LLM.
+	 */
+	async useSecrets<TResult>(
+		identifiers: string[],
+		executor: (env: Record<string, string>, redact: (text: string) => string) => Promise<TResult>,
+	): Promise<{ ok: true; envVars: string[]; result: TResult }> {
+		const env: Record<string, string> = {};
+		const secretsList: Array<{ envVar: string; value: string }> = [];
+		for (const rawId of identifiers) {
+			const clean = rawId.trim();
+			if (!clean) continue;
+			const upper = clean.toUpperCase();
+			const row = this.#db
+				.query("SELECT * FROM vault_entries WHERE kind = 'secret' AND (id = ? OR username = ?)")
+				.get(clean, upper) as StoredVaultRow | null;
+			if (!row) {
+				throw new Error(
+					`Vault secret "${rawId}" not found. Ask the user for it using vault(action="request_secret", env_var="${upper}", label="...").`,
+				);
+			}
+			const payload = this.#open<{ envVar: string; value: string }>(row);
+			env[payload.envVar] = payload.value;
+			secretsList.push({ envVar: payload.envVar, value: payload.value });
+		}
+
+		const redact = (text: string): string => {
+			let out = text;
+			for (const s of secretsList) {
+				if (!s.value) continue;
+				const replacement = `[REDACTED:${s.envVar}]`;
+				out = out.split(s.value).join(replacement);
+				if (s.value.length >= 6) {
+					const encoded = encodeURIComponent(s.value);
+					if (encoded !== s.value) {
+						out = out.split(encoded).join(replacement);
+					}
+				}
+			}
+			return out;
+		};
+
+		const result = await executor(env, redact);
+		return { ok: true, envVars: Object.keys(env), result };
 	}
 
 	close(): void {

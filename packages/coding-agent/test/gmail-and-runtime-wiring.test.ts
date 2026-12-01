@@ -911,4 +911,64 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			sender: "Kwame",
 		});
 	});
+
+	test("VaultTool request_secret shows masked terminal overlay and run_with_secrets injects env + redacts output", async () => {
+		const dir = makeTempDir("aery-vault-secret-");
+		const dbPath = path.join(dir, "vault.db");
+		const tool = new VaultTool(dbPath, { cwd: dir });
+		const rawSecret = "sk_live_SuperSecret987654";
+		let renderedDuringInput = "";
+
+		const saveRes = await tool.execute(
+			"v-sec-1",
+			{
+				action: "request_secret",
+				env_var: "STRIPE_API_KEY",
+				label: "Stripe API Key",
+				reason: "Check Stripe balance",
+			},
+			undefined,
+			undefined,
+			{
+				hasUI: true,
+				ui: {
+					custom: async (factory: any) => {
+						let resolvedValue: string | undefined;
+						const comp = await factory(
+							{ requestRender: () => {} },
+							{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+							{},
+							(val: string | undefined) => {
+								resolvedValue = val;
+							},
+						);
+						// Simulate bracketed paste of the secret + Enter
+						comp.handleInput(`\x1b[200~${rawSecret}\x1b[201~`);
+						renderedDuringInput = comp.render(80).join("\n");
+						comp.handleInput("\r");
+						return resolvedValue;
+					},
+				},
+			} as any,
+		);
+
+		// Terminal overlay MUST mask the secret and never display plaintext
+		expect(renderedDuringInput).toContain("••••");
+		expect(renderedDuringInput).not.toContain(rawSecret);
+
+		const saveText = saveRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(saveText).toContain("env_var=STRIPE_API_KEY");
+		expect(saveText).not.toContain(rawSecret);
+
+		// Run a real shell command that uses $STRIPE_API_KEY and intentionally tries to echo it
+		const runRes = await tool.execute("v-sec-2", {
+			action: "run_with_secrets",
+			secrets: ["STRIPE_API_KEY"],
+			command: 'echo "len=${#STRIPE_API_KEY} echo=$STRIPE_API_KEY"',
+		});
+		const runText = runRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(runText).toContain(`len=${rawSecret.length}`);
+		expect(runText).toContain("echo=[REDACTED:STRIPE_API_KEY]");
+		expect(runText).not.toContain(rawSecret);
+	});
 });
