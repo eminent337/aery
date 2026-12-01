@@ -143,7 +143,7 @@ async function exchangeCodeForToken(code: string, verifier: string, redirectUri:
 	return {
 		access: tokenData.access_token,
 		refresh: tokenData.refresh_token,
-		expires: Date.now() + tokenData.expires_in * 1000,
+		expires: Date.now() + tokenData.expires_in * 1000 - 5 * 60 * 1000,
 		accountId,
 		email,
 	};
@@ -292,7 +292,7 @@ export async function refreshOpenAICodexToken(refreshToken: string): Promise<OAu
 	return {
 		access: tokenData.access_token,
 		refresh: tokenData.refresh_token || refreshToken,
-		expires: Date.now() + tokenData.expires_in * 1000,
+		expires: Date.now() + tokenData.expires_in * 1000 - 5 * 60 * 1000,
 		accountId: accountId ?? undefined,
 		email,
 	};

@@ -9252,7 +9252,7 @@ export class AgentSession {
 		// ENHANCE_YOUR_CALM, surfaced verbatim from src/http/h2_client/dispatch.zig)
 		return (
 			isUnexpectedSocketCloseMessage(errorMessage) ||
-			/overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials/i.test(
+			/overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials|Codex websocket transport error|token_expired|invalid_token|refresh_token_reused|\b401\b|unauthorized/i.test(
 				errorMessage,
 			)
 		);
@@ -9593,8 +9593,14 @@ export class AgentSession {
 		let switchedCredential = false;
 		let switchedModel = false;
 
-		if (this.model && isUsageLimitError(errorMessage)) {
-			const retryAfterMs = parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage));
+		const isAuthError =
+			/OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials|token_expired|invalid_token|refresh_token_reused|\b401\b|unauthorized/i.test(
+				errorMessage,
+			);
+		if (this.model && (isUsageLimitError(errorMessage) || isAuthError)) {
+			const retryAfterMs = isAuthError
+				? 10 * 60_000
+				: (parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage)));
 			const switched = await this.#modelRegistry.authStorage.markUsageLimitReached(
 				this.model.provider,
 				this.sessionId,
@@ -9606,7 +9612,7 @@ export class AgentSession {
 			if (switched) {
 				switchedCredential = true;
 				delayMs = 0;
-			} else if (retryAfterMs > delayMs) {
+			} else if (!isAuthError && retryAfterMs > delayMs) {
 				// No more accounts to switch to — wait out the backoff
 				delayMs = retryAfterMs;
 			}
