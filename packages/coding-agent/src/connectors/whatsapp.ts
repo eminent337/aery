@@ -266,6 +266,7 @@ const WHATSAPP_LOGGED_OUT_STATUS = 401;
 
 const LIBSIGNAL_NOISE_PATTERNS = [
 	"Closing session:",
+	"Closing open session",
 	"Opening session:",
 	"Removing old closed session:",
 	"Decrypted message with closed session",
