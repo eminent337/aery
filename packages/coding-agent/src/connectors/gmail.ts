@@ -9,6 +9,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { GmailBrowserClient } from "./gmail-browser";
 import { GmailImapClient } from "./gmail-imap";
 
 export const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -29,6 +30,20 @@ export interface GmailCredentials {
 	email?: string;
 	imapEmail?: string;
 	imapAppPassword?: string;
+	browserProfileDir?: string;
+	browserEmail?: string;
+}
+
+export interface GmailProfile {
+	emailAddress: string;
+	messagesTotal: number;
+	threadsTotal: number;
+}
+
+export interface GmailLabel {
+	id: string;
+	name: string;
+	type?: string;
 }
 
 export interface GmailMessageSummary {
@@ -46,6 +61,8 @@ export interface GmailFullMessage extends GmailMessageSummary {
 	body: string;
 	attachments: string[];
 }
+
+export type GmailMessageDetail = GmailFullMessage;
 
 export interface GmailComposeInput {
 	to: string;
@@ -280,12 +297,21 @@ export class GmailClient {
 		return null;
 	}
 
+	#getBrowserClient(): GmailBrowserClient | null {
+		const creds = this.#store.load();
+		if (creds?.browserProfileDir) {
+			return new GmailBrowserClient({
+				profileDir: creds.browserProfileDir,
+				email: creds.browserEmail ?? creds.email,
+			});
+		}
+		return null;
+	}
+
 	async #getValidAccessToken(): Promise<string> {
 		const creds = this.#store.load();
 		if (!creds) {
-			throw new Error(
-				"Gmail is not connected. Run /gmail status for setup steps, or /gmail connect <access_token>.",
-			);
+			throw new Error("Gmail is not connected. Open /settings -> Connect -> Gmail to sign in.");
 		}
 		const stillValid = creds.accessToken && (!creds.expiresAt || creds.expiresAt > Date.now() + 60_000);
 		if (stillValid && creds.accessToken) {
@@ -337,15 +363,19 @@ export class GmailClient {
 		return (await res.json()) as T;
 	}
 
-	async getProfile(): Promise<{ emailAddress: string; messagesTotal: number; threadsTotal: number }> {
+	async getProfile(): Promise<GmailProfile> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.getProfile();
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.getProfile();
 		return this.#request("/profile");
 	}
 
-	async listLabels(): Promise<Array<{ id: string; name: string; type?: string }>> {
+	async listLabels(): Promise<GmailLabel[]> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.listLabels();
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.listLabels();
 		const data = await this.#request<{ labels?: Array<{ id: string; name: string; type?: string }> }>("/labels");
 		return data.labels ?? [];
 	}
@@ -357,6 +387,8 @@ export class GmailClient {
 	}): Promise<GmailMessageSummary[]> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.searchMessages(options);
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.searchMessages(options);
 		const params = new URLSearchParams();
 		if (options?.query) params.set("q", options.query);
 		params.set("maxResults", String(Math.min(Math.max(options?.maxResults ?? 10, 1), 50)));
@@ -389,6 +421,8 @@ export class GmailClient {
 	async readMessage(messageId: string): Promise<GmailFullMessage> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.readMessage(messageId);
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.getMessage(messageId);
 		const msg = await this.#request<RawGmailMessage>(`/messages/${encodeURIComponent(messageId)}?format=full`);
 		const { body, attachments } = extractBodyAndAttachments(msg.payload);
 		return {
@@ -406,6 +440,8 @@ export class GmailClient {
 	}
 
 	async createDraft(input: GmailComposeInput): Promise<{ id: string; messageId: string }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.createDraft(input);
 		const raw = encodeMimeMessage(input);
 		const data = await this.#request<{ id: string; message?: { id: string } }>("/drafts", {
 			method: "POST",
@@ -422,6 +458,8 @@ export class GmailClient {
 	async sendMessage(input: GmailComposeInput): Promise<{ id: string; threadId: string }> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.sendMessage(input);
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.sendMessage(input);
 		const raw = encodeMimeMessage(input);
 		return this.#request<{ id: string; threadId: string }>("/messages/send", {
 			method: "POST",

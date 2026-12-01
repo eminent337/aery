@@ -12,6 +12,7 @@ import {
 	runGmailLocalhostOAuthLogin,
 } from "../src/connectors/gmail";
 import { extractPlainTextFromRfc822, parseRawEmailHeaders } from "../src/connectors/gmail-imap";
+import { buildGmailSearchUrl, extractGmailEmailFromMeta, GMAIL_INBOX_URL } from "../src/connectors/gmail-browser";
 import { ProactivityDispatcher } from "../src/cron/proactivity-dispatcher";
 import { ProactivityObserver } from "../src/cron/proactivity-observer";
 import { createCronScheduler } from "../src/cron/scheduler";
@@ -673,5 +674,17 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(socketCount).toBe(2);
 
 		await adapter.disconnect();
+	});
+
+	test("GmailBrowserClient helpers build search URLs and extract signed-in Gmail addresses", () => {
+		expect(buildGmailSearchUrl()).toBe(GMAIL_INBOX_URL);
+		expect(buildGmailSearchUrl("is:unread from:boss@example.com")).toBe(
+			"https://mail.google.com/mail/u/0/#search/is%3Aunread%20from%3Aboss%40example.com",
+		);
+		expect(
+			extractGmailEmailFromMeta("Inbox (3) - Aryee@Gmail.com - Gmail", "Google Account: Aryee (aryee@gmail.com)"),
+		).toBe("aryee@gmail.com");
+		expect(extractGmailEmailFromMeta("Inbox - hello@company.org - Gmail")).toBe("hello@company.org");
+		expect(extractGmailEmailFromMeta("Gmail")).toBeNull();
 	});
 });

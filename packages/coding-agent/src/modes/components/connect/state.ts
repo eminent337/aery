@@ -119,8 +119,16 @@ export class ConnectStateManager {
 
 		const waStatus = getWhatsAppAuthStatus(path.join(getAgentDir(), "whatsapp-auth"));
 		const gmailCreds = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json")).load();
-		const gmailConnected = Boolean(gmailCreds?.imapEmail || gmailCreds?.refreshToken || gmailCreds?.accessToken);
-		const gmailMode = gmailCreds?.imapEmail ? `IMAP: ${gmailCreds.imapEmail}` : gmailConnected ? "OAuth" : "IMAP / OAuth";
+		const gmailConnected = Boolean(
+			gmailCreds?.browserProfileDir || gmailCreds?.imapEmail || gmailCreds?.refreshToken || gmailCreds?.accessToken,
+		);
+		const gmailMode = gmailCreds?.browserProfileDir
+			? `Browser: ${gmailCreds.browserEmail ?? "Gmail"}`
+			: gmailCreds?.imapEmail
+				? `IMAP: ${gmailCreds.imapEmail}`
+				: gmailConnected
+					? "OAuth"
+					: "Browser / IMAP / OAuth";
 
 		return [
 			{

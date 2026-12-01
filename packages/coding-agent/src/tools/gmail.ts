@@ -73,7 +73,7 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				if (!creds) {
 					return toolResult<GmailToolDetails>({ action: "status" })
 						.text(
-							"Gmail is not connected. Run `/gmail status` for OAuth setup instructions, or set AERY_GMAIL_ACCESS_TOKEN.",
+							"Gmail is not connected. Open /settings -> Connect -> Gmail to sign in with Gmail Browser, App Password, or OAuth.",
 						)
 						.done();
 				}

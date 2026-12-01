@@ -653,8 +653,13 @@ export class ConnectPlatformPanel extends Container {
 
 		const options: SelectItem[] = [
 			{
+				value: "gmail-browser",
+				label: "▶ Sign in with Gmail Browser (Recommended)",
+				description: "Opens mail.google.com in Chromium - sign in normally, no API keys needed",
+			},
+			{
 				value: "gmail-imap",
-				label: "▶ Connect via App Password (2-Step Wizard)",
+				label: "🔑 Connect via App Password (2-Step Wizard)",
 				description: "Step 1: Gmail address -> Step 2: Masked 16-char Google App Password",
 			},
 			{
@@ -683,6 +688,35 @@ export class ConnectPlatformPanel extends Container {
 		this.#selectList.onSelect = async item => {
 			if (item.value === "back") {
 				this.onDone();
+				return;
+			}
+			if (item.value === "gmail-browser") {
+				this.#statusText = new Text(
+					theme.fg("accent", "  ⏳ Opening Chromium to mail.google.com... Sign in to your Gmail account."),
+					0,
+					0,
+				);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				try {
+					const { runGmailBrowserLogin } = await import("../../../connectors/gmail-browser.js");
+					const { GmailCredentialStore } = await import("../../../connectors/gmail.js");
+					const profileDir = path.join(getAgentDir(), "gmail-browser-profile");
+					const res = await runGmailBrowserLogin({ profileDir });
+					const store = new GmailCredentialStore(gmailPath);
+					store.save({ browserProfileDir: res.profileDir, browserEmail: res.email, email: res.email });
+					this.platform.status = "connected";
+					this.platform.mode = `Browser: ${res.email}`;
+					this.#statusText = new Text(theme.fg("success", `  ✓ Gmail connected via browser (${res.email})`), 0, 0);
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✗ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+				}
+				this.#buildMenu();
+				this.onRequestRender?.();
 				return;
 			}
 			if (item.value === "gmail-imap") {
