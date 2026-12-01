@@ -122,7 +122,10 @@ export class SelectorController {
 					},
 					{
 						onChange: (id, value) => this.handleSettingChange(id, value),
-						onRequestRender: () => this.ctx.ui.requestRender(),
+						onRequestRender: () => {
+							this.ctx.ui.invalidate();
+							this.ctx.ui.requestRender();
+						},
 						onThemePreview: async themeName => {
 							const result = await previewTheme(themeName);
 							if (result.success) {
