@@ -350,12 +350,17 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 						const payloadJson = JSON.stringify(fields);
 						const fillCode = `
 return await page.evaluate((cfg) => {
+  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
   const fill = (selector, value) => {
     if (!selector || typeof value !== "string") return false;
     const el = document.querySelector(selector);
     if (!el) return false;
     el.focus();
-    el.value = value;
+    if (nativeSetter && el instanceof HTMLInputElement) {
+      nativeSetter.call(el, value);
+    } else {
+      el.value = value;
+    }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
@@ -364,10 +369,24 @@ return await page.evaluate((cfg) => {
   const filledPassword = fill(cfg.passwordSelector, cfg.password);
   const filledTotp = cfg.totpSelector && cfg.totpCode ? fill(cfg.totpSelector, cfg.totpCode) : false;
   let submitted = false;
-  if (cfg.submitSelector) {
-    const btn = document.querySelector(cfg.submitSelector);
-    if (btn && typeof btn.click === "function") {
-      btn.click();
+  const findSubmit = () => {
+    if (cfg.submitSelector) {
+      const direct = document.querySelector(cfg.submitSelector);
+      if (direct) return direct;
+    }
+    const byAttr = document.querySelector('button[name="login"], div[role="button"][aria-label*="Log in" i], div[role="button"][aria-label*="Sign in" i]');
+    if (byAttr) return byAttr;
+    const btns = Array.from(document.querySelectorAll('button, div[role="button"], input[type="submit"]'));
+    return btns.find(b => /^(log\\s*in|sign\\s*in|continue)$/i.test((b.textContent || b.value || "").trim()) && b.getBoundingClientRect().width > 0) || null;
+  };
+  const btn = findSubmit();
+  if (btn && typeof btn.click === "function") {
+    btn.click();
+    submitted = true;
+  } else {
+    const pw = cfg.passwordSelector ? document.querySelector(cfg.passwordSelector) : null;
+    if (pw && pw.form) {
+      pw.form.requestSubmit ? pw.form.requestSubmit() : pw.form.submit();
       submitted = true;
     }
   }
