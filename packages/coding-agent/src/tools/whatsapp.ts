@@ -9,7 +9,7 @@
  */
 
 import * as path from "node:path";
-import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aery-core";
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
@@ -26,6 +26,12 @@ import {
 	sendWhatsAppFile,
 	sendWhatsAppMessage,
 } from "../connectors/whatsapp";
+import {
+	getWhatsAppWebProfileDir,
+	isWhatsAppWebLinked,
+	readWhatsAppWebMessages,
+	runWhatsAppWebLogin,
+} from "../connectors/whatsapp-web";
 import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
 import { TrustRulesStore } from "../security/trust-rules-store";
@@ -36,6 +42,7 @@ import { wrapUntrustedData } from "./untrusted-envelope";
 const whatsappSchema = z.object({
 	action: z.enum([
 		"status",
+		"connect_web",
 		"list_chats",
 		"read_messages",
 		"allow_read",
@@ -78,25 +85,40 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 		this.#authDir = authDir ?? path.join(getAgentDir(), "whatsapp-auth");
 	}
 
-	async execute(_toolCallId: string, params: WhatsAppToolParams): Promise<AgentToolResult<Record<string, unknown>>> {
+	async execute(
+		_toolCallId: string,
+		params: WhatsAppToolParams,
+		signal?: AbortSignal,
+		_onUpdate?: unknown,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<Record<string, unknown>>> {
 		const status = getWhatsAppAuthStatus(this.#authDir);
 		const selfJid = getSelfWhatsAppJid(this.#authDir);
 		const listening = isLiveWhatsAppListenerRunning();
+		const webProfileDir = getWhatsAppWebProfileDir(this.#authDir);
+		const webLinked = isWhatsAppWebLinked(webProfileDir);
+
+		if (params.action === "connect_web") {
+			const res = await runWhatsAppWebLogin({ profileDir: webProfileDir });
+			return toolResult<Record<string, unknown>>({ webLinked: true, profileDir: res.profileDir })
+				.text("WhatsApp Web history reader linked! You can now read previous history for any approved chat on demand.")
+				.done();
+		}
 
 		if (params.action === "status") {
-			if (!status.linked) {
-				return toolResult<Record<string, unknown>>({ linked: false, listening: false })
+			if (!status.linked && !webLinked) {
+				return toolResult<Record<string, unknown>>({ linked: false, listening: false, webLinked: false })
 					.text("WhatsApp is not linked. Open /settings -> Connect -> WhatsApp to pair via QR code.")
 					.done();
 			}
-			return toolResult<Record<string, unknown>>({ linked: true, selfJid, listening })
+			return toolResult<Record<string, unknown>>({ linked: status.linked, selfJid, listening, webLinked })
 				.text(
-					`WhatsApp linked (${selfJid ?? "unknown JID"}). Live chat listener: ${listening ? "running" : "idle"}.`,
+					`WhatsApp linked (${selfJid ?? "WhatsApp Web"}). Live chat listener: ${listening ? "running" : "idle"}. On-demand Web history reader: ${webLinked ? "linked" : "not linked"}.`,
 				)
 				.done();
 		}
 
-		if (!status.linked) {
+		if (!status.linked && !webLinked) {
 			throw new ToolError("WhatsApp is not linked. Pair via /settings -> Connect -> WhatsApp first.");
 		}
 
@@ -161,12 +183,56 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'read_messages'.");
 			}
 			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const chatLabel = resolved?.chatName ?? targetChat;
+			const chatKey = resolved?.jid ?? targetChat;
 			const readable = new Set(loadReadableWhatsAppChats(this.#authDir));
-			if (resolved && resolved.jid !== selfJid && !readable.has(resolved.jid)) {
-				throw new ToolError(
-					`Privacy guard: "${resolved.chatName}" (${resolved.jid}) is not on your approved readable WhatsApp chats list. Ask the user for permission, then call whatsapp(action="allow_read", chat="${resolved.chatName}").`,
-				);
+			const isSelf = Boolean(selfJid && resolved?.jid === selfJid);
+			const alreadyApproved = isSelf || (resolved ? readable.has(resolved.jid) : readable.has(chatKey));
+
+			if (!alreadyApproved) {
+				if (context?.hasUI && context.ui) {
+					const ALLOW_ONCE = "✓ Allow once (this request only)";
+					const ALLOW_ALWAYS = `✓ Always allow "${chatLabel}"`;
+					const DENY = "✖ Deny";
+					const choice = await context.ui.select(
+						`Allow Aery to read WhatsApp chat "${chatLabel}"?`,
+						[ALLOW_ONCE, ALLOW_ALWAYS, DENY],
+						{ signal },
+					);
+					if (choice === ALLOW_ALWAYS) {
+						allowReadableWhatsAppChat(this.#authDir, chatKey);
+					} else if (choice !== ALLOW_ONCE) {
+						throw new ToolError(`User denied reading WhatsApp chat "${chatLabel}".`);
+					}
+				} else {
+					throw new ToolError(
+						`Privacy guard: "${chatLabel}" (${chatKey}) is not on your approved readable WhatsApp chats list. Ask the user for permission, then call whatsapp(action="allow_read", chat="${chatLabel}").`,
+					);
+				}
 			}
+
+			// Prefer on-demand WhatsApp Web reader when linked so full previous history is readable without caching other chats
+			if (webLinked) {
+				const webRes = await readWhatsAppWebMessages({
+					profileDir: webProfileDir,
+					chat: chatLabel,
+					limit: params.limit,
+				});
+				if (webRes.messages.length === 0) {
+					return toolResult<Record<string, unknown>>({ chatName: webRes.chatName, count: 0, source: "web" })
+						.text(`No readable text messages found in ${webRes.chatName} on WhatsApp Web.`)
+						.done();
+				}
+				const formatted = webRes.messages.map(m => `${m.fromMe ? "You" : m.sender}: ${m.text}`).join("\n");
+				return toolResult<Record<string, unknown>>({
+					chatName: webRes.chatName,
+					count: webRes.messages.length,
+					source: "web",
+				})
+					.text(wrapUntrustedData(`whatsapp:messages:${webRes.chatName}`, formatted))
+					.done();
+			}
+
 			const res = await readWhatsAppMessages({
 				authDir: this.#authDir,
 				chat: targetChat,
@@ -176,7 +242,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (res.messages.length === 0) {
 				return toolResult<Record<string, unknown>>({ jid: res.jid, chatName: res.chatName, count: 0 })
 					.text(
-						`No messages captured yet for ${res.chatName} (${res.jid}). New messages arriving while the Live WhatsApp Listener is running will appear here.`,
+						`No messages captured yet for ${res.chatName} (${res.jid}). Link WhatsApp Web (action="connect_web") to read full previous history on demand, or keep the Live WhatsApp Listener running for new messages.`,
 					)
 					.done();
 			}
@@ -221,9 +287,21 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					"confirm",
 				);
 				if (decision.status !== "allowed") {
-					throw new ToolError(
-						`WhatsApp file send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Confirm first or allow whatsapp:send in /settings -> Vault -> Policies.`,
-					);
+					if (context?.hasUI && context.ui) {
+						const ALLOW = `✓ Send "${path.basename(resolvedPath)}" to ${targetJid}`;
+						const choice = await context.ui.select(
+							`Allow Aery to send file "${path.basename(resolvedPath)}" on WhatsApp to ${targetJid}?`,
+							[ALLOW, "✖ Cancel"],
+							{ signal },
+						);
+						if (choice !== ALLOW) {
+							throw new ToolError(`User cancelled WhatsApp file send to ${targetJid}.`);
+						}
+					} else {
+						throw new ToolError(
+							`WhatsApp file send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Confirm first or allow whatsapp:send in /settings -> Vault -> Policies.`,
+						);
+					}
 				}
 			}
 			const sent = await sendWhatsAppFile({
@@ -274,9 +352,21 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				"confirm",
 			);
 			if (decision.status !== "allowed") {
-				throw new ToolError(
-					`WhatsApp send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Ask the user to confirm first or add an allow rule for whatsapp:send in /settings -> Vault -> Policies.`,
-				);
+				if (context?.hasUI && context.ui) {
+					const ALLOW = `✓ Send WhatsApp message to ${targetJid}`;
+					const choice = await context.ui.select(
+						`Allow Aery to send WhatsApp message to ${targetJid}?\n"${messageText.slice(0, 120)}"`,
+						[ALLOW, "✖ Cancel"],
+						{ signal },
+					);
+					if (choice !== ALLOW) {
+						throw new ToolError(`User cancelled WhatsApp send to ${targetJid}.`);
+					}
+				} else {
+					throw new ToolError(
+						`WhatsApp send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Ask the user to confirm first or add an allow rule for whatsapp:send in /settings -> Vault -> Policies.`,
+					);
+				}
 			}
 		}
 

@@ -35,6 +35,7 @@ import {
 	upsertWhatsAppChatCache,
 	upsertWhatsAppMessageCache,
 } from "../src/connectors/whatsapp";
+import { parseWhatsAppWebPrePlainText } from "../src/connectors/whatsapp-web";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
 import { SecurityHubComponent } from "../src/modes/components/security-hub";
@@ -871,5 +872,43 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		await expect(
 			tool.execute("wa-read-after-revoke", { action: "read_messages", chat: "MM20 Alumni", limit: 10 }),
 		).rejects.toThrow(/Privacy guard/);
+
+		// Interactive popup approval: Allow once lets read succeed without adding to permanent allowlist
+		upsertWhatsAppMessageCache(dir, [
+			{
+				id: "m3",
+				jid: "120363999@g.us",
+				sender: "Ama",
+				fromMe: false,
+				text: "See you at 5pm!",
+				timestamp: Date.now(),
+			},
+		]);
+		const popupPrompts: string[] = [];
+		const interactiveRes = await tool.execute(
+			"wa-read-popup",
+			{ action: "read_messages", chat: "MM20 Alumni", limit: 10 },
+			undefined,
+			undefined,
+			{
+				hasUI: true,
+				ui: {
+					select: async (title: string, options: string[]) => {
+						popupPrompts.push(title);
+						return options[0]; // "✓ Allow once (this request only)"
+					},
+				},
+			} as any,
+		);
+		expect(popupPrompts[0]).toContain('Allow Aery to read WhatsApp chat "MM20 Alumni"');
+		expect(interactiveRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n")).toContain(
+			"Ama: See you at 5pm!",
+		);
+
+		// WhatsApp Web pre-plain-text parser
+		expect(parseWhatsAppWebPrePlainText("[22:15, 01/12/2026] Kwame: ")).toEqual({
+			timeLabel: "22:15, 01/12/2026",
+			sender: "Kwame",
+		});
 	});
 });

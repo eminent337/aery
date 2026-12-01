@@ -248,9 +248,21 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					"confirm",
 				);
 				if (decision.status !== "allowed") {
-					throw new ToolError(
-						`Gmail send blocked by TrustGate (${decision.reason}). Ask the user to confirm sending to ${params.to}, or create a draft first using action="draft".`,
-					);
+					if (_ctx?.hasUI && _ctx.ui) {
+						const ALLOW = `✓ Send email to ${params.to}`;
+						const choice = await _ctx.ui.select(
+							`Allow Aery to send Gmail to ${params.to}?\nSubject: "${params.subject}"`,
+							[ALLOW, "✖ Cancel"],
+							{ signal: _signal },
+						);
+						if (choice !== ALLOW) {
+							throw new ToolError(`User cancelled Gmail send to ${params.to}.`);
+						}
+					} else {
+						throw new ToolError(
+							`Gmail send blocked by TrustGate (${decision.reason}). Ask the user to confirm sending to ${params.to}, or create a draft first using action="draft".`,
+						);
+					}
 				}
 				const sent = await client.sendMessage({
 					to: params.to,
@@ -282,9 +294,21 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					"confirm",
 				);
 				if (decision.status !== "allowed") {
-					throw new ToolError(
-						`Gmail schedule_send blocked by TrustGate (${decision.reason}). Ask the user to confirm scheduling an email to ${params.to} for ${params.send_at}, or create a draft first using action="draft".`,
-					);
+					if (_ctx?.hasUI && _ctx.ui) {
+						const ALLOW = `✓ Schedule email to ${params.to} for ${params.send_at}`;
+						const choice = await _ctx.ui.select(
+							`Allow Aery to schedule Gmail to ${params.to} for ${params.send_at}?\nSubject: "${params.subject}"`,
+							[ALLOW, "✖ Cancel"],
+							{ signal: _signal },
+						);
+						if (choice !== ALLOW) {
+							throw new ToolError(`User cancelled Gmail schedule_send to ${params.to}.`);
+						}
+					} else {
+						throw new ToolError(
+							`Gmail schedule_send blocked by TrustGate (${decision.reason}). Ask the user to confirm scheduling an email to ${params.to} for ${params.send_at}, or create a draft first using action="draft".`,
+						);
+					}
 				}
 				const scheduled = await client.scheduleSend({
 					to: params.to,
@@ -316,9 +340,21 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 						"confirm",
 					);
 					if (decision.status !== "allowed") {
-						throw new ToolError(
-							`Gmail reply blocked by TrustGate (${decision.reason}). Ask the user to confirm replying, or pass draft_only=true to save a draft reply.`,
-						);
+						if (_ctx?.hasUI && _ctx.ui) {
+							const ALLOW = `✓ Send reply on thread ${params.message_id}`;
+							const choice = await _ctx.ui.select(
+								`Allow Aery to send Gmail reply on thread ${params.message_id}?`,
+								[ALLOW, "✖ Cancel"],
+								{ signal: _signal },
+							);
+							if (choice !== ALLOW) {
+								throw new ToolError(`User cancelled Gmail reply on thread ${params.message_id}.`);
+							}
+						} else {
+							throw new ToolError(
+								`Gmail reply blocked by TrustGate (${decision.reason}). Ask the user to confirm replying, or pass draft_only=true to save a draft reply.`,
+							);
+						}
 					}
 				}
 				const res = await client.replyMessage({
@@ -353,9 +389,21 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 						"confirm",
 					);
 					if (decision.status !== "allowed") {
-						throw new ToolError(
-							`Gmail forward blocked by TrustGate (${decision.reason}). Ask the user to confirm forwarding to ${params.to}, or pass draft_only=true to save a draft.`,
-						);
+						if (_ctx?.hasUI && _ctx.ui) {
+							const ALLOW = `✓ Forward email to ${params.to}`;
+							const choice = await _ctx.ui.select(
+								`Allow Aery to forward Gmail message ${params.message_id} to ${params.to}?`,
+								[ALLOW, "✖ Cancel"],
+								{ signal: _signal },
+							);
+							if (choice !== ALLOW) {
+								throw new ToolError(`User cancelled Gmail forward to ${params.to}.`);
+							}
+						} else {
+							throw new ToolError(
+								`Gmail forward blocked by TrustGate (${decision.reason}). Ask the user to confirm forwarding to ${params.to}, or pass draft_only=true to save a draft.`,
+							);
+						}
 					}
 				}
 				const res = await client.forwardMessage({

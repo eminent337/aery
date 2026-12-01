@@ -520,6 +520,11 @@ export class ConnectPlatformPanel extends Container {
 				label: linked ? "↻ Re-Pair via QR Code" : "▶ Pair / Connect via QR Code",
 				description: "Opens crisp auto-refreshing SVG QR code in your browser",
 			},
+			{
+				value: "wa-web",
+				label: "🌐 Link WhatsApp Web (On-Demand Chat History)",
+				description: "Sign in to web.whatsapp.com once to read past messages in approved chats on demand",
+			},
 			...(linked
 				? [
 						{
@@ -540,6 +545,33 @@ export class ConnectPlatformPanel extends Container {
 		this.#selectList.onSelect = async item => {
 			if (item.value === "back") {
 				this.onDone();
+				return;
+			}
+			if (item.value === "wa-web") {
+				this.#statusText = new Text(
+					theme.fg("accent", "  ⏳ Opening Chromium to web.whatsapp.com... Scan QR to link on-demand history."),
+					0,
+					0,
+				);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				try {
+					const { getWhatsAppWebProfileDir, runWhatsAppWebLogin } = await import("../../../connectors/whatsapp-web.js");
+					await runWhatsAppWebLogin({ profileDir: getWhatsAppWebProfileDir(waDir) });
+					this.#statusText = new Text(
+						theme.fg("success", "  ✓ WhatsApp Web linked! Aery can now read past history for approved chats on demand."),
+						0,
+						0,
+					);
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✖ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+				}
+				this.#buildMenu();
+				this.onRequestRender?.();
 				return;
 			}
 			if (item.value === "wa-start-listener") {
