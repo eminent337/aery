@@ -22,7 +22,7 @@ import {
 import { getAgentDir } from "@aryee337/aery-utils";
 import { OrchestratorRouter } from "../../config/orchestrator-router";
 import { GmailCredentialStore } from "../../connectors/gmail";
-import { getWhatsAppAuthStatus } from "../../connectors/whatsapp";
+import { getWhatsAppAuthStatus, startWhatsAppQrPairingSession } from "../../connectors/whatsapp";
 import { ProactivityObserver } from "../../cron/proactivity-observer";
 import { TrustRulesStore } from "../../security/trust-rules-store";
 import { ZeroLlmVault } from "../../security/vault";
@@ -551,9 +551,21 @@ export class SecurityHubComponent extends Container {
 				this.#setOutput(await handleGmailCommand("disconnect", gmailPath), "success");
 				return;
 
-			case "whatsapp_qr":
-				this.#setOutput(await handleWhatsAppCommand("login", waDir), "success");
+			case "whatsapp_qr": {
+				try {
+					const session = await startWhatsAppQrPairingSession({ authDir: waDir });
+					this.#setOutput(
+						`Opened crisp WhatsApp QR code in your browser (${session.url}). Scan with WhatsApp -> Linked Devices -> Link a Device.`,
+						"success",
+					);
+					void session.waitForLinked.then(res => {
+						this.#setOutput(res.reason, res.linked ? "success" : "error");
+					});
+				} catch (err) {
+					this.#setOutput(err instanceof Error ? err.message : String(err), "error");
+				}
 				return;
+			}
 
 			case "whatsapp_disconnect":
 				this.#setOutput(await handleWhatsAppCommand("disconnect", waDir), "success");

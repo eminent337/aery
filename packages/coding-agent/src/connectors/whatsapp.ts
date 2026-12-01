@@ -30,6 +30,136 @@ export async function renderTerminalQr(payload: string): Promise<string> {
 	return `[QR payload - install 'qrcode' package for terminal rendering]\n${payload}`;
 }
 
+export async function renderQrSvg(payload: string): Promise<string> {
+	const qrMod = (await import("qrcode")) as {
+		toString?: (text: string, opts: { type: "svg"; margin?: number; width?: number }) => Promise<string>;
+		default?: {
+			toString?: (text: string, opts: { type: "svg"; margin?: number; width?: number }) => Promise<string>;
+		};
+	};
+	const toStringFn = qrMod.toString ?? qrMod.default?.toString;
+	if (!toStringFn) {
+		throw new Error("qrcode package does not expose toString");
+	}
+	return toStringFn(payload, { type: "svg", margin: 2, width: 320 });
+}
+
+export interface WhatsAppBrowserQrHandle {
+	url: string;
+	waitForLinked: Promise<{ linked: boolean; reason: string }>;
+	stop: () => Promise<void>;
+}
+
+/**
+ * Start a live WhatsApp Baileys pairing session backed by a local high-contrast
+ * SVG QR page (`127.0.0.1:<ephemeral-port>/whatsapp-qr`) that auto-refreshes
+ * when WhatsApp rotates QR codes and resolves as soon as the phone links.
+ */
+export async function startWhatsAppQrPairingSession(options: {
+	authDir: string;
+	timeoutMs?: number;
+	openBrowser?: boolean;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<WhatsAppBrowserQrHandle> {
+	const adapter = new BaileysWhatsAppAdapter({
+		authDir: options.authDir,
+		moduleLoader: options.moduleLoader,
+	});
+	const timeoutMs = options.timeoutMs ?? 120_000;
+	let latestQrSvg = "<p>Connecting to WhatsApp servers...</p>";
+	let linked = false;
+	let done = false;
+
+	let resolveLinked!: (res: { linked: boolean; reason: string }) => void;
+	const waitForLinked = new Promise<{ linked: boolean; reason: string }>(resolve => {
+		resolveLinked = resolve;
+	});
+
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(req) {
+			const url = new URL(req.url);
+			if (url.pathname === "/status") {
+				return new Response(JSON.stringify({ linked, done }), {
+					headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+				});
+			}
+			const html = linked
+				? `<!doctype html><html><body style="font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#1e293b;padding:32px;border-radius:14px;text-align:center"><h1 style="color:#4ade80">WhatsApp Linked!</h1><p>Aery is now paired with your WhatsApp account. You may close this tab.</p></div></body></html>`
+				: `<!doctype html><html><head><meta http-equiv="refresh" content="5" /><title>Aery WhatsApp QR Pairing</title></head><body style="font-family:system-ui;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#1e293b;padding:32px;border-radius:14px;text-align:center;max-width:400px"><h1 style="margin:0 0 8px">Link WhatsApp to Aery</h1><p style="color:#94a3b8;font-size:14px;margin:0 0 20px">Open WhatsApp -> <b>Linked Devices</b> -> <b>Link a Device</b> and scan this QR code.</p><div style="background:#fff;padding:16px;border-radius:12px;display:inline-block">${latestQrSvg}</div><p style="color:#64748b;font-size:12px;margin-top:16px">Auto-refreshes every 5s until linked.</p></div></body></html>`;
+			return new Response(html, {
+				headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+			});
+		},
+	});
+
+	const pageUrl = `http://127.0.0.1:${server.port}/whatsapp-qr`;
+
+	const finish = (isLinked: boolean, reason: string) => {
+		if (done) return;
+		done = true;
+		linked = isLinked;
+		clearTimeout(timer);
+		resolveLinked({ linked: isLinked, reason });
+		setTimeout(() => {
+			void server.stop();
+		}, 3000);
+	};
+
+	const timer = setTimeout(() => {
+		void adapter.disconnect().catch(() => {});
+		finish(false, `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for QR scan.`);
+	}, timeoutMs);
+
+	// Wait for the first QR payload before opening the browser so the SVG is immediately visible
+	await new Promise<void>((resolveFirstQr, rejectFirstQr) => {
+		const firstTimer = setTimeout(() => rejectFirstQr(new Error("Timed out waiting for WhatsApp QR.")), 20_000);
+		void adapter
+			.connect({
+				onQr: payload => {
+					void renderQrSvg(payload).then(svg => {
+						latestQrSvg = svg;
+						clearTimeout(firstTimer);
+						resolveFirstQr();
+					});
+				},
+				onConnectionChange: state => {
+					if (state === "open") {
+						clearTimeout(firstTimer);
+						resolveFirstQr();
+						finish(true, "WhatsApp linked successfully!");
+					}
+				},
+				onMessage: () => {},
+			})
+			.catch(err => {
+				clearTimeout(firstTimer);
+				rejectFirstQr(err);
+			});
+	});
+
+	if (options.openBrowser !== false) {
+		const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+		const openerArgs = process.platform === "win32" ? ["/c", "start", "", pageUrl] : [pageUrl];
+		try {
+			Bun.spawn([opener, ...openerArgs], { stdout: "ignore", stderr: "ignore" });
+		} catch {
+			// Headless host; user can open pageUrl manually.
+		}
+	}
+
+	return {
+		url: pageUrl,
+		waitForLinked,
+		stop: async () => {
+			clearTimeout(timer);
+			await adapter.disconnect().catch(() => {});
+			void server.stop();
+		},
+	};
+}
+
 export interface WhatsAppIncomingMessage {
 	jid: string;
 	senderName?: string;
