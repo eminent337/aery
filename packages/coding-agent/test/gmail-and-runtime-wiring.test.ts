@@ -23,7 +23,9 @@ import { GmailTool } from "../src/tools/gmail";
 import { VaultTool } from "../src/tools/vault";
 import { ZeroLlmVault } from "../src/security/vault";
 import { SecurityHubComponent } from "../src/modes/components/security-hub";
+import { ConnectStateManager } from "../src/modes/components/connect/state";
 import { initTheme } from "../src/modes/theme/theme";
+import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/sdk";
 
 const tempDirs: string[] = [];
@@ -461,53 +463,69 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		}
 	});
 
-	test("SecurityHubComponent renders unified /settings Hub menu with live statuses and inline prompt", async () => {
+	test("Vault tab manages passwords/accounts via multi-step masked wizard and Connect tab includes WhatsApp + Gmail", async () => {
+		await Settings.init();
 		await initTheme();
 		const dir = makeTempDir("aery-hub-ui-");
 		const hub = new SecurityHubComponent(dir);
 		const items = hub.getMenuItems();
 		const ids = items.map(i => i.value);
-		expect(ids).toContain("gmail_imap");
-		expect(ids).toContain("gmail_oauth");
-		expect(ids).toContain("whatsapp_qr");
+		expect(ids).toContain("vault_quick_add");
 		expect(ids).toContain("vault_open");
 		expect(ids).toContain("accounts_list");
 		expect(ids).toContain("trust_list");
 		expect(ids).toContain("watch_list");
 		expect(ids).toContain("budget_set");
+		expect(ids).toContain("orchestrator_set");
 		expect(ids).toContain("bugreport");
+		// Gmail and WhatsApp now live in ConnectHub alongside Slack & Telegram
+		expect(ids).not.toContain("gmail_imap");
+		expect(ids).not.toContain("whatsapp_qr");
 
 		const lines = hub.render(100);
-		expect(lines.join("\n")).toContain("Security, Vault & Integrations");
+		expect(lines.join("\n")).toContain("Vault, Passwords & Accounts");
 		expect(hub.isPromptActive()).toBe(false);
 
-		// Press Enter on the first item (gmail_imap) to open Step 1 of 2 (Gmail Address)
+		// Press Enter on the first item (vault_quick_add) -> Step 1 of 5 (Account Label)
 		hub.handleInput("\r");
 		expect(hub.isPromptActive()).toBe(true);
 		const step1 = hub.render(120).join("\n");
-		expect(step1).toContain("Step 1 of 2");
-		expect(step1).toContain("Gmail Address");
+		expect(step1).toContain("Step 1 of 5");
+		expect(step1).toContain("Account Label");
 
-		// Type email and press Enter -> advances to Step 2 of 2 (masked App Password)
-		for (const ch of "alice@gmail.com") hub.handleInput(ch);
+		for (const ch of "GitHub") hub.handleInput(ch);
 		hub.handleInput("\r");
-		const step2 = hub.render(120).join("\n");
-		expect(step2).toContain("Step 2 of 2");
-		expect(step2).toContain("alice@gmail.com");
-		expect(step2).toContain("(masked)");
-
-		// Type App Password -> verify it is masked with bullets on screen, not plaintext
-		for (const ch of "abcd efgh ijkl mnop") hub.handleInput(ch);
+		for (const ch of "https://github.com") hub.handleInput(ch);
+		hub.handleInput("\r");
+		for (const ch of "octocat@example.com") hub.handleInput(ch);
+		hub.handleInput("\r");
+		// Step 4: masked password
+		const step4 = hub.render(120).join("\n");
+		expect(step4).toContain("Step 4 of 5");
+		expect(step4).toContain("(masked)");
+		for (const ch of "MyVaultSecret!99") hub.handleInput(ch);
 		const maskedScreen = hub.render(120).join("\n");
 		expect(maskedScreen).toContain("••••••••");
-		expect(maskedScreen).not.toContain("abcd efgh ijkl mnop");
-
-		// Press Enter to complete wizard and persist credentials
+		expect(maskedScreen).not.toContain("MyVaultSecret!99");
+		hub.handleInput("\r");
+		// Step 5: optional TOTP -> skip with Enter
 		hub.handleInput("\r");
 		await new Promise(r => setTimeout(r, 20));
 		expect(hub.isPromptActive()).toBe(false);
-		const saved = new GmailCredentialStore(path.join(dir, "gmail-auth.json")).load();
-		expect(saved?.imapEmail).toBe("alice@gmail.com");
-		expect(saved?.imapAppPassword).toBe("abcdefghijklmnop");
+
+		const vault = new ZeroLlmVault(path.join(dir, "vault.db"));
+		try {
+			const saved = vault.listMetadata();
+			expect(saved).toHaveLength(1);
+			expect(saved[0].label).toBe("GitHub");
+		} finally {
+			vault.close();
+		}
+
+		// Verify Connect tab includes Slack, Telegram, WhatsApp, and Gmail
+		const connectMgr = new ConnectStateManager(process.cwd());
+		const platforms = await connectMgr.loadPlatforms();
+		const platformIds = platforms.map(p => p.id);
+		expect(platformIds).toEqual(["slack", "telegram", "whatsapp", "gmail"]);
 	});
 });

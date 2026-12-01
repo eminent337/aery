@@ -3,7 +3,11 @@
  * Supports multiple bot tokens, individual bot reload/disconnect, and secure passcodes.
  */
 
+import * as path from "node:path";
+import { getAgentDir } from "@aryee337/aery-utils";
 import { settings } from "../../../config/settings.js";
+import { GmailCredentialStore } from "../../../connectors/gmail.js";
+import { getWhatsAppAuthStatus } from "../../../connectors/whatsapp.js";
 import type { BotInstance, PlatformConfig, PlatformId } from "./types.js";
 
 // Active bot handles map stored by composite key `${platformId}:${token}`
@@ -113,6 +117,11 @@ export class ConnectStateManager {
 		const slackActiveCount = slackBots.filter(b => b.status === "connected").length;
 		const telegramActiveCount = telegramBots.filter(b => b.status === "connected").length;
 
+		const waStatus = getWhatsAppAuthStatus(path.join(getAgentDir(), "whatsapp-auth"));
+		const gmailCreds = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json")).load();
+		const gmailConnected = Boolean(gmailCreds?.imapEmail || gmailCreds?.refreshToken || gmailCreds?.accessToken);
+		const gmailMode = gmailCreds?.imapEmail ? `IMAP: ${gmailCreds.imapEmail}` : gmailConnected ? "OAuth" : "IMAP / OAuth";
+
 		return [
 			{
 				id: "slack",
@@ -134,6 +143,26 @@ export class ConnectStateManager {
 				status: telegramActiveCount > 0 ? "connected" : "disconnected",
 				botTokens: telegramTokens,
 				bots: telegramBots,
+			},
+			{
+				id: "whatsapp",
+				name: "WhatsApp",
+				description: "Link your WhatsApp account via crisp browser QR code scan",
+				icon: "📱",
+				mode: "QR Linked Device",
+				status: waStatus.linked ? "connected" : "disconnected",
+				botTokens: [],
+				bots: [],
+			},
+			{
+				id: "gmail",
+				name: "Gmail",
+				description: "Read, search, draft, and send Gmail via App Password or OAuth",
+				icon: "📧",
+				mode: gmailMode,
+				status: gmailConnected ? "connected" : "disconnected",
+				botTokens: [],
+				bots: [],
 			},
 		];
 	}

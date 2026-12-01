@@ -252,36 +252,6 @@ export class SecurityHubComponent extends Container {
 		const s = this.#getStatuses();
 		return [
 			{
-				value: "gmail_imap",
-				label: `Gmail (App Password Wizard)       [${s.gmailConnected ? "●" : "○"} ${s.gmailLabel}]`,
-				description: "Guided 2-step setup: enter email, then masked 16-char Google App Password",
-			},
-			{
-				value: "gmail_oauth",
-				label: "Gmail (OAuth Browser Login)",
-				description: "Guided 2-step OAuth setup: Client ID -> masked Client Secret -> browser login",
-			},
-			{
-				value: "gmail_inbox",
-				label: "Gmail: Verify Connection & Inbox",
-				description: "Test live Gmail connection and show recent inbox messages",
-			},
-			{
-				value: "gmail_disconnect",
-				label: "Gmail: Disconnect Account",
-				description: "Remove stored Gmail credentials from this machine",
-			},
-			{
-				value: "whatsapp_qr",
-				label: `WhatsApp QR Code Pairing          [${s.whatsappLinked ? "●" : "○"} ${s.whatsappLabel}]`,
-				description: "Display a live scannable QR code for WhatsApp Linked Devices",
-			},
-			{
-				value: "whatsapp_disconnect",
-				label: "WhatsApp: Unlink Device",
-				description: "Disconnect WhatsApp and clear saved linked-device session",
-			},
-			{
 				value: "vault_quick_add",
 				label: `Zero-LLM Vault: Add Login Wizard  [${s.vaultLogins} logins, ${s.vaultCards} cards]`,
 				description: "Step-by-step masked wizard (Label -> Origin -> Username -> Password -> 2FA)",
@@ -299,7 +269,7 @@ export class SecurityHubComponent extends Container {
 			{
 				value: "accounts_list",
 				label: "Provider Accounts: List Active",
-				description: "Inspect all stored provider accounts and IDs (/account list)",
+				description: "Inspect all stored provider accounts and IDs",
 			},
 			{
 				value: "accounts_remove",
@@ -360,13 +330,13 @@ export class SecurityHubComponent extends Container {
 		const s = this.#getStatuses();
 		const dot = (ok: boolean) => (ok ? theme.fg("success", "●") : theme.fg("dim", "○"));
 		const summaryStrip = [
-			`${dot(s.gmailConnected)} Gmail: ${s.gmailLabel}`,
-			`${dot(s.whatsappLinked)} WhatsApp: ${s.whatsappLabel}`,
-			`${dot(s.vaultLogins > 0)} Vault: ${s.vaultLogins} logins`,
+			`${dot(s.vaultLogins > 0)} Vault: ${s.vaultLogins} logins, ${s.vaultCards} cards`,
+			`${dot(s.trustCount > 0)} TrustGate: ${s.trustCount} rule(s)`,
+			`${dot(s.watchCount > 0)} Watches: ${s.watchCount}`,
 			`Budget: ${s.budgetLabel}`,
 		].join("   ");
 
-		this.addChild(new Text(theme.bold(theme.fg("accent", "Security, Vault & Integrations")), 0, 0));
+		this.addChild(new Text(theme.bold(theme.fg("accent", "Vault, Passwords & Accounts")), 0, 0));
 		this.addChild(new Text(theme.fg("muted", summaryStrip), 0, 0));
 		this.addChild(new Spacer(1));
 

@@ -55,7 +55,7 @@ export class ConnectHub extends Container {
 		this.addChild(new DynamicBorder());
 		this.addChild(new Text(theme.bold(theme.fg("accent", "  ⚡ Chat Platform Connectors Hub")), 0, 0));
 		this.addChild(
-			new Text(theme.fg("dim", "  Bridge your live Aery agent to Slack channels or Telegram direct chats"), 0, 0),
+			new Text(theme.fg("dim", "  Bridge your live Aery agent to Slack, Telegram, WhatsApp, and Gmail"), 0, 0),
 		);
 
 		// Tab bar at top

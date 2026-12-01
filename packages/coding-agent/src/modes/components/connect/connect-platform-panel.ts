@@ -4,8 +4,12 @@
  * reloading/disconnecting specific bots, and removing tokens with confirmation.
  */
 
+import * as path from "node:path";
 import { Container, Input, type SelectItem, SelectList, Spacer, Text } from "@aryee337/aery-tui";
+import { getAgentDir } from "@aryee337/aery-utils";
+import { clearWhatsAppAuth, getWhatsAppAuthStatus, startWhatsAppQrPairingSession } from "../../../connectors/whatsapp.js";
 import { getSelectListTheme, theme } from "../../../modes/theme/theme.js";
+import { handleGmailCommand } from "../../../slash-commands/helpers/nod-commands.js";
 import { DynamicBorder } from "../dynamic-border.js";
 import { type ConnectStateManager, getBotDisplayName } from "./state.js";
 import type { PlatformConfig } from "./types.js";
@@ -15,6 +19,7 @@ export class ConnectPlatformPanel extends Container {
 	#activeList: SelectList | null = null;
 	#input: Input | null = null;
 	#inputPrompt: Text | null = null;
+	#maskedBuffer: string | null = null;
 	#activeSubmenu: Container | null = null;
 	#statusText: Text | null = null;
 
@@ -34,6 +39,16 @@ export class ConnectPlatformPanel extends Container {
 		this.#activeList = null;
 		this.#input = null;
 		this.#inputPrompt = null;
+		this.#maskedBuffer = null;
+
+		if (this.platform.id === "whatsapp") {
+			this.#buildWhatsAppMenu();
+			return;
+		}
+		if (this.platform.id === "gmail") {
+			this.#buildGmailMenu();
+			return;
+		}
 
 		this.addChild(new DynamicBorder());
 
@@ -439,10 +454,289 @@ export class ConnectPlatformPanel extends Container {
 		this.onRequestRender?.();
 	}
 
+	#buildWhatsAppMenu(): void {
+		const waDir = path.join(getAgentDir(), "whatsapp-auth");
+		const linked = getWhatsAppAuthStatus(waDir).linked;
+		this.platform.status = linked ? "connected" : "disconnected";
+
+		this.addChild(new DynamicBorder());
+		const statusIcon = linked ? theme.fg("success", "● Linked") : theme.fg("muted", "○ Disconnected");
+		this.addChild(
+			new Text(
+				`${this.platform.icon} ${theme.bold(this.platform.name)}  ${theme.fg("dim", `[${this.platform.mode}]`)}  ${statusIcon}`,
+				0,
+				0,
+			),
+		);
+		this.addChild(new Spacer(1));
+		if (this.#statusText) {
+			this.addChild(this.#statusText);
+			this.addChild(new Spacer(1));
+		}
+
+		const options: SelectItem[] = [
+			{
+				value: "wa-qr",
+				label: "▶ Pair / Connect via QR Code",
+				description: "Opens crisp auto-refreshing SVG QR code in your browser",
+			},
+			...(linked
+				? [
+						{
+							value: "wa-disconnect",
+							label: "✖ Unlink / Disconnect Device",
+							description: "Clear ~/.aery/agent/whatsapp-auth and unlink device",
+						},
+					]
+				: []),
+			{
+				value: "back",
+				label: "← Back to Connect Hub",
+				description: "Return to platform list",
+			},
+		];
+
+		this.#selectList = new SelectList(options, options.length, getSelectListTheme());
+		this.#selectList.onSelect = async item => {
+			if (item.value === "back") {
+				this.onDone();
+				return;
+			}
+			if (item.value === "wa-disconnect") {
+				clearWhatsAppAuth(waDir);
+				this.#statusText = new Text(theme.fg("success", "  ✓ WhatsApp unlinked."), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
+			if (item.value === "wa-qr") {
+				this.#statusText = new Text(theme.fg("accent", "  ⏳ Connecting to WhatsApp servers..."), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				try {
+					const session = await startWhatsAppQrPairingSession({ authDir: waDir });
+					this.#statusText = new Text(
+						theme.fg("success", `  ✓ Opened QR page: ${session.url} (Scan in WhatsApp -> Linked Devices)`),
+						0,
+						0,
+					);
+					this.#buildMenu();
+					this.onRequestRender?.();
+					void session.waitForLinked.then(res => {
+						this.#statusText = new Text(
+							res.linked ? theme.fg("success", `  ✓ ${res.reason}`) : theme.fg("error", `  ✖ ${res.reason}`),
+							0,
+							0,
+						);
+						this.#buildMenu();
+						this.onRequestRender?.();
+					});
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✖ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+					this.#buildMenu();
+					this.onRequestRender?.();
+				}
+			}
+		};
+		this.#selectList.onCancel = () => this.onDone();
+		this.addChild(this.#selectList);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  ↑/↓: navigate · Enter: select · Esc: back"), 0, 0));
+		this.addChild(new DynamicBorder());
+	}
+
+	#buildGmailMenu(): void {
+		const gmailPath = path.join(getAgentDir(), "gmail-auth.json");
+		const connected = this.platform.status === "connected";
+
+		this.addChild(new DynamicBorder());
+		const statusIcon = connected ? theme.fg("success", "● Connected") : theme.fg("muted", "○ Disconnected");
+		this.addChild(
+			new Text(
+				`${this.platform.icon} ${theme.bold(this.platform.name)}  ${theme.fg("dim", `[${this.platform.mode}]`)}  ${statusIcon}`,
+				0,
+				0,
+			),
+		);
+		this.addChild(new Spacer(1));
+		if (this.#statusText) {
+			this.addChild(this.#statusText);
+			this.addChild(new Spacer(1));
+		}
+
+		const options: SelectItem[] = [
+			{
+				value: "gmail-imap",
+				label: "▶ Connect via App Password (2-Step Wizard)",
+				description: "Step 1: Gmail address -> Step 2: Masked 16-char Google App Password",
+			},
+			{
+				value: "gmail-oauth",
+				label: "🌐 Connect via OAuth Browser Login (2-Step Wizard)",
+				description: "Step 1: Client ID -> Step 2: Masked Client Secret -> Browser login",
+			},
+			{
+				value: "gmail-inbox",
+				label: "📬 Verify Connection & Recent Inbox",
+				description: "Test Gmail live and list recent inbox messages",
+			},
+			{
+				value: "gmail-disconnect",
+				label: "✖ Disconnect Gmail",
+				description: "Remove stored Gmail credentials from this machine",
+			},
+			{
+				value: "back",
+				label: "← Back to Connect Hub",
+				description: "Return to platform list",
+			},
+		];
+
+		this.#selectList = new SelectList(options, options.length, getSelectListTheme());
+		this.#selectList.onSelect = async item => {
+			if (item.value === "back") {
+				this.onDone();
+				return;
+			}
+			if (item.value === "gmail-imap") {
+				this.#promptTwoStep(
+					"Connect Gmail (App Password)",
+					"Step 1 of 2: Enter Gmail Address (e.g. yourname@gmail.com)",
+					"Step 2 of 2: Enter 16-Char Google App Password (masked)",
+					async (email, appPass) => {
+						const msg = await handleGmailCommand(`connect-imap ${email} ${appPass}`, gmailPath);
+						this.platform.status = "connected";
+						this.platform.mode = `IMAP: ${email}`;
+						return msg;
+					},
+				);
+				return;
+			}
+			if (item.value === "gmail-oauth") {
+				this.#promptTwoStep(
+					"Connect Gmail (OAuth Browser Login)",
+					"Step 1 of 2: Enter Google OAuth Client ID",
+					"Step 2 of 2: Enter Google OAuth Client Secret (masked)",
+					async (clientId, clientSecret) => {
+						const msg = await handleGmailCommand(`login ${clientId} ${clientSecret}`, gmailPath);
+						this.platform.status = "connected";
+						this.platform.mode = "OAuth";
+						return msg;
+					},
+				);
+				return;
+			}
+			if (item.value === "gmail-inbox") {
+				const status = await handleGmailCommand("status", gmailPath);
+				const out = status.includes("Gmail connected")
+					? `${status}\n${await handleGmailCommand("inbox", gmailPath)}`
+					: status;
+				this.#statusText = new Text(theme.fg("accent", `  ${out}`), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
+			if (item.value === "gmail-disconnect") {
+				const msg = await handleGmailCommand("disconnect", gmailPath);
+				this.platform.status = "disconnected";
+				this.platform.mode = "IMAP / OAuth";
+				this.#statusText = new Text(theme.fg("success", `  ✓ ${msg}`), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+			}
+		};
+		this.#selectList.onCancel = () => this.onDone();
+		this.addChild(this.#selectList);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  ↑/↓: navigate · Enter: select · Esc: back"), 0, 0));
+		this.addChild(new DynamicBorder());
+	}
+
+	#promptTwoStep(
+		title: string,
+		step1Label: string,
+		step2Label: string,
+		onComplete: (val1: string, val2: string) => Promise<string>,
+	): void {
+		const renderStep = (step: 1 | 2, firstValue = "") => {
+			this.clear();
+			this.#selectList = null;
+			this.#activeList = null;
+			this.#maskedBuffer = step === 2 ? "" : null;
+
+			this.addChild(new DynamicBorder());
+			this.addChild(new Text(`  ${theme.bold(theme.fg("accent", title))}`, 0, 0));
+			if (step === 2) {
+				this.addChild(new Text(theme.fg("success", `  ✓ Step 1: ${firstValue}`), 0, 0));
+			}
+			this.addChild(new Spacer(1));
+			this.addChild(new Text(`  ${theme.fg("muted", step === 1 ? step1Label : step2Label)}`, 0, 0));
+			this.addChild(new Spacer(1));
+
+			this.#input = new Input();
+			this.#input.onSubmit = async val => {
+				const actual = step === 2 ? (this.#maskedBuffer ?? "") : val.trim();
+				if (!actual) {
+					this.#buildMenu();
+					this.onRequestRender?.();
+					return;
+				}
+				if (step === 1) {
+					renderStep(2, actual);
+					return;
+				}
+				try {
+					const msg = await onComplete(firstValue, actual);
+					this.#statusText = new Text(theme.fg("success", `  ✓ ${msg}`), 0, 0);
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✖ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+				}
+				this.#buildMenu();
+				this.onRequestRender?.();
+			};
+			this.addChild(this.#input);
+			this.addChild(new Spacer(1));
+			this.addChild(new Text(theme.fg("dim", "  Enter: Next/Save · Esc: Cancel"), 0, 0));
+			this.addChild(new DynamicBorder());
+			this.onRequestRender?.();
+		};
+		renderStep(1);
+	}
+
 	handleInput(data: string): void {
 		if (this.#input) {
 			if (data === "\x1b" || data === "\x1b\x1b") {
 				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
+			if (this.#maskedBuffer !== null) {
+				if (data === "\r" || data === "\n") {
+					this.#input.onSubmit?.(this.#maskedBuffer);
+					return;
+				}
+				if (data === "\x7f" || data === "\b") {
+					this.#maskedBuffer = this.#maskedBuffer.slice(0, -1);
+					this.#input.setValue("•".repeat(this.#maskedBuffer.length));
+					this.onRequestRender?.();
+					return;
+				}
+				if (!data.startsWith("\x1b")) {
+					const printable = data.replace(/[\x00-\x1f\x7f]/g, "");
+					if (printable.length > 0) {
+						this.#maskedBuffer += printable;
+						this.#input.setValue("•".repeat(this.#maskedBuffer.length));
+						this.onRequestRender?.();
+					}
+				}
 				return;
 			}
 			this.#input.handleInput(data);
