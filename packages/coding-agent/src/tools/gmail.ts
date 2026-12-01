@@ -20,7 +20,18 @@ import { toolResult } from "./tool-result";
 import { wrapUntrustedData } from "./untrusted-envelope";
 
 const gmailSchema = z.object({
-	action: z.enum(["status", "accounts", "switch_account", "search", "read", "draft", "send", "label", "labels"] as const),
+	action: z.enum([
+		"status",
+		"accounts",
+		"switch_account",
+		"connect_browser",
+		"search",
+		"read",
+		"draft",
+		"send",
+		"label",
+		"labels",
+	] as const),
 	account: z
 		.string()
 		.optional()
@@ -92,6 +103,20 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				const active = store.setActiveAccount(params.account);
 				return toolResult<GmailToolDetails>({ action: "switch_account" })
 					.text(`Switched active Gmail account to ${active}.`)
+					.done();
+			}
+
+			case "connect_browser": {
+				const { runGmailBrowserAccountLogin } = await import("../connectors/gmail-browser");
+				const profilesRoot = path.join(getAgentDir(), "gmail-browser-profiles");
+				const res = await runGmailBrowserAccountLogin({ profilesRoot });
+				store.saveAccount(res.email, {
+					browserProfileDir: res.profileDir,
+					browserEmail: res.email,
+					email: res.email,
+				});
+				return toolResult<GmailToolDetails>({ action: "connect_browser" })
+					.text(`Gmail connected via browser session (${res.email}) and set as the active account.`)
 					.done();
 			}
 
