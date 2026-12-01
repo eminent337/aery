@@ -162,6 +162,28 @@ export async function exchangeGmailOAuthCode(
 	};
 }
 
+export interface GmailAccountSummary {
+	email: string;
+	active: boolean;
+	mode: "browser" | "imap" | "oauth";
+	creds: GmailCredentials;
+}
+
+interface StoredGmailFile extends GmailCredentials {
+	activeAccount?: string;
+	accounts?: Record<string, GmailCredentials>;
+}
+
+function inferGmailMode(creds: GmailCredentials): "browser" | "imap" | "oauth" {
+	if (creds.browserProfileDir) return "browser";
+	if (creds.imapEmail && creds.imapAppPassword) return "imap";
+	return "oauth";
+}
+
+function inferGmailKey(creds: GmailCredentials): string {
+	return (creds.email || creds.browserEmail || creds.imapEmail || "default").trim().toLowerCase();
+}
+
 export class GmailCredentialStore {
 	readonly #filePath: string;
 
@@ -173,12 +195,73 @@ export class GmailCredentialStore {
 		return this.#filePath;
 	}
 
-	load(): GmailCredentials | null {
-		// Environment variables take precedence for headless/CI usage.
+	#readRawFile(): StoredGmailFile | null {
+		if (!fs.existsSync(this.#filePath)) return null;
+		try {
+			return JSON.parse(fs.readFileSync(this.#filePath, "utf8")) as StoredGmailFile;
+		} catch {
+			return null;
+		}
+	}
+
+	#writeRawFile(data: StoredGmailFile): void {
+		fs.mkdirSync(path.dirname(this.#filePath), { recursive: true });
+		fs.writeFileSync(this.#filePath, JSON.stringify(data, null, 2), { mode: 0o600 });
+	}
+
+	#normalizeAccounts(raw: StoredGmailFile | null): { activeAccount: string | null; accounts: Record<string, GmailCredentials> } {
+		if (!raw) return { activeAccount: null, accounts: {} };
+		const accounts: Record<string, GmailCredentials> = {};
+		if (raw.accounts && typeof raw.accounts === "object") {
+			for (const [k, v] of Object.entries(raw.accounts)) {
+				if (v && typeof v === "object") {
+					accounts[k.toLowerCase()] = v;
+				}
+			}
+		}
+		// Backward-compatibility: migrate legacy top-level single-account fields
+		const hasLegacy = Boolean(raw.browserProfileDir || raw.imapEmail || raw.accessToken || raw.refreshToken);
+		if (hasLegacy && Object.keys(accounts).length === 0) {
+			const key = inferGmailKey(raw);
+			const { activeAccount: _a, accounts: _ac, ...legacyCreds } = raw;
+			accounts[key] = legacyCreds;
+		}
+		const keys = Object.keys(accounts);
+		let activeAccount = raw.activeAccount?.toLowerCase() ?? null;
+		if (!activeAccount || !accounts[activeAccount]) {
+			activeAccount = keys[0] ?? null;
+		}
+		return { activeAccount, accounts };
+	}
+
+	listAccounts(): GmailAccountSummary[] {
+		const { activeAccount, accounts } = this.#normalizeAccounts(this.#readRawFile());
+		return Object.entries(accounts).map(([email, creds]) => ({
+			email,
+			active: email === activeAccount,
+			mode: inferGmailMode(creds),
+			creds,
+		}));
+	}
+
+	getActiveAccountEmail(): string | null {
+		return this.#normalizeAccounts(this.#readRawFile()).activeAccount;
+	}
+
+	#resolveAccountKey(accounts: Record<string, GmailCredentials>, query: string): string | null {
+		const q = query.trim().toLowerCase();
+		if (accounts[q]) return q;
+		const partial = Object.keys(accounts).find(k => k.includes(q));
+		return partial ?? null;
+	}
+
+	load(accountQuery?: string): GmailCredentials | null {
+		// Environment variables take precedence for headless/CI usage when no specific account is requested.
 		if (
-			process.env.AERY_GMAIL_ACCESS_TOKEN ||
-			process.env.AERY_GMAIL_REFRESH_TOKEN ||
-			(process.env.AERY_GMAIL_EMAIL && process.env.AERY_GMAIL_APP_PASSWORD)
+			!accountQuery &&
+			(process.env.AERY_GMAIL_ACCESS_TOKEN ||
+				process.env.AERY_GMAIL_REFRESH_TOKEN ||
+				(process.env.AERY_GMAIL_EMAIL && process.env.AERY_GMAIL_APP_PASSWORD))
 		) {
 			return {
 				accessToken: process.env.AERY_GMAIL_ACCESS_TOKEN,
@@ -189,17 +272,74 @@ export class GmailCredentialStore {
 				imapAppPassword: process.env.AERY_GMAIL_APP_PASSWORD,
 			};
 		}
-		if (!fs.existsSync(this.#filePath)) return null;
-		try {
-			return JSON.parse(fs.readFileSync(this.#filePath, "utf8")) as GmailCredentials;
-		} catch {
-			return null;
+		const { activeAccount, accounts } = this.#normalizeAccounts(this.#readRawFile());
+		if (accountQuery) {
+			const key = this.#resolveAccountKey(accounts, accountQuery);
+			return key ? (accounts[key] ?? null) : null;
 		}
+		return activeAccount ? (accounts[activeAccount] ?? null) : null;
 	}
 
 	save(creds: GmailCredentials): void {
-		fs.mkdirSync(path.dirname(this.#filePath), { recursive: true });
-		fs.writeFileSync(this.#filePath, JSON.stringify(creds, null, 2), { mode: 0o600 });
+		const key = inferGmailKey(creds);
+		this.saveAccount(key, creds, true);
+	}
+
+	saveAccount(email: string, creds: GmailCredentials, makeActive = true): string {
+		const key = email.trim().toLowerCase();
+		const normalizedCreds: GmailCredentials = {
+			...creds,
+			email: creds.email ?? key,
+		};
+		const { activeAccount, accounts } = this.#normalizeAccounts(this.#readRawFile());
+		accounts[key] = normalizedCreds;
+		const nextActive = makeActive || !activeAccount ? key : activeAccount;
+		const activeCreds = accounts[nextActive] ?? normalizedCreds;
+		this.#writeRawFile({
+			...activeCreds,
+			activeAccount: nextActive,
+			accounts,
+		});
+		return key;
+	}
+
+	setActiveAccount(accountQuery: string): string {
+		const { accounts } = this.#normalizeAccounts(this.#readRawFile());
+		const key = this.#resolveAccountKey(accounts, accountQuery);
+		if (!key) {
+			const available = Object.keys(accounts);
+			throw new Error(
+				available.length > 0
+					? `Gmail account "${accountQuery}" not found. Connected accounts: ${available.join(", ")}`
+					: "No Gmail accounts connected.",
+			);
+		}
+		const activeCreds = accounts[key]!;
+		this.#writeRawFile({
+			...activeCreds,
+			activeAccount: key,
+			accounts,
+		});
+		return key;
+	}
+
+	removeAccount(accountQuery?: string): string | null {
+		const { activeAccount, accounts } = this.#normalizeAccounts(this.#readRawFile());
+		const target = accountQuery ? this.#resolveAccountKey(accounts, accountQuery) : activeAccount;
+		if (!target || !accounts[target]) return null;
+		delete accounts[target];
+		const remaining = Object.keys(accounts);
+		if (remaining.length === 0) {
+			this.clear();
+			return target;
+		}
+		const nextActive = target === activeAccount ? remaining[0]! : activeAccount!;
+		this.#writeRawFile({
+			...accounts[nextActive]!,
+			activeAccount: nextActive,
+			accounts,
+		});
+		return target;
 	}
 
 	clear(): boolean {
@@ -280,14 +420,16 @@ function extractBodyAndAttachments(payload: RawGmailMessage["payload"]): { body:
 export class GmailClient {
 	readonly #store: GmailCredentialStore;
 	readonly #fetch: typeof fetch;
+	readonly #account?: string;
 
-	constructor(store: GmailCredentialStore, fetchImpl: typeof fetch = fetch) {
+	constructor(store: GmailCredentialStore, fetchImpl: typeof fetch = fetch, account?: string) {
 		this.#store = store;
 		this.#fetch = fetchImpl;
+		this.#account = account;
 	}
 
 	#getImapClient(): GmailImapClient | null {
-		const creds = this.#store.load();
+		const creds = this.#store.load(this.#account);
 		if (creds?.imapEmail && creds?.imapAppPassword) {
 			return new GmailImapClient({
 				email: creds.imapEmail,
@@ -298,7 +440,7 @@ export class GmailClient {
 	}
 
 	#getBrowserClient(): GmailBrowserClient | null {
-		const creds = this.#store.load();
+		const creds = this.#store.load(this.#account);
 		if (creds?.browserProfileDir) {
 			return new GmailBrowserClient({
 				profileDir: creds.browserProfileDir,
@@ -309,7 +451,7 @@ export class GmailClient {
 	}
 
 	async #getValidAccessToken(): Promise<string> {
-		const creds = this.#store.load();
+		const creds = this.#store.load(this.#account);
 		if (!creds) {
 			throw new Error("Gmail is not connected. Open /settings -> Connect -> Gmail to sign in.");
 		}

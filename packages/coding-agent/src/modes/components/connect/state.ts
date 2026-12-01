@@ -118,16 +118,19 @@ export class ConnectStateManager {
 		const telegramActiveCount = telegramBots.filter(b => b.status === "connected").length;
 
 		const waStatus = getWhatsAppAuthStatus(path.join(getAgentDir(), "whatsapp-auth"));
-		const gmailCreds = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json")).load();
+		const gmailStore = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json"));
+		const gmailCreds = gmailStore.load();
+		const gmailAccounts = gmailStore.listAccounts();
 		const gmailConnected = Boolean(
 			gmailCreds?.browserProfileDir || gmailCreds?.imapEmail || gmailCreds?.refreshToken || gmailCreds?.accessToken,
 		);
+		const extraCount = gmailAccounts.length > 1 ? ` (+${gmailAccounts.length - 1} more)` : "";
 		const gmailMode = gmailCreds?.browserProfileDir
-			? `Browser: ${gmailCreds.browserEmail ?? "Gmail"}`
+			? `Browser: ${gmailCreds.browserEmail ?? gmailCreds.email ?? "Gmail"}${extraCount}`
 			: gmailCreds?.imapEmail
-				? `IMAP: ${gmailCreds.imapEmail}`
+				? `IMAP: ${gmailCreds.imapEmail}${extraCount}`
 				: gmailConnected
-					? "OAuth"
+					? `OAuth${extraCount}`
 					: "Browser / IMAP / OAuth";
 
 		return [

@@ -20,7 +20,11 @@ import { toolResult } from "./tool-result";
 import { wrapUntrustedData } from "./untrusted-envelope";
 
 const gmailSchema = z.object({
-	action: z.enum(["status", "search", "read", "draft", "send", "label", "labels"] as const),
+	action: z.enum(["status", "accounts", "switch_account", "search", "read", "draft", "send", "label", "labels"] as const),
+	account: z
+		.string()
+		.optional()
+		.describe("Optional Gmail account email (or partial match, e.g. 'work') to target or switch to"),
 	query: z.string().optional().describe("Gmail search query, e.g. 'is:unread from:boss@example.com'"),
 	max_results: z.number().int().min(1).max(50).optional().describe("Max messages to return (default 10)"),
 	message_id: z.string().optional().describe("Gmail message ID for read or label"),
@@ -65,11 +69,34 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 		_ctx?: AgentToolContext,
 	): Promise<AgentToolResult<GmailToolDetails>> {
 		const store = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json"));
-		const client = new GmailClient(store);
+		const client = new GmailClient(store, fetch, params.account);
 
 		switch (params.action) {
+			case "accounts": {
+				const accounts = store.listAccounts();
+				if (accounts.length === 0) {
+					return toolResult<GmailToolDetails>({ action: "accounts", count: 0 })
+						.text("No Gmail accounts connected. Open /settings -> Connect -> Gmail to add one.")
+						.done();
+				}
+				const lines = accounts.map(a => `${a.active ? "● [active]" : "○         "} ${a.email} (${a.mode})`);
+				return toolResult<GmailToolDetails>({ action: "accounts", count: accounts.length })
+					.text(lines.join("\n"))
+					.done();
+			}
+
+			case "switch_account": {
+				if (!params.account) {
+					throw new ToolError("Provide `account` (email or partial match) to switch active Gmail account.");
+				}
+				const active = store.setActiveAccount(params.account);
+				return toolResult<GmailToolDetails>({ action: "switch_account" })
+					.text(`Switched active Gmail account to ${active}.`)
+					.done();
+			}
+
 			case "status": {
-				const creds = store.load();
+				const creds = store.load(params.account);
 				if (!creds) {
 					return toolResult<GmailToolDetails>({ action: "status" })
 						.text(
@@ -79,9 +106,11 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				}
 				try {
 					const profile = await client.getProfile();
-					return toolResult<GmailToolDetails>({ action: "status" })
+					const accounts = store.listAccounts();
+					const others = accounts.length > 1 ? ` | Connected accounts: ${accounts.map(a => (a.active ? `*${a.email}` : a.email)).join(", ")}` : "";
+					return toolResult<GmailToolDetails>({ action: "status", count: accounts.length })
 						.text(
-							`Gmail connected: ${profile.emailAddress} (${profile.messagesTotal} messages, ${profile.threadsTotal} threads)`,
+							`Gmail connected: ${profile.emailAddress} (${profile.messagesTotal} messages, ${profile.threadsTotal} threads)${others}`,
 						)
 						.done();
 				} catch (err) {

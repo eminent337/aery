@@ -15,6 +15,46 @@ import type { GmailLabel, GmailMessageDetail, GmailMessageSummary, GmailProfile 
 
 export const GMAIL_INBOX_URL = "https://mail.google.com/mail/u/0/#inbox";
 
+export function sanitizeGmailProfileKey(email: string): string {
+	return email
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9._-]+/g, "_")
+		.slice(0, 80);
+}
+
+/**
+ * Run a fresh Chromium sign-in into a dedicated per-account profile folder
+ * under `profilesRoot` so multiple Gmail accounts can coexist cleanly without
+ * overwriting each other's cookies.
+ */
+export async function runGmailBrowserAccountLogin(options: {
+	profilesRoot: string;
+	timeoutMs?: number;
+	onOpened?: (url: string) => void;
+}): Promise<GmailBrowserLoginResult> {
+	fs.mkdirSync(options.profilesRoot, { recursive: true, mode: 0o700 });
+	const pendingDir = path.join(options.profilesRoot, `pending-${Date.now()}`);
+	const res = await runGmailBrowserLogin({
+		profileDir: pendingDir,
+		timeoutMs: options.timeoutMs,
+		onOpened: options.onOpened,
+	});
+	const targetDir = path.join(options.profilesRoot, sanitizeGmailProfileKey(res.email));
+	if (targetDir !== pendingDir) {
+		try {
+			if (fs.existsSync(targetDir)) {
+				fs.rmSync(targetDir, { recursive: true, force: true });
+			}
+			fs.renameSync(pendingDir, targetDir);
+			return { email: res.email, profileDir: targetDir };
+		} catch {
+			// If rename fails (e.g. lock file still releasing), keep pendingDir safely.
+		}
+	}
+	return res;
+}
+
 export function buildGmailSearchUrl(query?: string): string {
 	const q = query?.trim();
 	if (!q) return GMAIL_INBOX_URL;

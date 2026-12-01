@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import { Container, Input, type SelectItem, SelectList, Spacer, Text } from "@aryee337/aery-tui";
 import { getAgentDir } from "@aryee337/aery-utils";
+import { GmailCredentialStore } from "../../../connectors/gmail.js";
 import {
 	clearWhatsAppAuth,
 	getWhatsAppAuthStatus,
@@ -632,9 +633,75 @@ export class ConnectPlatformPanel extends Container {
 		this.addChild(new DynamicBorder());
 	}
 
+	#syncGmailPlatformSummary(store: GmailCredentialStore): void {
+		const accounts = store.listAccounts();
+		const active = accounts.find(a => a.active) ?? accounts[0];
+		if (!active) {
+			this.platform.status = "disconnected";
+			this.platform.mode = "Browser / IMAP / OAuth";
+			return;
+		}
+		this.platform.status = "connected";
+		const extra = accounts.length > 1 ? ` (+${accounts.length - 1} more)` : "";
+		const modeLabel = active.mode === "browser" ? "Browser" : active.mode === "imap" ? "IMAP" : "OAuth";
+		this.platform.mode = `${modeLabel}: ${active.email}${extra}`;
+	}
+
+	#showGmailAccountSwitcher(store: GmailCredentialStore): void {
+		const accounts = store.listAccounts();
+		if (accounts.length === 0) {
+			this.#statusText = new Text(theme.fg("muted", "  No Gmail accounts connected yet."), 0, 0);
+			this.#buildMenu();
+			this.onRequestRender?.();
+			return;
+		}
+		this.clear();
+		this.addChild(new DynamicBorder());
+		this.addChild(new Text(`📧 ${theme.bold("Switch Active Gmail Account")}`, 0, 0));
+		this.addChild(new Spacer(1));
+
+		const items: SelectItem[] = [
+			...accounts.map(a => ({
+				value: a.email,
+				label: `${a.active ? "● " : "○ "}${a.email}`,
+				description: `${a.mode.toUpperCase()}${a.active ? " (currently active)" : " - press Enter to switch"}`,
+			})),
+			{
+				value: "__back__",
+				label: "← Back to Gmail Menu",
+				description: "Cancel switching",
+			},
+		];
+		const list = new SelectList(items, items.length, getSelectListTheme());
+		list.onSelect = item => {
+			if (item.value !== "__back__") {
+				const active = store.setActiveAccount(item.value);
+				this.#syncGmailPlatformSummary(store);
+				this.#statusText = new Text(theme.fg("success", `  ✓ Switched active Gmail account to ${active}`), 0, 0);
+			}
+			this.#activeList = null;
+			this.#buildMenu();
+			this.onRequestRender?.();
+		};
+		list.onCancel = () => {
+			this.#activeList = null;
+			this.#buildMenu();
+			this.onRequestRender?.();
+		};
+		this.#activeList = list;
+		this.addChild(list);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  ↑/↓: select account · Enter: switch · Esc: back"), 0, 0));
+		this.addChild(new DynamicBorder());
+		this.onRequestRender?.();
+	}
+
 	#buildGmailMenu(): void {
 		const gmailPath = path.join(getAgentDir(), "gmail-auth.json");
-		const connected = this.platform.status === "connected";
+		const store = new GmailCredentialStore(gmailPath);
+		const accounts = store.listAccounts();
+		this.#syncGmailPlatformSummary(store);
+		const connected = accounts.length > 0;
 
 		this.addChild(new DynamicBorder());
 		const statusIcon = connected ? theme.fg("success", "● Connected") : theme.fg("muted", "○ Disconnected");
@@ -645,6 +712,12 @@ export class ConnectPlatformPanel extends Container {
 				0,
 			),
 		);
+		if (accounts.length > 0) {
+			for (const acc of accounts) {
+				const marker = acc.active ? theme.fg("success", "● active") : theme.fg("dim", "○ saved ");
+				this.addChild(new Text(`  ${marker}  ${acc.email} ${theme.fg("dim", `[${acc.mode}]`)}`, 0, 0));
+			}
+		}
 		this.addChild(new Spacer(1));
 		if (this.#statusText) {
 			this.addChild(this.#statusText);
@@ -654,28 +727,40 @@ export class ConnectPlatformPanel extends Container {
 		const options: SelectItem[] = [
 			{
 				value: "gmail-browser",
-				label: "▶ Sign in with Gmail Browser (Recommended)",
-				description: "Opens mail.google.com in Chromium - sign in normally, no API keys needed",
+				label: connected ? "▶ Add Another Gmail Account (Browser Sign-In)" : "▶ Sign in with Gmail Browser (Recommended)",
+				description: "Opens mail.google.com in an isolated Chromium profile - no API keys needed",
 			},
+			...(accounts.length > 0
+				? [
+						{
+							value: "gmail-switch",
+							label: `⇄ Switch Active Gmail Account (${accounts.length} connected)`,
+							description: "Choose which Gmail account Aery uses by default",
+						},
+					]
+				: []),
 			{
 				value: "gmail-imap",
-				label: "🔑 Connect via App Password (2-Step Wizard)",
+				label: "🔑 Add Gmail via App Password (2-Step Wizard)",
 				description: "Step 1: Gmail address -> Step 2: Masked 16-char Google App Password",
 			},
 			{
 				value: "gmail-oauth",
-				label: "🌐 Connect via OAuth Browser Login (2-Step Wizard)",
+				label: "🌐 Add Gmail via OAuth Browser Login (2-Step Wizard)",
 				description: "Step 1: Client ID -> Step 2: Masked Client Secret -> Browser login",
 			},
 			{
 				value: "gmail-inbox",
-				label: "📬 Verify Connection & Recent Inbox",
-				description: "Test Gmail live and list recent inbox messages",
+				label: "📬 Verify Active Account & Recent Inbox",
+				description: "Test the active Gmail account live and list recent inbox messages",
 			},
 			{
 				value: "gmail-disconnect",
-				label: "✖ Disconnect Gmail",
-				description: "Remove stored Gmail credentials from this machine",
+				label: accounts.length > 1 ? "✖ Remove Active Gmail Account" : "✖ Disconnect Gmail",
+				description:
+					accounts.length > 1
+						? "Remove only the active Gmail account and keep the others"
+						: "Remove stored Gmail credentials from this machine",
 			},
 			{
 				value: "back",
@@ -690,24 +775,29 @@ export class ConnectPlatformPanel extends Container {
 				this.onDone();
 				return;
 			}
+			if (item.value === "gmail-switch") {
+				this.#showGmailAccountSwitcher(store);
+				return;
+			}
 			if (item.value === "gmail-browser") {
 				this.#statusText = new Text(
-					theme.fg("accent", "  ⏳ Opening Chromium to mail.google.com... Sign in to your Gmail account."),
+					theme.fg("accent", "  ⏳ Opening Chromium to mail.google.com... Sign in to the Gmail account you want to add."),
 					0,
 					0,
 				);
 				this.#buildMenu();
 				this.onRequestRender?.();
 				try {
-					const { runGmailBrowserLogin } = await import("../../../connectors/gmail-browser.js");
-					const { GmailCredentialStore } = await import("../../../connectors/gmail.js");
-					const profileDir = path.join(getAgentDir(), "gmail-browser-profile");
-					const res = await runGmailBrowserLogin({ profileDir });
-					const store = new GmailCredentialStore(gmailPath);
-					store.save({ browserProfileDir: res.profileDir, browserEmail: res.email, email: res.email });
-					this.platform.status = "connected";
-					this.platform.mode = `Browser: ${res.email}`;
-					this.#statusText = new Text(theme.fg("success", `  ✓ Gmail connected via browser (${res.email})`), 0, 0);
+					const { runGmailBrowserAccountLogin } = await import("../../../connectors/gmail-browser.js");
+					const profilesRoot = path.join(getAgentDir(), "gmail-browser-profiles");
+					const res = await runGmailBrowserAccountLogin({ profilesRoot });
+					store.saveAccount(res.email, {
+						browserProfileDir: res.profileDir,
+						browserEmail: res.email,
+						email: res.email,
+					});
+					this.#syncGmailPlatformSummary(store);
+					this.#statusText = new Text(theme.fg("success", `  ✓ Added & switched to Gmail (${res.email})`), 0, 0);
 				} catch (err) {
 					this.#statusText = new Text(
 						theme.fg("error", `  ✗ ${err instanceof Error ? err.message : String(err)}`),
@@ -726,8 +816,7 @@ export class ConnectPlatformPanel extends Container {
 					"Step 2 of 2: Enter 16-Char Google App Password (masked)",
 					async (email, appPass) => {
 						const msg = await handleGmailCommand(`connect-imap ${email} ${appPass}`, gmailPath);
-						this.platform.status = "connected";
-						this.platform.mode = `IMAP: ${email}`;
+						this.#syncGmailPlatformSummary(store);
 						return msg;
 					},
 				);
@@ -740,8 +829,7 @@ export class ConnectPlatformPanel extends Container {
 					"Step 2 of 2: Enter Google OAuth Client Secret (masked)",
 					async (clientId, clientSecret) => {
 						const msg = await handleGmailCommand(`login ${clientId} ${clientSecret}`, gmailPath);
-						this.platform.status = "connected";
-						this.platform.mode = "OAuth";
+						this.#syncGmailPlatformSummary(store);
 						return msg;
 					},
 				);
@@ -758,9 +846,9 @@ export class ConnectPlatformPanel extends Container {
 				return;
 			}
 			if (item.value === "gmail-disconnect") {
-				const msg = await handleGmailCommand("disconnect", gmailPath);
-				this.platform.status = "disconnected";
-				this.platform.mode = "IMAP / OAuth";
+				const removed = store.removeAccount();
+				this.#syncGmailPlatformSummary(store);
+				const msg = removed ? `Removed Gmail account ${removed}.` : "No Gmail account connected.";
 				this.#statusText = new Text(theme.fg("success", `  ✓ ${msg}`), 0, 0);
 				this.#buildMenu();
 				this.onRequestRender?.();

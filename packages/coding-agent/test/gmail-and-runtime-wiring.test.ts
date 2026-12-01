@@ -687,4 +687,40 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(extractGmailEmailFromMeta("Inbox - hello@company.org - Gmail")).toBe("hello@company.org");
 		expect(extractGmailEmailFromMeta("Gmail")).toBeNull();
 	});
+
+	test("GmailCredentialStore manages multiple Gmail accounts, switching, partial lookup, and removal", () => {
+		const dir = makeTempDir("aery-gmail-multi-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+
+		store.saveAccount("personal@gmail.com", {
+			browserProfileDir: path.join(dir, "p1"),
+			browserEmail: "personal@gmail.com",
+		});
+		store.saveAccount("work@company.com", {
+			imapEmail: "work@company.com",
+			imapAppPassword: "abcd efgh ijkl mnop",
+		});
+
+		const list1 = store.listAccounts();
+		expect(list1).toHaveLength(2);
+		expect(store.getActiveAccountEmail()).toBe("work@company.com");
+		expect(store.load()?.imapEmail).toBe("work@company.com");
+		// Partial query resolves non-active account cleanly
+		expect(store.load("personal")?.browserEmail).toBe("personal@gmail.com");
+
+		// Switch active account
+		expect(store.setActiveAccount("personal")).toBe("personal@gmail.com");
+		expect(store.getActiveAccountEmail()).toBe("personal@gmail.com");
+		expect(store.load()?.browserEmail).toBe("personal@gmail.com");
+
+		// Remove active account -> automatically falls back to remaining account
+		expect(store.removeAccount()).toBe("personal@gmail.com");
+		expect(store.listAccounts()).toHaveLength(1);
+		expect(store.getActiveAccountEmail()).toBe("work@company.com");
+
+		// Remove last account -> clears file
+		expect(store.removeAccount()).toBe("work@company.com");
+		expect(store.listAccounts()).toHaveLength(0);
+		expect(store.load()).toBeNull();
+	});
 });
