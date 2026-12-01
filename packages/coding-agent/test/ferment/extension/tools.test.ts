@@ -70,6 +70,111 @@ test("ferment_scope returns error when no active ferment (guard path)", async ()
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_pause returns error when no active ferment", async () => {
 	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
 	await clearActive();
@@ -78,6 +183,111 @@ test("ferment_pause returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 test("ferment_resume returns error when no active ferment", async () => {
@@ -90,6 +300,111 @@ test("ferment_resume returns error when no active ferment", async () => {
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_complete_ferment returns error when no active ferment", async () => {
 	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
 	await clearActive();
@@ -100,6 +415,111 @@ test("ferment_complete_ferment returns error when no active ferment", async () =
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_abandon returns error when no active ferment", async () => {
 	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
 	await clearActive();
@@ -108,6 +528,111 @@ test("ferment_abandon returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 // ─── Phase tool tests ─────────────────────────────────────────────────────────
@@ -126,6 +651,111 @@ test("ferment_activate_phase returns error when no active ferment", async () => 
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 test("ferment_activate_phase returns error for nonexistent phase", async () => {
@@ -148,6 +778,111 @@ test("ferment_complete_phase returns error when no active ferment", async () => 
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_skip_phase returns error when no active ferment", async () => {
 	const { registerPhaseTools } = await import("../../../src/ferment/extension/tools/phases.js");
 	await clearActive();
@@ -156,6 +891,111 @@ test("ferment_skip_phase returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 test("ferment_fail_phase returns error when no active ferment", async () => {
@@ -169,6 +1009,111 @@ test("ferment_fail_phase returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 // ─── Step tool tests ──────────────────────────────────────────────────────────
@@ -190,6 +1135,111 @@ test("ferment_start_step returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 test("ferment_start_step returns error for nonexistent phase", async () => {
@@ -218,6 +1268,111 @@ test("ferment_complete_step returns error when no active ferment", async () => {
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_verify_step returns error when no active ferment", async () => {
 	const { registerStepTools } = await import("../../../src/ferment/extension/tools/steps.js");
 	await clearActive();
@@ -230,6 +1385,111 @@ test("ferment_verify_step returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 test("ferment_skip_step returns error when no active ferment", async () => {
@@ -245,6 +1505,111 @@ test("ferment_skip_step returns error when no active ferment", async () => {
 	expect(results.content[0]?.text).toContain("No active ferment");
 });
 
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
+});
+
 test("ferment_fail_step returns error when no active ferment", async () => {
 	const { registerStepTools } = await import("../../../src/ferment/extension/tools/steps.js");
 	await clearActive();
@@ -257,6 +1622,111 @@ test("ferment_fail_step returns error when no active ferment", async () => {
 
 	expect(results.isError).toBe(true);
 	expect(results.content[0]?.text).toContain("No active ferment");
+});
+
+test("request_ferment_workflow and ferment_scope show 1-click interactive approval popups in TUI mode", async () => {
+	const { registerLifecycleTools } = await import("../../../src/ferment/extension/tools/lifecycle.js");
+	const { FermentStore } = await import("../../../src/ferment/store.js");
+	await clearActive();
+
+	const tools = new Map<string, any>();
+	const api = {
+		zod: require("zod/v4"),
+		getActiveTools: () => [],
+		setActiveTools: async () => {},
+		registerTool(tool: any) {
+			tools.set(tool.name, tool);
+		},
+	};
+	registerLifecycleTools(api as unknown as ExtensionAPI);
+
+	const reqTool = tools.get("request_ferment_workflow");
+	const scopeTool = tools.get("ferment_scope");
+	expect(reqTool.loadMode).toBe("essential");
+
+	// 1. User picks "Handle inline instead" on request_ferment_workflow popup
+	const inlineRes = await reqTool.execute(
+		"c1",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[1], // "→ Handle inline instead"
+			},
+		},
+	);
+	expect(inlineRes.isError).toBe(true);
+	expect(inlineRes.content[0]?.text).toContain("inline without Ferment");
+
+	// 2. User picks "Approve & Start Ferment" on request_ferment_workflow popup
+	const seenPrompts: string[] = [];
+	const startRes = await reqTool.execute(
+		"c2",
+		{ title: "Add Payments", intent: "Build Stripe checkout flow" },
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[0]; // "✓ Approve & Start Ferment"
+				},
+			},
+		},
+	);
+	expect(startRes.isError).toBeFalsy();
+	expect(seenPrompts[0]).toContain('Start Ferment workflow for "Add Payments"');
+
+	// 3. User picks "Request Changes" on ferment_scope popup and enters revision feedback
+	const reviseRes = await scopeTool.execute(
+		"c3",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (title: string, opts: string[]) => {
+					seenPrompts.push(title);
+					return opts[1]; // "✎ Request Changes"
+				},
+				editor: async () => "Add idempotency keys to phase 1",
+			},
+		},
+	);
+	expect(reviseRes.isError).toBe(true);
+	expect(reviseRes.content[0]?.text).toContain("Add idempotency keys to phase 1");
+
+	// 4. User picks "Approve & Begin Execution" on ferment_scope popup
+	const approveRes = await scopeTool.execute(
+		"c4",
+		{
+			goal: "Build Stripe checkout flow",
+			phases: [{ name: "Backend", goal: "Add webhook", steps: [{ description: "Create endpoint" }] }],
+		},
+		undefined,
+		undefined,
+		{
+			hasUI: true,
+			ui: {
+				select: async (_title: string, opts: string[]) => opts[0], // "✓ Approve & Begin Execution"
+			},
+		},
+	);
+	expect(approveRes.isError).toBeFalsy();
+	expect(approveRes.content[0]?.text).toContain("scoped and approved");
+
+	// Clean up test ferment from store
+	const { getActive } = await import("../../../src/ferment/extension/state.js");
+	const active = getActive();
+	if (active) FermentStore.open().delete(active.id);
+	await clearActive();
 });
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
