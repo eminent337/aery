@@ -95,6 +95,15 @@ export async function runGmailBrowserLogin(options: {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
 			if (!browser.connected) {
+				// User may have signed in and closed the window manually; verify saved cookies once.
+				try {
+					const verified = await new GmailBrowserClient({ profileDir: options.profileDir }).getProfile();
+					if (verified.emailAddress) {
+						return { email: verified.emailAddress, profileDir: options.profileDir };
+					}
+				} catch {
+					// Not signed in
+				}
 				throw new Error("Browser window was closed before Gmail sign-in completed.");
 			}
 			try {
@@ -238,7 +247,8 @@ export class GmailBrowserClient {
 		const cleanId = messageId.trim();
 		const url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(cleanId)}`;
 		return this.#withGmailPage(url, async page => {
-			await new Promise(r => setTimeout(r, 1_500));
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 500));
 			const detail = await page.evaluate(() => {
 				const subject = (document.querySelector("h2.hP")?.textContent ?? "").trim();
 				const senderEl = document.querySelector(".gD[email]") ?? document.querySelector("span.gD");
