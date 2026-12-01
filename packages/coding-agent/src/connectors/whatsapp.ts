@@ -258,6 +258,40 @@ export interface BaileysAdapterOptions {
 
 const WHATSAPP_LOGGED_OUT_STATUS = 401;
 
+const LIBSIGNAL_NOISE_PATTERNS = [
+	"Closing session:",
+	"Opening session:",
+	"Removing old closed session:",
+	"Decrypted message with closed session",
+	"Failed to decrypt message with any known session",
+	"Session error:",
+	"Bad MAC",
+];
+
+let libsignalNoiseSuppressed = false;
+
+/**
+ * `libsignal` (used internally by Baileys) writes ratchet debug/MAC noise
+ * directly to `console.log` / `console.error`, bypassing Baileys' silent logger
+ * and corrupting the interactive TUI. Filter only those exact libsignal lines.
+ */
+export function suppressLibsignalConsoleNoise(): void {
+	if (libsignalNoiseSuppressed) return;
+	libsignalNoiseSuppressed = true;
+	const isNoise = (args: unknown[]): boolean => {
+		const first = typeof args[0] === "string" ? args[0] : "";
+		if (!first) return false;
+		return LIBSIGNAL_NOISE_PATTERNS.some(p => first.includes(p));
+	};
+	for (const method of ["log", "info", "warn", "error"] as const) {
+		const orig = console[method].bind(console);
+		console[method] = (...args: unknown[]) => {
+			if (isNoise(args)) return;
+			orig(...args);
+		};
+	}
+}
+
 /**
  * Concrete WhatsApp Linked-Device adapter backed by `@whiskeysockets/baileys`.
  * Persists multi-file auth state under `authDir` so scanning the QR once keeps
@@ -373,6 +407,7 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		this.#callbacks = callbacks;
 		this.#clearReconnectTimer();
 		this.#connectionState = "connecting";
+		suppressLibsignalConsoleNoise();
 		let mod: Record<string, unknown>;
 		try {
 			const loader =
