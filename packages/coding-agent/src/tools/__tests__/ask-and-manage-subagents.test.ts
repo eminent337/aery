@@ -21,6 +21,41 @@ describe("AskQuestionTool & ManageSubagentsTool (ported from agy)", () => {
 		expect((result.details as any)?.answers[0].answers).toEqual(["SQLite / LibSQL"]);
 	});
 
+	it("AskQuestionTool invokes interactive TUI select menu when context.hasUI is true", async () => {
+		const tool = new AskQuestionTool();
+		const prompts: Array<{ title: string; options: string[] }> = [];
+		const result = await tool.execute(
+			"call-ui-1",
+			{
+				questions: [
+					{
+						question: "Which Gmail account should I use?",
+						options: ["(Recommended) personal@gmail.com", "work@company.com"],
+						is_multi_select: false,
+					},
+				],
+			},
+			undefined,
+			undefined,
+			{
+				hasUI: true,
+				ui: {
+					select: async (title: string, options: string[]) => {
+						prompts.push({ title, options });
+						return "work@company.com";
+					},
+					editor: async () => undefined,
+				},
+			} as any,
+		);
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0].title).toBe("Which Gmail account should I use?");
+		expect(prompts[0].options).toContain("work@company.com");
+		expect(prompts[0].options).toContain("Other (type your own)...");
+		expect((result.details as any)?.answers[0].answers).toEqual(["work@company.com"]);
+	});
+
 	it("ManageSubagentsTool lists, kills, and kill_all subagents via AgentRegistry", async () => {
 		const registry = AgentRegistry.global();
 		registry.register({

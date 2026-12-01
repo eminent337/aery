@@ -45,18 +45,73 @@ export class AskQuestionTool implements AgentTool<typeof askQuestionSchema> {
 	async execute(
 		_toolCallId: string,
 		params: AskQuestionParams,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 		_onUpdate?: unknown,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult> {
 		const results: Array<{ question: string; answers: string[] }> = [];
+		const interactiveUi = context?.hasUI && context.ui ? context.ui : null;
 
 		for (const q of params.questions) {
-			// Find recommended option if present
+			if (interactiveUi) {
+				const OTHER_LABEL = "Other (type your own)...";
+				const DONE_LABEL = "✓ Done selecting";
+
+				if (q.is_multi_select) {
+					const selected = new Set<string>();
+					while (true) {
+						const menuItems = [
+							...q.options.map(opt => `${selected.has(opt) ? "[x]" : "[ ]"} ${opt}`),
+							OTHER_LABEL,
+							DONE_LABEL,
+						];
+						const choice = await interactiveUi.select(`${q.question} (select all that apply)`, menuItems, {
+							signal,
+						});
+						if (choice === undefined || choice === DONE_LABEL) {
+							break;
+						}
+						if (choice === OTHER_LABEL) {
+							const custom = await interactiveUi.editor(q.question, "");
+							if (custom?.trim()) selected.add(custom.trim());
+							continue;
+						}
+						const raw = choice.replace(/^\[[ x]\]\s+/, "");
+						if (selected.has(raw)) {
+							selected.delete(raw);
+						} else {
+							selected.add(raw);
+						}
+					}
+					const picked = Array.from(selected).map(a => a.replace(/^\(Recommended\)\s*/, ""));
+					results.push({
+						question: q.question,
+						answers: picked.length > 0 ? picked : ["(cancelled)"],
+					});
+					continue;
+				}
+
+				const choice = await interactiveUi.select(q.question, [...q.options, OTHER_LABEL], { signal });
+				if (choice === undefined) {
+					results.push({ question: q.question, answers: ["(cancelled)"] });
+				} else if (choice === OTHER_LABEL) {
+					const custom = await interactiveUi.editor(q.question, "");
+					results.push({
+						question: q.question,
+						answers: [custom?.trim() || "(cancelled)"],
+					});
+				} else {
+					results.push({
+						question: q.question,
+						answers: [choice.replace(/^\(Recommended\)\s*/, "")],
+					});
+				}
+				continue;
+			}
+
+			// In automated/headless contexts without a TUI, auto-select recommended or first option
 			const recommended = q.options.find(opt => opt.startsWith("(Recommended)") || opt.includes("(Recommended)"));
 			const defaultAnswer = recommended ?? q.options[0] ?? "Option 1";
-
-			// In automated/headless contexts, auto-select recommended or first option
 			results.push({
 				question: q.question,
 				answers: [defaultAnswer.replace(/^\(Recommended\)\s*/, "")],
