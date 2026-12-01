@@ -468,22 +468,35 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		await initTheme();
 		const dir = makeTempDir("aery-hub-ui-");
 		const hub = new SecurityHubComponent(dir);
-		const items = hub.getMenuItems();
-		const ids = items.map(i => i.value);
-		expect(ids).toContain("vault_quick_add");
-		expect(ids).toContain("vault_open");
-		expect(ids).toContain("accounts_list");
-		expect(ids).toContain("trust_list");
-		expect(ids).toContain("watch_list");
-		expect(ids).toContain("budget_set");
-		expect(ids).toContain("orchestrator_set");
-		expect(ids).toContain("bugreport");
-		// Gmail and WhatsApp now live in ConnectHub alongside Slack & Telegram
-		expect(ids).not.toContain("gmail_imap");
-		expect(ids).not.toContain("whatsapp_qr");
+		expect(hub.getActiveSection()).toBe("credentials");
+		expect(hub.getMenuItems("credentials").map(i => i.value)).toEqual([
+			"vault_quick_add",
+			"vault_open",
+			"vault_list",
+			"vault_remove",
+		]);
+		expect(hub.getMenuItems("accounts").map(i => i.value)).toEqual([
+			"accounts_list",
+			"accounts_remove",
+			"orchestrator_set",
+		]);
+		expect(hub.getMenuItems("policies").map(i => i.value)).toEqual([
+			"trust_list",
+			"trust_add",
+			"trust_remove",
+			"watch_list",
+			"watch_add",
+		]);
+		expect(hub.getMenuItems("controls").map(i => i.value)).toEqual(["budget_set", "budget_report", "bugreport"]);
+
+		// Switch sections with Right arrow and back with Left arrow
+		hub.handleInput("\x1b[C");
+		expect(hub.getActiveSection()).toBe("accounts");
+		hub.handleInput("\x1b[D");
+		expect(hub.getActiveSection()).toBe("credentials");
 
 		const lines = hub.render(100);
-		expect(lines.join("\n")).toContain("Vault, Passwords & Accounts");
+		expect(lines.join("\n")).toContain("Vault, Accounts & Security Controls");
 		expect(hub.isPromptActive()).toBe(false);
 
 		// Press Enter on the first item (vault_quick_add) -> Step 1 of 5 (Account Label)

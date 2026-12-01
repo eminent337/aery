@@ -949,10 +949,7 @@ export class SettingsSelectorComponent extends Container {
 		if (this.#hubComponent) {
 			if (
 				!this.#hubComponent.isPromptActive() &&
-				(matchesKey(data, "tab") ||
-					matchesKey(data, "shift+tab") ||
-					matchesKey(data, "left") ||
-					matchesKey(data, "right"))
+				(matchesKey(data, "tab") || matchesKey(data, "shift+tab"))
 			) {
 				this.#tabBar.handleInput(data);
 				return;
