@@ -13,12 +13,16 @@ import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
+	allowReadableWhatsAppChat,
 	getSelfWhatsAppJid,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
 	listWhatsAppChats,
+	loadReadableWhatsAppChats,
 	normalizeWhatsAppJid,
 	readWhatsAppMessages,
+	resolveWhatsAppChatTarget,
+	revokeReadableWhatsAppChat,
 	sendWhatsAppFile,
 	sendWhatsAppMessage,
 } from "../connectors/whatsapp";
@@ -30,11 +34,20 @@ import { toolResult } from "./tool-result";
 import { wrapUntrustedData } from "./untrusted-envelope";
 
 const whatsappSchema = z.object({
-	action: z.enum(["status", "list_chats", "read_messages", "send_self", "send", "send_file"] as const),
+	action: z.enum([
+		"status",
+		"list_chats",
+		"read_messages",
+		"allow_read",
+		"revoke_read",
+		"send_self",
+		"send",
+		"send_file",
+	] as const),
 	chat: z
 		.string()
 		.optional()
-		.describe("Chat/group name (e.g. 'MM20 Alumni'), phone number, or JID for action='read_messages'"),
+		.describe("Chat/group name (e.g. 'MM20 Alumni'), phone number, or JID for read_messages, allow_read, or revoke_read"),
 	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file"),
 	text: z.string().optional().describe("Message text for send/send_self, or optional caption for send_file"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
@@ -50,10 +63,10 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
 	readonly loadMode = "essential";
-	readonly summary = "Check WhatsApp status, list chats/groups, read chat messages, and send messages or files";
+	readonly summary = "Check WhatsApp status, list chats/groups, read approved chats, and send messages or files";
 	readonly description =
-		"Interact with the user's linked WhatsApp account (status, list_chats, read_messages, send_self, send, send_file). " +
-		"Use list_chats to find contacts/groups, read_messages to read recent messages from any chat or group, send_self to notify the user, and send/send_file to message or attach files (images, PDFs, docs, audio, video). External recipients require TrustGate confirmation.";
+		"Interact with the user's linked WhatsApp account (status, list_chats, read_messages, allow_read, revoke_read, send_self, send, send_file). " +
+		"Privacy: Aery never caches messages from chats unless the user explicitly approves them with allow_read (and revoke_read purges them). External sends require TrustGate confirmation.";
 	readonly parameters = whatsappSchema;
 	readonly strict = true;
 
@@ -110,10 +123,49 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				.done();
 		}
 
+		if (params.action === "allow_read") {
+			const targetChat = params.chat?.trim() || params.to?.trim() || params.query?.trim();
+			if (!targetChat) {
+				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'allow_read'.");
+			}
+			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			if (!resolved) {
+				throw new ToolError(`WhatsApp chat "${targetChat}" not found. Run list_chats first.`);
+			}
+			const allowed = allowReadableWhatsAppChat(this.#authDir, resolved.jid);
+			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
+				.text(
+					`Read access enabled for ${resolved.chatName} (${resolved.jid}). Only approved chats are captured; other chats remain private and uncached.`,
+				)
+				.done();
+		}
+
+		if (params.action === "revoke_read") {
+			const targetChat = params.chat?.trim() || params.to?.trim() || params.query?.trim();
+			if (!targetChat) {
+				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'revoke_read'.");
+			}
+			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			if (!resolved) {
+				throw new ToolError(`WhatsApp chat "${targetChat}" not found.`);
+			}
+			const allowed = revokeReadableWhatsAppChat(this.#authDir, resolved.jid);
+			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
+				.text(`Read access revoked and cached messages purged for ${resolved.chatName} (${resolved.jid}).`)
+				.done();
+		}
+
 		if (params.action === "read_messages") {
 			const targetChat = params.chat?.trim() || params.to?.trim() || params.query?.trim();
 			if (!targetChat) {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'read_messages'.");
+			}
+			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const readable = new Set(loadReadableWhatsAppChats(this.#authDir));
+			if (resolved && resolved.jid !== selfJid && !readable.has(resolved.jid)) {
+				throw new ToolError(
+					`Privacy guard: "${resolved.chatName}" (${resolved.jid}) is not on your approved readable WhatsApp chats list. Ask the user for permission, then call whatsapp(action="allow_read", chat="${resolved.chatName}").`,
+				);
 			}
 			const res = await readWhatsAppMessages({
 				authDir: this.#authDir,
@@ -124,7 +176,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (res.messages.length === 0) {
 				return toolResult<Record<string, unknown>>({ jid: res.jid, chatName: res.chatName, count: 0 })
 					.text(
-						`No cached messages yet for ${res.chatName} (${res.jid}). Keep the Live WhatsApp Listener running to capture new messages, or re-pair if you need initial history sync.`,
+						`No messages captured yet for ${res.chatName} (${res.jid}). New messages arriving while the Live WhatsApp Listener is running will appear here.`,
 					)
 					.done();
 			}

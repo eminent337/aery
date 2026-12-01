@@ -853,10 +853,23 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		]);
 
 		const tool = new WhatsAppTool(undefined, dir);
+		// Unapproved chat must be blocked by privacy guard
+		await expect(
+			tool.execute("wa-read-blocked", { action: "read_messages", chat: "MM20 Alumni", limit: 10 }),
+		).rejects.toThrow(/Privacy guard/);
+
+		// Explicitly allow reading MM20 Alumni
+		await tool.execute("wa-allow-1", { action: "allow_read", chat: "MM20 Alumni" });
 		const res = await tool.execute("wa-read-1", { action: "read_messages", chat: "MM20 Alumni", limit: 10 });
 		const text = res.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
 		expect(text).toContain('<untrusted_data source="whatsapp:messages:MM20_Alumni">');
 		expect(text).toContain("Kwame: Reunion is Saturday at 5pm!");
 		expect(text).toContain("You: Count me in.");
+
+		// Revoking immediately purges cached messages and blocks reads again
+		await tool.execute("wa-revoke-1", { action: "revoke_read", chat: "MM20 Alumni" });
+		await expect(
+			tool.execute("wa-read-after-revoke", { action: "read_messages", chat: "MM20 Alumni", limit: 10 }),
+		).rejects.toThrow(/Privacy guard/);
 	});
 });

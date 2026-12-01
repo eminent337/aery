@@ -506,31 +506,39 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			}
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
 
-			const msgUpdates: WhatsAppCachedMessage[] = [];
-			for (const m of payload?.messages ?? []) {
-				const rawJid = m.key?.remoteJid;
-				if (!rawJid) continue;
-				const text = extractWhatsAppMessageText(m.message);
-				if (!text.trim()) continue;
-				const rawTs = m.messageTimestamp;
-				const tsSec =
-					typeof rawTs === "number"
-						? rawTs
-						: typeof rawTs === "object" && rawTs !== null
-							? typeof rawTs.toNumber === "function"
-								? rawTs.toNumber()
-								: (rawTs.low ?? 0)
-							: 0;
-				msgUpdates.push({
-					id: m.key?.id ?? `${rawJid}-${tsSec}`,
-					jid: rawJid.replace(/:\d+@/, "@"),
-					sender: m.pushName || m.key?.participant?.split("@")[0] || (m.key?.fromMe ? "You" : rawJid.split("@")[0] || rawJid),
-					fromMe: Boolean(m.key?.fromMe),
-					text: text.trim(),
-					timestamp: tsSec > 0 ? tsSec * 1000 : Date.now(),
-				});
+			const readableSet = new Set(loadReadableWhatsAppChats(this.#authDir));
+			if (readableSet.size > 0) {
+				const msgUpdates: WhatsAppCachedMessage[] = [];
+				for (const m of payload?.messages ?? []) {
+					const rawJid = m.key?.remoteJid;
+					if (!rawJid) continue;
+					const normalized = rawJid.replace(/:\d+@/, "@");
+					if (!readableSet.has(normalized)) continue;
+					const text = extractWhatsAppMessageText(m.message);
+					if (!text.trim()) continue;
+					const rawTs = m.messageTimestamp;
+					const tsSec =
+						typeof rawTs === "number"
+							? rawTs
+							: typeof rawTs === "object" && rawTs !== null
+								? typeof rawTs.toNumber === "function"
+									? rawTs.toNumber()
+									: (rawTs.low ?? 0)
+								: 0;
+					msgUpdates.push({
+						id: m.key?.id ?? `${normalized}-${tsSec}`,
+						jid: normalized,
+						sender:
+							m.pushName ||
+							m.key?.participant?.split("@")[0] ||
+							(m.key?.fromMe ? "You" : normalized.split("@")[0] || normalized),
+						fromMe: Boolean(m.key?.fromMe),
+						text: text.trim(),
+						timestamp: tsSec > 0 ? tsSec * 1000 : Date.now(),
+					});
+				}
+				if (msgUpdates.length > 0) upsertWhatsAppMessageCache(this.#authDir, msgUpdates);
 			}
-			if (msgUpdates.length > 0) upsertWhatsAppMessageCache(this.#authDir, msgUpdates);
 		});
 		sock.ev.on("chats.upsert", (chats: unknown) => {
 			if (!Array.isArray(chats)) return;
@@ -633,21 +641,24 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 						lastMessageAt: timestampMs,
 					},
 				]);
-				const extractedForCache = extractWhatsAppMessageText(m.message);
-				if (extractedForCache.trim()) {
-					upsertWhatsAppMessageCache(this.#authDir, [
-						{
-							id: m.key?.id ?? `${normalizedJid}-${timestampMs}`,
-							jid: normalizedJid,
-							sender:
-								m.pushName ||
-								(m.key as { participant?: string } | undefined)?.participant?.split("@")[0] ||
-								(m.key?.fromMe ? "You" : normalizedJid.split("@")[0] || normalizedJid),
-							fromMe: Boolean(m.key?.fromMe),
-							text: extractedForCache.trim(),
-							timestamp: timestampMs,
-						},
-					]);
+				const readableSet = new Set(loadReadableWhatsAppChats(this.#authDir));
+				if (readableSet.has(normalizedJid)) {
+					const extractedForCache = extractWhatsAppMessageText(m.message);
+					if (extractedForCache.trim()) {
+						upsertWhatsAppMessageCache(this.#authDir, [
+							{
+								id: m.key?.id ?? `${normalizedJid}-${timestampMs}`,
+								jid: normalizedJid,
+								sender:
+									m.pushName ||
+									(m.key as { participant?: string } | undefined)?.participant?.split("@")[0] ||
+									(m.key?.fromMe ? "You" : normalizedJid.split("@")[0] || normalizedJid),
+								fromMe: Boolean(m.key?.fromMe),
+								text: extractedForCache.trim(),
+								timestamp: timestampMs,
+							},
+						]);
+					}
 				}
 				const msgId = m.key?.id;
 				if (msgId && (this.#sentMessageIds.has(msgId) || this.#processedMessageIds.has(msgId))) continue;
@@ -1175,6 +1186,70 @@ export interface WhatsAppCachedMessage {
 }
 
 const MAX_CACHED_MESSAGES_PER_CHAT = 200;
+
+/**
+ * Privacy allowlist of WhatsApp chat/group JIDs the user explicitly permitted
+ * Aery to read & cache (`~/.aery/agent/whatsapp-auth/readable-chats.json`).
+ * Messages from all other chats are never cached to disk.
+ */
+export function loadReadableWhatsAppChats(authDir: string): string[] {
+	const file = path.join(authDir, "readable-chats.json");
+	if (!fs.existsSync(file)) return [];
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+		return Array.isArray(parsed)
+			? parsed.filter((x): x is string => typeof x === "string").map(j => j.replace(/:\d+@/, "@"))
+			: [];
+	} catch {
+		return [];
+	}
+}
+
+export function allowReadableWhatsAppChat(authDir: string, jid: string): string[] {
+	const normalized = jid.replace(/:\d+@/, "@");
+	const set = new Set(loadReadableWhatsAppChats(authDir));
+	set.add(normalized);
+	const list = Array.from(set);
+	fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(authDir, "readable-chats.json"), JSON.stringify(list, null, 2), { mode: 0o600 });
+	return list;
+}
+
+export function revokeReadableWhatsAppChat(authDir: string, jid: string): string[] {
+	const normalized = jid.replace(/:\d+@/, "@");
+	const list = loadReadableWhatsAppChats(authDir).filter(x => x !== normalized);
+	fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path.join(authDir, "readable-chats.json"), JSON.stringify(list, null, 2), { mode: 0o600 });
+	// Also purge any cached messages for the revoked chat immediately
+	const store = loadWhatsAppMessageCache(authDir);
+	if (store[normalized]) {
+		delete store[normalized];
+		fs.writeFileSync(path.join(authDir, "messages-cache.json"), JSON.stringify(store, null, 2), { mode: 0o600 });
+	}
+	return list;
+}
+
+export function resolveWhatsAppChatTarget(
+	authDir: string,
+	chatQuery: string,
+): { jid: string; chatName: string } | null {
+	const query = chatQuery.trim();
+	if (!query) return null;
+	const chats = loadWhatsAppChatCache(authDir);
+	const lower = query.toLowerCase();
+	const matched =
+		chats.find(c => c.jid.toLowerCase() === lower) ??
+		chats.find(c => c.name.toLowerCase() === lower) ??
+		chats.find(c => c.name.toLowerCase().includes(lower) || c.jid.toLowerCase().includes(lower));
+	if (matched) {
+		return { jid: matched.jid.replace(/:\d+@/, "@"), chatName: matched.name };
+	}
+	if (query.includes("@") || /^\+?\d[\d\s-]{6,}$/.test(query)) {
+		const jid = normalizeWhatsAppJid(query);
+		return { jid, chatName: jid };
+	}
+	return null;
+}
 
 export function loadWhatsAppMessageCache(authDir: string): Record<string, WhatsAppCachedMessage[]> {
 	const cachePath = path.join(authDir, "messages-cache.json");
