@@ -358,21 +358,35 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 
 			const isAntigravity = model.provider === "google-antigravity";
 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
-			// AuthStorage already refreshed credentials before threading them
-			// here (see {@link OAUTH_REFRESH_SKEW_MS}). If the credential lands
-			// expired we bail rather than POSTing a stale token; the next call
-			// - driven by AuthStorage's invalidate+retry path - will carry a
-			// fresh credential.
-			if (
-				shouldRefreshGeminiCliCredentials(parsedCredentials.expiresAt, isAntigravity) &&
-				parsedCredentials.expiresAt !== undefined &&
-				Date.now() >= parsedCredentials.expiresAt
-			) {
-				throw new Error(
-					"OAuth token expired before request - please retry; AuthStorage will refresh on the next attempt.",
-				);
+			let { accessToken, projectId } = parsedCredentials;
+
+			const refreshInPlace = async (): Promise<string | null> => {
+				if (!parsedCredentials.refreshToken) return null;
+				try {
+					if (isAntigravity) {
+						const { refreshAntigravityToken } = await import("../utils/oauth/google-antigravity");
+						const refreshed = await refreshAntigravityToken(parsedCredentials.refreshToken, projectId);
+						return refreshed.access || null;
+					}
+					const { refreshGoogleCloudToken } = await import("../utils/oauth/google-gemini-cli");
+					const refreshed = await refreshGoogleCloudToken(parsedCredentials.refreshToken, projectId);
+					return refreshed.access || null;
+				} catch {
+					return null;
+				}
+			};
+
+			// Early in-place OAuth token refresh if token is expired or within skew window.
+			if (shouldRefreshGeminiCliCredentials(parsedCredentials.expiresAt, isAntigravity)) {
+				const freshToken = await refreshInPlace();
+				if (freshToken) {
+					accessToken = freshToken;
+				} else if (parsedCredentials.expiresAt !== undefined && Date.now() >= parsedCredentials.expiresAt) {
+					throw new Error(
+						"OAuth token expired before request - please retry; AuthStorage will refresh on the next attempt.",
+					);
+				}
 			}
-			const { accessToken, projectId } = parsedCredentials;
 
 			// If authenticated with a Google API key (starts with AIza or AQ),
 			// route through Google Generative AI (Google AI Studio) since Cloud Code Assist
@@ -433,7 +447,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				headers: requestHeaders,
 			};
 
-			const response = await fetchWithRetry(
+			let response = await fetchWithRetry(
 				attempt => `${endpoints[Math.min(attempt, endpoints.length - 1)]}/v1internal:streamGenerateContent?alt=sse`,
 				{
 					method: "POST",
@@ -446,6 +460,27 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					fetch: options?.fetch,
 				},
 			);
+			if (response.status === 401 && parsedCredentials.refreshToken) {
+				const freshToken = await refreshInPlace();
+				if (freshToken && freshToken !== accessToken) {
+					accessToken = freshToken;
+					requestHeaders.Authorization = `Bearer ${accessToken}`;
+					response = await fetchWithRetry(
+						attempt =>
+							`${endpoints[Math.min(attempt, endpoints.length - 1)]}/v1internal:streamGenerateContent?alt=sse`,
+						{
+							method: "POST",
+							headers: requestHeaders,
+							body: requestBodyJson,
+							signal: options?.signal,
+							maxAttempts: MAX_RETRIES + 1,
+							defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
+							maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
+							fetch: options?.fetch,
+						},
+					);
+				}
+			}
 			if (!response.ok) {
 				const errorText = await response.text();
 				throw withHttpStatus(

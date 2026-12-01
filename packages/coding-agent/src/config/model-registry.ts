@@ -2582,7 +2582,7 @@ export class ModelRegistry {
 		if (!entitledCred) return undefined;
 
 		let token = entitledCred.access;
-		if ((!token || (entitledCred.expires && entitledCred.expires <= Date.now() + 30_000)) && entitledCred.refresh) {
+		if ((!token || (entitledCred.expires && entitledCred.expires <= Date.now() + 5 * 60_000)) && entitledCred.refresh) {
 			try {
 				const { refreshAntigravityToken } = await import("@aryee337/aery-ai/utils/oauth/google-antigravity");
 				const refreshed = await refreshAntigravityToken(
@@ -2592,6 +2592,22 @@ export class ModelRegistry {
 				token = refreshed.access;
 				entitledCred.access = refreshed.access;
 				entitledCred.expires = refreshed.expires;
+				// Persist refreshed access token + expiry back into AuthStorage so subsequent
+				// calls and restarts do not re-read a stale expired token from agent.db.
+				try {
+					const allStored = this.authStorage.getAllCredentials("google-antigravity");
+					if (allStored.length > 0) {
+						const updated = allStored.map(c =>
+							c.type === "oauth" &&
+							((entitledCred.email && c.email === entitledCred.email) || c.refresh === entitledCred.refresh)
+								? { ...c, access: refreshed.access, expires: refreshed.expires }
+								: c,
+						);
+						await this.authStorage.set("google-antigravity", updated);
+					}
+				} catch {
+					// Best-effort persistence; in-memory refreshed token still succeeds.
+				}
 			} catch {
 				return undefined;
 			}
@@ -2600,6 +2616,8 @@ export class ModelRegistry {
 		return JSON.stringify({
 			token,
 			projectId: entitledCred.projectId || "aicode-consumers",
+			refreshToken: entitledCred.refresh,
+			expiresAt: entitledCred.expires,
 		});
 	}
 
