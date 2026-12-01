@@ -248,7 +248,15 @@ export class WhatsAppConnector {
 export interface BaileysAdapterOptions {
 	authDir: string;
 	moduleLoader?: () => Promise<unknown>;
+	/** Automatically reconnect with exponential backoff on disconnect or laptop wake. */
+	autoReconnect?: boolean;
+	reconnectBaseDelayMs?: number;
+	reconnectMaxDelayMs?: number;
+	/** Wall-clock drift check interval to detect laptop sleep/wake cycles. Set 0 to disable. */
+	wakeCheckIntervalMs?: number;
 }
+
+const WHATSAPP_LOGGED_OUT_STATUS = 401;
 
 /**
  * Concrete WhatsApp Linked-Device adapter backed by `@whiskeysockets/baileys`.
@@ -258,15 +266,102 @@ export interface BaileysAdapterOptions {
 export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	readonly #authDir: string;
 	readonly #moduleLoader?: () => Promise<unknown>;
+	readonly #autoReconnect: boolean;
+	readonly #reconnectBaseDelayMs: number;
+	readonly #reconnectMaxDelayMs: number;
+	readonly #wakeCheckIntervalMs: number;
 	#sock: {
 		sendMessage?: (jid: string, content: Record<string, unknown>) => Promise<unknown>;
 		groupFetchAllParticipating?: () => Promise<Record<string, { id: string; subject?: string }>>;
 		end?: (err?: Error) => void;
 	} | null = null;
+	#callbacks: {
+		onQr: (qrPayload: string) => void;
+		onMessage: (msg: WhatsAppIncomingMessage) => Promise<void> | void;
+		onConnectionChange?: (state: "open" | "close" | "connecting") => void;
+	} | null = null;
+	#connectionState: "open" | "close" | "connecting" = "close";
+	#disposed = false;
+	#reconnectAttempt = 0;
+	#reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	#wakeTimer: ReturnType<typeof setInterval> | null = null;
+	#lastWakeTick = 0;
 
 	constructor(options: BaileysAdapterOptions) {
 		this.#authDir = options.authDir;
 		this.#moduleLoader = options.moduleLoader;
+		this.#autoReconnect = options.autoReconnect ?? false;
+		this.#reconnectBaseDelayMs = Math.max(50, options.reconnectBaseDelayMs ?? 2_000);
+		this.#reconnectMaxDelayMs = Math.max(this.#reconnectBaseDelayMs, options.reconnectMaxDelayMs ?? 30_000);
+		this.#wakeCheckIntervalMs = options.wakeCheckIntervalMs ?? 15_000;
+	}
+
+	isConnected(): boolean {
+		return this.#connectionState === "open" && this.#sock !== null;
+	}
+
+	#clearReconnectTimer(): void {
+		if (this.#reconnectTimer) {
+			clearTimeout(this.#reconnectTimer);
+			this.#reconnectTimer = null;
+		}
+	}
+
+	#clearWakeTimer(): void {
+		if (this.#wakeTimer) {
+			clearInterval(this.#wakeTimer);
+			this.#wakeTimer = null;
+		}
+	}
+
+	#startWakeMonitor(): void {
+		if (!this.#autoReconnect || this.#wakeCheckIntervalMs <= 0 || this.#wakeTimer) return;
+		this.#lastWakeTick = Date.now();
+		this.#wakeTimer = setInterval(() => {
+			if (this.#disposed) {
+				this.#clearWakeTimer();
+				return;
+			}
+			const now = Date.now();
+			const elapsed = now - this.#lastWakeTick;
+			this.#lastWakeTick = now;
+			// A large wall-clock jump indicates the machine just woke from sleep/hibernate.
+			if (elapsed > this.#wakeCheckIntervalMs * 2.5 && this.#callbacks) {
+				this.#connectionState = "connecting";
+				this.#reconnectAttempt = 0;
+				this.#clearReconnectTimer();
+				try {
+					this.#sock?.end?.();
+				} catch {
+					// Ignore socket teardown errors after sleep.
+				}
+				this.#sock = null;
+				this.#scheduleReconnect(1_000);
+			}
+		}, this.#wakeCheckIntervalMs);
+		if (typeof this.#wakeTimer === "object" && "unref" in this.#wakeTimer) {
+			this.#wakeTimer.unref();
+		}
+	}
+
+	#scheduleReconnect(overrideDelayMs?: number): void {
+		if (this.#disposed || !this.#autoReconnect || !this.#callbacks) return;
+		if (this.#reconnectTimer) return;
+		const delay =
+			overrideDelayMs ??
+			Math.min(this.#reconnectBaseDelayMs * 2 ** this.#reconnectAttempt, this.#reconnectMaxDelayMs);
+		this.#reconnectAttempt = Math.min(this.#reconnectAttempt + 1, 10);
+		this.#reconnectTimer = setTimeout(() => {
+			this.#reconnectTimer = null;
+			if (this.#disposed || !this.#callbacks) return;
+			void this.connect(this.#callbacks).catch(() => {
+				// Network may still be coming up after laptop wake; keep backing off.
+				this.#scheduleReconnect();
+			});
+		}, delay);
+		if (typeof this.#reconnectTimer === "object" && "unref" in this.#reconnectTimer) {
+			this.#reconnectTimer.unref();
+		}
 	}
 
 	async connect(callbacks: {
@@ -274,6 +369,10 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		onMessage: (msg: WhatsAppIncomingMessage) => Promise<void> | void;
 		onConnectionChange?: (state: "open" | "close" | "connecting") => void;
 	}): Promise<void> {
+		this.#disposed = false;
+		this.#callbacks = callbacks;
+		this.#clearReconnectTimer();
+		this.#connectionState = "connecting";
 		let mod: Record<string, unknown>;
 		try {
 			const loader =
@@ -383,6 +482,7 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
 		});
 		sock.ev.on("connection.update", (update: unknown) => {
+			if (this.#sock !== sock) return;
 			const u = update as {
 				qr?: string;
 				connection?: "open" | "close" | "connecting";
@@ -392,16 +492,36 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 				callbacks.onQr(u.qr);
 			}
 			if (u?.connection) {
-				const statusCode = u.lastDisconnect?.error?.output?.statusCode;
-				if (u.connection === "close" && statusCode === 515) {
-					// WhatsApp requires a single stream restart right after QR scan completes.
-					void this.connect(callbacks);
+				this.#connectionState = u.connection;
+				if (u.connection === "open") {
+					this.#reconnectAttempt = 0;
+					this.#clearReconnectTimer();
+					this.#startWakeMonitor();
+					callbacks.onConnectionChange?.("open");
+					return;
+				}
+				if (u.connection === "close") {
+					const statusCode = u.lastDisconnect?.error?.output?.statusCode;
+					if (statusCode === 515 && !this.#disposed) {
+						// WhatsApp requires a single stream restart right after QR scan completes.
+						void this.connect(callbacks).catch(() => {
+							this.#scheduleReconnect();
+						});
+						return;
+					}
+					if (this.#autoReconnect && !this.#disposed && statusCode !== WHATSAPP_LOGGED_OUT_STATUS) {
+						callbacks.onConnectionChange?.("connecting");
+						this.#scheduleReconnect();
+						return;
+					}
+					callbacks.onConnectionChange?.("close");
 					return;
 				}
 				callbacks.onConnectionChange?.(u.connection);
 			}
 		});
 		sock.ev.on("messages.upsert", (upsert: unknown) => {
+			if (this.#sock !== sock) return;
 			const payload = upsert as {
 				type?: string;
 				messages?: Array<{
@@ -477,6 +597,10 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	}
 
 	async disconnect(): Promise<void> {
+		this.#disposed = true;
+		this.#connectionState = "close";
+		this.#clearReconnectTimer();
+		this.#clearWakeTimer();
 		this.#sock?.end?.();
 		this.#sock = null;
 	}
@@ -553,7 +677,11 @@ export async function startLiveWhatsAppListener(options: {
 			? options.allowedJids.map(normalizeWhatsAppJid)
 			: selfJids;
 
-	const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
+	const adapter = new BaileysWhatsAppAdapter({
+		authDir: options.authDir,
+		moduleLoader: options.moduleLoader,
+		autoReconnect: true,
+	});
 	const connector = new WhatsAppConnector({
 		allowedJids: allowed,
 		transport: adapter,
@@ -564,17 +692,28 @@ export async function startLiveWhatsAppListener(options: {
 	});
 
 	await new Promise<void>((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error("Timed out connecting WhatsApp live listener.")), 20_000);
+		let settled = false;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			fn();
+		};
+		const timer = setTimeout(
+			() => finish(() => reject(new Error("Timed out connecting WhatsApp live listener."))),
+			20_000,
+		);
 		void adapter
 			.connect({
 				onQr: () => {
-					clearTimeout(timer);
-					reject(new Error("WhatsApp session expired. Please re-pair via QR code."));
+					finish(() => reject(new Error("WhatsApp session expired. Please re-pair via QR code.")));
 				},
 				onConnectionChange: state => {
 					if (state === "open") {
-						clearTimeout(timer);
-						resolve();
+						finish(resolve);
+					} else if (state === "close" && activeLiveWhatsAppAdapter === adapter) {
+						// Permanent logout (401) or manual disconnect.
+						activeLiveWhatsAppRunning = false;
 					}
 				},
 				onMessage: async msg => {
@@ -582,8 +721,7 @@ export async function startLiveWhatsAppListener(options: {
 				},
 			})
 			.catch(err => {
-				clearTimeout(timer);
-				reject(err);
+				finish(() => reject(err));
 			});
 	});
 
@@ -603,7 +741,7 @@ export async function sendWhatsAppMessage(options: {
 	moduleLoader?: () => Promise<unknown>;
 }): Promise<{ jid: string }> {
 	const jid = normalizeWhatsAppJid(options.to);
-	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter?.isConnected()) {
 		await activeLiveWhatsAppAdapter.sendMessage(jid, options.text);
 		return { jid };
 	}
@@ -776,7 +914,7 @@ export async function sendWhatsAppFile(options: {
 	const jid = normalizeWhatsAppJid(options.to);
 	const { payload, mediaType, fileName } = buildWhatsAppMediaPayload(options.filePath, options.caption);
 
-	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter?.isConnected()) {
 		await activeLiveWhatsAppAdapter.sendRawContent(jid, payload);
 		return { jid, fileName, mediaType };
 	}
@@ -823,7 +961,7 @@ export async function listWhatsAppChats(options: {
 }): Promise<WhatsAppChatSummary[]> {
 	let chats = loadWhatsAppChatCache(options.authDir);
 	if ((chats.length === 0 || options.refresh) && getWhatsAppAuthStatus(options.authDir).linked) {
-		if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter) {
+		if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter?.isConnected()) {
 			await activeLiveWhatsAppAdapter.fetchGroups();
 			chats = loadWhatsAppChatCache(options.authDir);
 		} else {

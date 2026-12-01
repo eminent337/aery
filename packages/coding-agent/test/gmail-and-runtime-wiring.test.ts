@@ -22,6 +22,7 @@ import { BrowserTool } from "../src/tools/browser";
 import { GmailTool } from "../src/tools/gmail";
 import { WhatsAppTool } from "../src/tools/whatsapp";
 import {
+	BaileysWhatsAppAdapter,
 	buildWhatsAppMediaPayload,
 	normalizeWhatsAppJid,
 	upsertWhatsAppChatCache,
@@ -586,5 +587,91 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		await expect(
 			tool.execute("wa-4", { action: "send_file", to: "+15551234567", file_path: pdfPath }),
 		).rejects.toThrow(/TrustGate/);
+	});
+
+	test("BaileysWhatsAppAdapter auto-reconnects after sleep/network drop and stops on 401 logout or disconnect", async () => {
+		const dir = makeTempDir("aery-wa-reconnect-");
+		let socketCount = 0;
+		const emitters: Array<Map<string, Array<(...args: unknown[]) => void>>> = [];
+		const mockLoader = async () => ({
+			useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }),
+			fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 1] as [number, number, number] }),
+			makeWASocket: () => {
+				socketCount += 1;
+				const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+				emitters.push(handlers);
+				return {
+					ev: {
+						on: (event: string, fn: (...args: unknown[]) => void) => {
+							const list = handlers.get(event) ?? [];
+							list.push(fn);
+							handlers.set(event, list);
+						},
+					},
+					sendMessage: async () => ({ key: { id: `m-${socketCount}` } }),
+					end: () => {},
+				};
+			},
+		});
+
+		const emit = (sockIdx: number, event: string, payload: unknown) => {
+			for (const fn of emitters[sockIdx]?.get(event) ?? []) {
+				fn(payload);
+			}
+		};
+
+		const states: string[] = [];
+		const adapter = new BaileysWhatsAppAdapter({
+			authDir: dir,
+			moduleLoader: mockLoader,
+			autoReconnect: true,
+			reconnectBaseDelayMs: 50,
+			reconnectMaxDelayMs: 100,
+			wakeCheckIntervalMs: 0,
+		});
+
+		await adapter.connect({
+			onQr: () => {},
+			onMessage: () => {},
+			onConnectionChange: s => states.push(s),
+		});
+		expect(socketCount).toBe(1);
+
+		// Initial open
+		emit(0, "connection.update", { connection: "open" });
+		expect(adapter.isConnected()).toBe(true);
+
+		// Simulate laptop sleep / network drop (status 408)
+		emit(0, "connection.update", {
+			connection: "close",
+			lastDisconnect: { error: { output: { statusCode: 408 } } },
+		});
+		expect(adapter.isConnected()).toBe(false);
+		expect(states[states.length - 1]).toBe("connecting");
+
+		// Wait for backoff reconnect to create socket #2
+		await new Promise(r => setTimeout(r, 120));
+		expect(socketCount).toBe(2);
+		emit(1, "connection.update", { connection: "open" });
+		expect(adapter.isConnected()).toBe(true);
+
+		// Stale socket #1 close event must be ignored
+		emit(0, "connection.update", {
+			connection: "close",
+			lastDisconnect: { error: { output: { statusCode: 408 } } },
+		});
+		expect(adapter.isConnected()).toBe(true);
+		expect(socketCount).toBe(2);
+
+		// Permanent logout (401) must NOT reconnect
+		emit(1, "connection.update", {
+			connection: "close",
+			lastDisconnect: { error: { output: { statusCode: 401 } } },
+		});
+		expect(states[states.length - 1]).toBe("close");
+		await new Promise(r => setTimeout(r, 120));
+		expect(socketCount).toBe(2);
+
+		await adapter.disconnect();
 	});
 });
