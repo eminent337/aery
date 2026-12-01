@@ -171,6 +171,8 @@ export const desktopControlSchema = z
 				"batch",
 				// Visual Perception & Inspection
 				"live_eye",
+				"snapshot",
+				"find_element",
 				"click_mark",
 				"type_mark",
 				"screenshot",
@@ -178,6 +180,15 @@ export const desktopControlSchema = z
 				"cursor_pos",
 				"display_info",
 				"highlight",
+				// Direct & Semantic Ref Actions
+				"click",
+				"live_click",
+				"type",
+				"set_value",
+				"toggle",
+				"select",
+				"move",
+				"wait",
 				// Window & Workspace Lifecycle
 				"focus_window",
 				"close_window",
@@ -2121,6 +2132,9 @@ let lastCaptureOcrOptOut = false;
  *  a region view's frame px would map clicks to the top-left of the screen
  *  instead of where the crop actually sits. Also remembers the scaled file
  *  path so target resolution can OCR it lazily. */
+let framePublishSeq = 0;
+let lastPublishedFrameSeq = 0;
+
 export async function rememberFrame(
 	win: DesktopWindowInfo | undefined,
 	geometry: string | undefined,
@@ -2128,6 +2142,7 @@ export async function rememberFrame(
 	finalPath: string,
 	explicitDims?: { raw: [number, number]; scaled: [number, number] },
 ): Promise<InputFrame | null> {
+	const publishSeq = ++framePublishSeq;
 	const raw = explicitDims?.raw ?? (rawPath ? await identifyDims(rawPath) : null);
 	const scaled = explicitDims?.scaled ?? (finalPath ? await identifyDims(finalPath) : null);
 	if (!raw || !scaled) return null;
@@ -2159,12 +2174,16 @@ export async function rememberFrame(
 			...(win ? { address: win.address } : {}),
 		};
 	}
-	lastInputFrame = frame;
-	lastFramePath = finalPath;
-	lastRawPath = rawPath;
-	const addr = frame.address ?? win?.address ?? "fullscreen";
-	const windowRect = win ? { at: win.at, size: win.size } : undefined;
-	liveObservation.replace(addr, frame, Date.now(), windowRect);
+	// Never let an older slower capture overwrite a newer capture that already started.
+	if (publishSeq >= lastPublishedFrameSeq) {
+		lastPublishedFrameSeq = publishSeq;
+		lastInputFrame = frame;
+		lastFramePath = finalPath;
+		lastRawPath = rawPath;
+		const addr = frame.address ?? win?.address ?? "fullscreen";
+		const windowRect = win ? { at: win.at, size: win.size } : undefined;
+		liveObservation.replace(addr, frame, Date.now(), windowRect);
+	}
 	return frame;
 }
 
@@ -2943,7 +2962,10 @@ export function formatClickTargets(targets: ClickTarget[], max = 20): string {
 export function rememberClickTargets(targets: ClickTarget[], frame?: InputFrame | null): void {
 	clickTargetGen++;
 	lastClickTargets = targets.map(t => ({ ...t, gen: clickTargetGen }));
-	if (frame !== undefined) lastInputFrame = frame;
+	// Only initialize lastInputFrame if unset; never overwrite a newer frame with
+	// an older concurrent capture's frame, otherwise stale boxes would falsely pass
+	// framesCoherent() against a foreign window.
+	if (frame !== undefined && lastInputFrame === null) lastInputFrame = frame;
 	// Pairing: remember WHICH reading the boxes were measured against, so a
 	// concurrent same-turn capture that supersedes the frame can't leave
 	// stale boxes resolving through newer coordinates (eye+cursor together).
@@ -4029,10 +4051,11 @@ export function normalizeBatchStep(
 		...(rawStep as unknown as NormalizedBatchStep),
 	};
 
-	// 1. Action aliases
+	// 1. Action aliases (preserve semantic accessibility ref actions directly)
+	const hasRef = typeof (step as { ref?: unknown }).ref === "string" && (step as { ref: string }).ref.trim().length > 0;
 	if (step.action === "focus") step.action = "focus_window";
-	else if (step.action === "click") step.action = "live_click";
-	else if (step.action === "type") step.action = "live_type";
+	else if (step.action === "click" && !hasRef) step.action = "live_click";
+	else if (step.action === "type" && !hasRef) step.action = "live_type";
 	else if (step.action === "key" || step.action === "press" || step.action === "hotkey") step.action = "live_key";
 	else if (step.action === "scroll") step.action = "live_scroll";
 	else if (step.action === "move") step.action = "live_move";

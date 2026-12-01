@@ -266,6 +266,8 @@ console.log(JSON.stringify({ ok: true, command: cmd, data: {} }));
 	});
 
 	it("executes multi-action mixed batch with visual click + ref actions in 1 turn", async () => {
+		const { rememberFrame } = await import("../src/tools/desktop-control");
+		await rememberFrame(undefined, undefined, "", "", { raw: [1920, 1080], scaled: [1000, 1000] });
 		const res = await tool.execute("t-batch-all", {
 			action: "batch",
 			actions: [
