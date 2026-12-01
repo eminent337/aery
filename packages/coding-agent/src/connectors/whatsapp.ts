@@ -363,13 +363,13 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 				}>;
 			};
 			if (payload?.type && payload.type !== "notify") return;
-			const selfJid = getSelfWhatsAppJid(this.#authDir);
+			const selfJids = new Set(getSelfWhatsAppJids(this.#authDir));
 			for (const m of payload?.messages ?? []) {
 				const remoteJid = m.key?.remoteJid;
 				if (!remoteJid) continue;
 				const msgId = m.key?.id;
 				if (msgId && this.#sentMessageIds.has(msgId)) continue;
-				const isSelfChat = Boolean(selfJid && remoteJid === selfJid);
+				const isSelfChat = selfJids.has(remoteJid);
 				if (m.key?.fromMe && !isSelfChat) continue;
 				const text = m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? "";
 				if (!text.trim()) continue;
@@ -418,17 +418,22 @@ export function normalizeWhatsAppJid(recipient: string): string {
 	return `${digits}@s.whatsapp.net`;
 }
 
-export function getSelfWhatsAppJid(authDir: string): string | null {
+export function getSelfWhatsAppJids(authDir: string): string[] {
 	const credsFile = path.join(authDir, "creds.json");
-	if (!fs.existsSync(credsFile)) return null;
+	if (!fs.existsSync(credsFile)) return [];
 	try {
-		const parsed = JSON.parse(fs.readFileSync(credsFile, "utf8")) as { me?: { id?: string } };
-		const raw = parsed.me?.id;
-		if (!raw) return null;
-		return raw.replace(/:\d+@/, "@");
+		const parsed = JSON.parse(fs.readFileSync(credsFile, "utf8")) as { me?: { id?: string; lid?: string } };
+		const jids: string[] = [];
+		if (parsed.me?.id) jids.push(parsed.me.id.replace(/:\d+@/, "@"));
+		if (parsed.me?.lid) jids.push(parsed.me.lid.replace(/:\d+@/, "@"));
+		return jids;
 	} catch {
-		return null;
+		return [];
 	}
+}
+
+export function getSelfWhatsAppJid(authDir: string): string | null {
+	return getSelfWhatsAppJids(authDir)[0] ?? null;
 }
 
 let activeLiveWhatsAppAdapter: BaileysWhatsAppAdapter | null = null;
@@ -465,13 +470,12 @@ export async function startLiveWhatsAppListener(options: {
 		throw new Error("WhatsApp is not linked yet. Pair via /settings -> Connect -> WhatsApp first.");
 	}
 	await stopLiveWhatsAppListener();
-	const selfJid = getSelfWhatsAppJid(options.authDir);
+	const selfJids = getSelfWhatsAppJids(options.authDir);
+	const selfJid = selfJids[0] ?? null;
 	const allowed =
 		options.allowedJids && options.allowedJids.length > 0
 			? options.allowedJids.map(normalizeWhatsAppJid)
-			: selfJid
-				? [selfJid]
-				: [];
+			: selfJids;
 
 	const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
 	const connector = new WhatsAppConnector({
