@@ -62,7 +62,7 @@ export interface GmailToolDetails {
 export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails> {
 	readonly name = "gmail";
 	readonly label = "Gmail";
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly summary = "Read, search, draft, send, and label Gmail messages";
 	readonly description =
 		"Interact with Gmail (status, search, read, draft, send, label, labels). " +

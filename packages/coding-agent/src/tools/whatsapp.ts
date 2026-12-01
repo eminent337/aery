@@ -44,7 +44,7 @@ export type WhatsAppToolParams = z.infer<typeof whatsappSchema>;
 export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
-	readonly loadMode = "discoverable";
+	readonly loadMode = "essential";
 	readonly summary = "Check WhatsApp status, list chats/groups, and send messages or files";
 	readonly description =
 		"Interact with the user's linked WhatsApp account (status, list_chats, send_self, send, send_file). " +
