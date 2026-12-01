@@ -706,6 +706,13 @@ export class SecurityHubComponent extends Container {
 		return this.#activeInput !== null;
 	}
 
+	canStepHorizontal(direction: "left" | "right"): boolean {
+		if (this.#activeInput) return true;
+		const order: VaultSectionId[] = ["credentials", "accounts", "policies", "controls"];
+		const idx = order.indexOf(this.#activeSection);
+		return direction === "left" ? idx > 0 : idx < order.length - 1;
+	}
+
 	handleInput(data: string): void {
 		if (this.#activeInput && this.#activeWizard) {
 			handleInputOrEscape(data, this.#activeInput, () => {

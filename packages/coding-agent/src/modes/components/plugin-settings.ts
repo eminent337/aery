@@ -438,7 +438,14 @@ export class PluginSettingsComponent extends Container {
 		this.#showPluginList();
 	}
 
+	#atRoot = true;
+
+	isAtRootView(): boolean {
+		return this.#atRoot;
+	}
+
 	async #showPluginList(): Promise<void> {
+		this.#atRoot = true;
 		this.#currentView = "list";
 		this.#currentPlugin = null;
 		this.clear();
@@ -459,6 +466,7 @@ export class PluginSettingsComponent extends Container {
 	}
 
 	#showPluginDetail(plugin: InstalledPlugin): void {
+		this.#atRoot = false;
 		this.#currentView = "detail";
 		this.#currentPlugin = plugin;
 		this.clear();

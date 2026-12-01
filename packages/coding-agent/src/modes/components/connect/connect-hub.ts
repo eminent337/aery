@@ -55,6 +55,11 @@ export class ConnectHub extends Container {
 		return this.#activePanel !== null;
 	}
 
+	canStepHorizontal(direction: "left" | "right"): boolean {
+		if (this.#activePanel) return true;
+		return direction === "left" ? this.#state.activeTab === "active" : this.#state.activeTab === "platforms";
+	}
+
 	#buildShell(): void {
 		this.clear();
 

@@ -939,30 +939,48 @@ export class SettingsSelectorComponent extends Container {
 		}
 
 		if (this.#connectComponent) {
-			if (
-				!this.#connectComponent.isSubpanelActive() &&
-				(matchesKey(data, "tab") || matchesKey(data, "shift+tab"))
-			) {
-				this.#tabBar.handleInput(data);
-				return;
+			if (!this.#connectComponent.isSubpanelActive()) {
+				if (
+					matchesKey(data, "tab") ||
+					matchesKey(data, "shift+tab") ||
+					(matchesKey(data, "left") && !this.#connectComponent.canStepHorizontal("left")) ||
+					(matchesKey(data, "right") && !this.#connectComponent.canStepHorizontal("right"))
+				) {
+					this.#tabBar.handleInput(data);
+					return;
+				}
 			}
 			this.#connectComponent.handleInput(data);
 			return;
 		}
 
 		if (this.#hubComponent) {
-			if (
-				!this.#hubComponent.isPromptActive() &&
-				(matchesKey(data, "tab") || matchesKey(data, "shift+tab"))
-			) {
-				this.#tabBar.handleInput(data);
-				return;
+			if (!this.#hubComponent.isPromptActive()) {
+				if (
+					matchesKey(data, "tab") ||
+					matchesKey(data, "shift+tab") ||
+					(matchesKey(data, "left") && !this.#hubComponent.canStepHorizontal("left")) ||
+					(matchesKey(data, "right") && !this.#hubComponent.canStepHorizontal("right"))
+				) {
+					this.#tabBar.handleInput(data);
+					return;
+				}
 			}
 			this.#hubComponent.handleInput(data);
 			return;
 		}
 
 		if (this.#pluginComponent) {
+			if (
+				this.#pluginComponent.isAtRootView() &&
+				(matchesKey(data, "tab") ||
+					matchesKey(data, "shift+tab") ||
+					matchesKey(data, "left") ||
+					matchesKey(data, "right"))
+			) {
+				this.#tabBar.handleInput(data);
+				return;
+			}
 			this.#pluginComponent.handleInput(data);
 			return;
 		}
