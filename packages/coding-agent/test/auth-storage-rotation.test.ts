@@ -95,4 +95,49 @@ describe("AuthStorage account rotation", () => {
 		const exhaustedFallbackKey = await authStorage.getApiKey("openai-codex", sessionId);
 		expect(exhaustedFallbackKey).toMatch(/^api-acct-/);
 	});
+
+	test("disableSessionCredential permanently excludes the failed account across restarts", async () => {
+		const dbPath = path.join(tempDir, "testauth.db");
+		await authStorage.set("openai-codex", [
+			{
+				type: "oauth",
+				access: "access-1",
+				refresh: "refresh-1",
+				expires: Date.now() + 60_000,
+				accountId: "acct-bad",
+			},
+			{
+				type: "oauth",
+				access: "access-2",
+				refresh: "refresh-2",
+				expires: Date.now() + 60_000,
+				accountId: "acct-good",
+			},
+		]);
+
+		const sessionId = "disable-session-test";
+		const firstKey = await authStorage.getApiKey("openai-codex", sessionId);
+		expect(firstKey).toBe("api-acct-bad");
+
+		const switched = authStorage.disableSessionCredential(
+			"openai-codex",
+			sessionId,
+			"403: This service has been disabled in this account",
+		);
+		expect(switched).toBe(true);
+
+		const secondKey = await authStorage.getApiKey("openai-codex", sessionId);
+		expect(secondKey).toBe("api-acct-good");
+
+		// Reopen AuthStorage from the same SQLite DB (simulates full Aery restart)
+		authStorage.close();
+		authStorage = await AuthStorage.create(dbPath, {
+			usageProviderResolver: provider => (provider === "openai-codex" ? usageProvider : undefined),
+		});
+		await authStorage.reload();
+		const afterRestartKey = await authStorage.getApiKey("openai-codex", "fresh-session");
+		expect(afterRestartKey).toBe("api-acct-good");
+		const remaining = authStorage.getAll()["openai-codex"];
+		expect(Array.isArray(remaining) ? remaining : [remaining]).toHaveLength(1);
+	});
 });

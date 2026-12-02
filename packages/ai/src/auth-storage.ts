@@ -3624,6 +3624,23 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Soft-disable the credential last used by `sessionId` for `provider` (e.g.
+	 * on a 403 ToS/account-disabled error), persisting `disabled_cause` in SQLite
+	 * so it is never selected again across restarts. Returns true if another
+	 * active credential of the same type remains for `provider`.
+	 */
+	disableSessionCredential(provider: string, sessionId: string | undefined, disabledCause: string): boolean {
+		const sessionCredential = this.#getSessionCredential(provider, sessionId);
+		if (!sessionCredential) return false;
+		const entries = this.#data.get(provider);
+		const target = entries?.[sessionCredential.index];
+		if (!target) return false;
+		if (!this.disableCredentialById(target.id, disabledCause)) return false;
+		const remaining = this.#data.get(provider) ?? [];
+		return remaining.some(entry => entry.credential.type === sessionCredential.type);
+	}
+
+	/**
 	 * Upsert a credential into the underlying store, refresh the in-memory
 	 * snapshot, and return the redacted snapshot entries for the provider.
 	 *

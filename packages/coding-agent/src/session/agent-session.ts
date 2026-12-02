@@ -9618,14 +9618,18 @@ export class AgentSession {
 				: isAuthError
 					? 10 * 60_000
 					: (parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage)));
-			const switched = await this.#modelRegistry.authStorage.markUsageLimitReached(
-				this.model.provider,
-				this.sessionId,
-				{
-					retryAfterMs,
-					baseUrl: this.model.baseUrl,
-				},
-			);
+			const switched =
+				isAccountDisabled &&
+				this.#modelRegistry.authStorage.disableSessionCredential(
+					this.model.provider,
+					this.sessionId,
+					errorMessage.slice(0, 300),
+				)
+					? true
+					: await this.#modelRegistry.authStorage.markUsageLimitReached(this.model.provider, this.sessionId, {
+							retryAfterMs,
+							baseUrl: this.model.baseUrl,
+						});
 			if (switched) {
 				switchedCredential = true;
 				delayMs = 0;
