@@ -219,8 +219,16 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					limit: params.limit,
 				});
 				if (webRes.messages.length === 0) {
-					return toolResult<Record<string, unknown>>({ chatName: webRes.chatName, count: 0, source: "web" })
-						.text(`No readable text messages found in ${webRes.chatName} on WhatsApp Web.`)
+					const reason = webRes.syncingOlderMessages
+						? `WhatsApp Web opened "${webRes.chatName}", but WhatsApp is still "Syncing older messages" from your phone. Keep WhatsApp open on your phone for a moment (or open whatsapp(action="connect_web") briefly) so older history finishes syncing, then try again.`
+						: `No readable text messages found in ${webRes.chatName} on WhatsApp Web.`;
+					return toolResult<Record<string, unknown>>({
+						chatName: webRes.chatName,
+						count: 0,
+						source: "web",
+						syncingOlderMessages: Boolean(webRes.syncingOlderMessages),
+					})
+						.text(reason)
 						.done();
 				}
 				const formatted = webRes.messages.map(m => `${m.fromMe ? "You" : m.sender}: ${m.text}`).join("\n");

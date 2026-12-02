@@ -108,7 +108,7 @@ export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
 	chat: string;
 	limit?: number;
-}): Promise<{ chatName: string; messages: WhatsAppCachedMessage[] }> {
+}): Promise<{ chatName: string; messages: WhatsAppCachedMessage[]; syncingOlderMessages?: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		throw new Error(
 			"WhatsApp Web history reader is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
@@ -158,21 +158,31 @@ export async function readWhatsAppWebMessages(options: {
 		await page.keyboard.up("Control");
 		await page.keyboard.press("Backspace");
 		await searchBox.type(options.chat.trim(), { delay: 20 });
-		await new Promise(r => setTimeout(r, 1_500));
 
-		// Click the matching chat row in the sidebar using real mouse click (React synthetic events)
-		const matchedRow = await page.evaluate((target: string) => {
-			const lower = target.trim().toLowerCase();
-			const spans = Array.from(document.querySelectorAll("#pane-side span[title]")).filter(
-				s => s.getBoundingClientRect().width > 0,
-			);
-			const best =
-				spans.find(s => (s.getAttribute("title") ?? "").toLowerCase() === lower) ??
-				spans.find(s => (s.getAttribute("title") ?? "").toLowerCase().includes(lower));
-			if (!best) return null;
-			const r = best.getBoundingClientRect();
-			return { name: best.getAttribute("title") ?? target, x: r.x + r.width / 2, y: r.y + r.height / 2 };
-		}, options.chat);
+		// Poll up to 4.5s for WhatsApp Web's filtered search results to render, then click the matching row.
+		// Note: WhatsApp Web's filtered search results often omit `span[title]` and render text in
+		// `[role="gridcell"] span` / `[role="row"] span` / `[role="listitem"] span`.
+		let matchedRow: { name: string; x: number; y: number } | null = null;
+		const searchDeadline = Date.now() + 4_500;
+		while (Date.now() < searchDeadline) {
+			matchedRow = await page.evaluate((target: string) => {
+				const lower = target.trim().toLowerCase();
+				const candidates = Array.from(
+					document.querySelectorAll(
+						'#pane-side span[title], #pane-side [role="gridcell"] span, #pane-side [role="row"] span, #pane-side [role="listitem"] span',
+					),
+				).filter(el => el.getBoundingClientRect().width > 0);
+				const labelOf = (el: Element) => (el.getAttribute("title") ?? el.textContent ?? "").trim();
+				const best =
+					candidates.find(el => labelOf(el).toLowerCase() === lower) ??
+					candidates.find(el => labelOf(el).toLowerCase().includes(lower));
+				if (!best) return null;
+				const r = best.getBoundingClientRect();
+				return { name: labelOf(best) || target, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+			}, options.chat);
+			if (matchedRow) break;
+			await new Promise(r => setTimeout(r, 300));
+		}
 
 		if (!matchedRow) {
 			throw new Error(`Could not find WhatsApp chat "${options.chat}" in WhatsApp Web.`);
@@ -227,7 +237,13 @@ export async function readWhatsAppWebMessages(options: {
 				};
 			});
 
-		return { chatName: matchedName, messages };
+		const syncingOlderMessages =
+			messages.length === 0 &&
+			(await page
+				.evaluate(() => /syncing older messages/i.test((document.querySelector("#main") as HTMLElement)?.innerText ?? ""))
+				.catch(() => false));
+
+		return { chatName: matchedName, messages, ...(syncingOlderMessages ? { syncingOlderMessages: true } : {}) };
 	} finally {
 		await browser.close().catch(() => {});
 	}
