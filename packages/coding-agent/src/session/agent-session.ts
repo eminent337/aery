@@ -9245,14 +9245,31 @@ export class AgentSession {
 		return /anthropic stream envelope error:/i.test(errorMessage) && /before message_start/i.test(errorMessage);
 	}
 
+	#isAccountDisabledErrorMessage(errorMessage: string): boolean {
+		return /Cloud Code Assist API error \(403\)|This service has been disabled in this account|violation of Terms of Service|PERMISSION_DENIED|\b403\b/i.test(
+			errorMessage,
+		);
+	}
+
+	#isAuthFailureErrorMessage(errorMessage: string): boolean {
+		return (
+			this.#isAccountDisabledErrorMessage(errorMessage) ||
+			/OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials|token_expired|invalid_token|refresh_token_reused|\b401\b|unauthorized/i.test(
+				errorMessage,
+			)
+		);
+	}
+
 	#isTransientTransportErrorMessage(errorMessage: string): boolean {
 		// Match: overloaded_error, provider returned error, rate limit, 429, 500, 502, 503, 504,
 		// service unavailable, provider-suggested retry, network/connection/socket errors, fetch failed,
 		// terminated, retry delay exceeded, Bun HTTP/2 stream resets (RST_STREAM / REFUSED_STREAM /
-		// ENHANCE_YOUR_CALM, surfaced verbatim from src/http/h2_client/dispatch.zig)
+		// ENHANCE_YOUR_CALM, surfaced verbatim from src/http/h2_client/dispatch.zig), and auth/403
+		// credential failures that can rotate to another account or fallback model.
 		return (
 			isUnexpectedSocketCloseMessage(errorMessage) ||
-			/overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials|Codex websocket transport error|token_expired|invalid_token|refresh_token_reused|\b401\b|unauthorized/i.test(
+			this.#isAuthFailureErrorMessage(errorMessage) ||
+			/overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|Codex websocket transport error/i.test(
 				errorMessage,
 			)
 		);
@@ -9593,14 +9610,14 @@ export class AgentSession {
 		let switchedCredential = false;
 		let switchedModel = false;
 
-		const isAuthError =
-			/OAuth token expired|Cloud Code Assist API error \(401\)|UNAUTHENTICATED|invalid authentication credentials|token_expired|invalid_token|refresh_token_reused|\b401\b|unauthorized/i.test(
-				errorMessage,
-			);
+		const isAccountDisabled = this.#isAccountDisabledErrorMessage(errorMessage);
+		const isAuthError = this.#isAuthFailureErrorMessage(errorMessage);
 		if (this.model && (isUsageLimitError(errorMessage) || isAuthError)) {
-			const retryAfterMs = isAuthError
-				? 10 * 60_000
-				: (parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage)));
+			const retryAfterMs = isAccountDisabled
+				? 24 * 60 * 60_000
+				: isAuthError
+					? 10 * 60_000
+					: (parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage)));
 			const switched = await this.#modelRegistry.authStorage.markUsageLimitReached(
 				this.model.provider,
 				this.sessionId,

@@ -776,4 +776,65 @@ describe("AgentSession retry fallback", () => {
 		await modelRegistry.refresh("offline");
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
 	});
+
+	it("switches credentials immediately with 24h cooldown on Cloud Code Assist 403 account-disabled errors", async () => {
+		const baseModel = getBundledModel("google", "gemini-1.5-flash");
+		if (!baseModel) {
+			throw new Error("Expected bundled google test model to exist");
+		}
+		const model = {
+			...baseModel,
+			provider: "google-antigravity" as const,
+			api: "google-gemini-cli" as const,
+		};
+
+		const tosError =
+			"Cloud Code Assist API error (403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+		const mock = createMockModel({
+			responses: [{ throw: tosError }, { content: ["Recovered on second account"] }],
+		});
+		const markLimitSpy = vi.spyOn(modelRegistry.authStorage, "markUsageLimitReached").mockResolvedValue(true);
+
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 50,
+			"retry.maxRetries": 1,
+		});
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		const { retryStartEvents, retryEndEvents } = trackRetryEvents(session);
+
+		await session.prompt("Test 403 ToS account failover");
+		await session.waitForIdle();
+
+		expect(markLimitSpy).toHaveBeenCalledWith(
+			"google-antigravity",
+			session.sessionId,
+			expect.objectContaining({ retryAfterMs: 24 * 60 * 60_000 }),
+		);
+		expect(retryStartEvents).toHaveLength(1);
+		expect(retryStartEvents[0]).toMatchObject({ attempt: 1, delayMs: 0, errorMessage: tosError });
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 1 });
+		const lastAssistant = getLastAssistantMessage(session);
+		expect(lastAssistant.stopReason).toBe("stop");
+		expect(lastAssistant.content).toContainEqual({ type: "text", text: "Recovered on second account" });
+	});
 });
