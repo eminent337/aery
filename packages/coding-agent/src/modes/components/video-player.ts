@@ -2,7 +2,16 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Component, Image, matchesKey, TERMINAL } from "@aryee337/aery-tui";
+import {
+	type Component,
+	encodeKittyDeleteImage,
+	Image,
+	ImageProtocol,
+	matchesKey,
+	TERMINAL,
+	truncateToWidth,
+} from "@aryee337/aery-tui";
+import { acquireStableImageId } from "@aryee337/aery-tui/kitty-graphics";
 
 /**
  * Inline terminal video player.
@@ -18,7 +27,7 @@ import { type Component, Image, matchesKey, TERMINAL } from "@aryee337/aery-tui"
  * rendered result, with a controls line advertising the keybindings.
  */
 
-const VIDEO_PLAYER_FPS = 12;
+const VIDEO_PLAYER_FPS = 8;
 const VIDEO_PLAYER_MAX_FRAMES = 240;
 const VIDEO_PLAYER_FRAME_MS = Math.round(1000 / VIDEO_PLAYER_FPS);
 
@@ -98,6 +107,14 @@ export class VideoPlayer implements Component {
 		this.#timer = undefined;
 		this.#removeListener?.();
 		this.#removeListener = undefined;
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty && process.stdout.isTTY) {
+			try {
+				const imageId = acquireStableImageId(`vplayer:${this.videoPath}`);
+				process.stdout.write(encodeKittyDeleteImage(imageId));
+			} catch {
+				// Best-effort cleanup
+			}
+		}
 		void Promise.all(this.#cleanupPaths.map(p => fs.rm(p, { force: true }).catch(() => undefined)));
 	}
 
@@ -244,24 +261,43 @@ export class VideoPlayer implements Component {
 	}
 
 	#loadCurrentImage(): void {
-		if (!this.#frames) return;
-		const framePath = this.#frames.paths[this.#frameIndex];
+		if (!this.#frames || this.#closed) return;
+		const frameIdx = this.#frameIndex;
+		const framePath = this.#frames.paths[frameIdx];
+		if (this.#frameData[frameIdx]) {
+			this.#currentImage = new Image(
+				this.#frameData[frameIdx],
+				"image/png",
+				{ fallbackColor: this.#theme.fallbackColor },
+				{
+					filename: path.basename(this.videoPath),
+					maxWidthCells: 60,
+					maxHeightCells: 18,
+					// Single stable id per video player: every frame REPLACES the
+					// previous frame in-place instead of stacking 240 Kitty placements.
+					imageKey: `vplayer:${this.videoPath}`,
+				},
+			);
+			return;
+		}
 		void Bun.file(framePath)
 			.arrayBuffer()
 			.then(buffer => {
-				this.#frameData[this.#frameIndex] = Buffer.from(buffer).toString("base64");
+				if (this.#closed) return;
+				this.#frameData[frameIdx] = Buffer.from(buffer).toString("base64");
+				if (frameIdx !== this.#frameIndex) return;
 				this.#currentImage = new Image(
-					this.#frameData[this.#frameIndex],
+					this.#frameData[frameIdx],
 					"image/png",
 					{ fallbackColor: this.#theme.fallbackColor },
 					{
 						filename: path.basename(this.videoPath),
-						// Per-frame stable id: each decoded frame REPLACES the previous
-						// one's cells instead of stacking a placement over it (a legacy
-						// anonymous transmit-display would leave ghost edges behind).
-						imageKey: `vframe:${this.videoPath}:${this.#frameIndex}`,
+						maxWidthCells: 60,
+						maxHeightCells: 18,
+						imageKey: `vplayer:${this.videoPath}`,
 					},
 				);
+				this.#ui?.requestRender();
 			})
 			.catch(() => {
 				// Frame load failures are non-fatal — the next tick retries.
@@ -286,7 +322,7 @@ export class VideoPlayer implements Component {
 		);
 		const keys = this.#theme.dimColor("alt+p play/pause · alt+←/→ seek ±1s · alt+r restart · alt+x close");
 		const line = `${controls}   ${keys}`;
-		return [line.length > width - 2 ? line.slice(0, width - 2) : line];
+		return [truncateToWidth(line, Math.max(10, width - 2))];
 	}
 
 	render(width: number): string[] {

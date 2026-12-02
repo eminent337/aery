@@ -184,6 +184,31 @@ describe("kitty image dedup (stable id + placeholder placement)", () => {
 		expect(detectKittyUnicodePlaceholdersSupport("kitty", { PI_NO_KITTY_PLACEHOLDERS: "1" })).toBe(false);
 		expect(detectKittyUnicodePlaceholdersSupport("wezterm", { AERY_KITTY_PLACEHOLDERS: "1" })).toBe(true);
 	});
+
+	it("direct Kitty a=T path passes imageId with delete-before-replace so repaints never stack duplicates", () => {
+		setKittyGraphics({ unicodePlaceholders: false });
+		const result = renderImage(BASE64_ONE_PIXEL_PNG, SQUARE_DIMENSIONS, {
+			maxWidthCells: 10,
+			maxHeightCells: 4,
+			imageId: 99,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result?.lines).toBeUndefined();
+		const apcs = kittyApcs(result?.sequence ?? "");
+		expect(apcs.length).toBe(2);
+
+		const del = apcs[0];
+		const transmit = apcs[1];
+		expect(del?.a).toBe("d");
+		expect(del?.d).toBe("I");
+		expect(del?.i).toBe("99");
+
+		expect(transmit?.a).toBe("T");
+		expect(transmit?.i).toBe("99");
+		expect(transmit?.p).toBe("1");
+		expect(transmit?.f).toBe("100");
+	});
 });
 
 async function settle(term: VirtualTerminal): Promise<void> {

@@ -257,6 +257,14 @@ export function setCellDimensions(dims: CellDimensions): void {
 	cellDimensions = dims;
 }
 
+/**
+ * Delete a Kitty graphics image and all its placements by stable image ID (`d=I`
+ * frees both placements and image data). Safe no-op with `q=2` even if not stored.
+ */
+export function encodeKittyDeleteImage(imageId: number): string {
+	return `\x1b_Ga=d,d=I,i=${imageId},q=2\x1b\\`;
+}
+
 export function encodeKitty(
 	base64Data: string,
 	options: {
@@ -271,13 +279,18 @@ export function encodeKitty(
 
 	if (options.columns) params.push(`c=${options.columns}`);
 	if (options.rows) params.push(`r=${options.rows}`);
-	if (options.imageId) params.push(`i=${options.imageId}`);
+	if (options.imageId) {
+		params.push(`i=${options.imageId}`, "p=1");
+	}
+	// Delete any prior placement for this stable imageId before re-transmitting
+	// so repaints, resizes, and video frames replace in-place instead of stacking.
+	const clearPrefix = options.imageId ? encodeKittyDeleteImage(options.imageId) : "";
 
 	if (base64Data.length <= CHUNK_SIZE) {
-		return `\x1b_G${params.join(",")};${base64Data}\x1b\\`;
+		return `${clearPrefix}\x1b_G${params.join(",")};${base64Data}\x1b\\`;
 	}
 
-	const chunks: string[] = [];
+	const chunks: string[] = clearPrefix ? [clearPrefix] : [];
 	let offset = 0;
 	let isFirst = true;
 
@@ -539,6 +552,7 @@ export function renderImage(
 		const sequence = encodeKitty(base64Data, {
 			columns: fit.columns,
 			rows: fit.rows,
+			imageId: options.imageId,
 		});
 		return { sequence, rows: fit.rows };
 	}

@@ -1,6 +1,11 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { MediaStateManager } from "@aryee337/aery/modes/components/studio/media-state";
 import { AeryMediaStudioOverlay } from "@aryee337/aery/modes/components/studio/media-studio-overlay";
 import { initTheme } from "@aryee337/aery/modes/theme/theme";
+import { ImageProtocol, TERMINAL, visibleWidth } from "@aryee337/aery-tui";
 
 /** Strip ANSI colors so assertions don't depend on terminal styling. */
 function plain(rendered: string[]): string {
@@ -67,5 +72,65 @@ describe("AeryMediaStudioOverlay", () => {
 		studio.handleInput("\x1b");
 		expect(closed).toBe(1);
 		studio.dispose();
+	});
+
+	it("never overflows line width on narrow terminals (60 cols)", () => {
+		const studio = new AeryMediaStudioOverlay();
+		const lines = studio.render(60);
+		for (const line of lines) {
+			if (TERMINAL.isImageLine(line)) continue;
+			expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+		}
+		studio.dispose();
+	});
+
+	it("emits Kitty image lines unwrapped without box borders so graphics placement is never corrupted", () => {
+		const tmpPng = path.join(os.tmpdir(), `aery-studio-test-${Date.now()}.png`);
+		const onePixelPng = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+			"base64",
+		);
+		fs.writeFileSync(tmpPng, onePixelPng);
+
+		const mutableTerm = TERMINAL as unknown as { imageProtocol: ImageProtocol | null };
+		const prevProtocol = mutableTerm.imageProtocol;
+		mutableTerm.imageProtocol = ImageProtocol.Kitty;
+		const snapSpy = spyOn(MediaStateManager.instance(), "getSnapshot").mockReturnValue({
+			jobs: [],
+			gallery: [
+				{
+					id: "test-img-1",
+					kind: "image",
+					path: tmpPng,
+					prompt: "test kitty preview",
+					provider: "test",
+					model: "test-model",
+					createdAt: Date.now(),
+				},
+			],
+			selectedIndex: 0,
+		});
+
+		try {
+			const studio = new AeryMediaStudioOverlay();
+			const lines = studio.render(100);
+			const imageLines = lines.filter(l => TERMINAL.isImageLine(l));
+			expect(imageLines.length).toBeGreaterThan(0);
+			for (const imgLine of imageLines) {
+				expect(imgLine.startsWith("│")).toBe(false);
+				expect(imgLine.endsWith("│")).toBe(false);
+				expect(imgLine).toContain("a=d,d=I,i=");
+				expect(imgLine).toContain("p=1");
+			}
+			studio.dispose();
+		} finally {
+			snapSpy.mockRestore();
+			mutableTerm.imageProtocol = prevProtocol;
+			try {
+				fs.unlinkSync(tmpPng);
+			} catch {
+				// ignore
+			}
+		}
 	});
 });

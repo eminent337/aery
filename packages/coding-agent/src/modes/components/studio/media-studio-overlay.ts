@@ -11,8 +11,19 @@
  * is the media Hub the user asked for ("like settings / hub").
  */
 
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import { Container, Image, matchesKey, visibleWidth } from "@aryee337/aery-tui";
+import {
+	Container,
+	encodeKittyDeleteImage,
+	Image,
+	ImageProtocol,
+	matchesKey,
+	TERMINAL,
+	truncateToWidth,
+	visibleWidth,
+} from "@aryee337/aery-tui";
+import { acquireStableImageId } from "@aryee337/aery-tui/kitty-graphics";
 import { enumerateImageCandidates } from "../../../tools/image-gen";
 import { enumerateVideoCandidates } from "../../../tools/video-gen";
 import { theme } from "../../theme/theme.js";
@@ -81,6 +92,13 @@ export class AeryMediaStudioOverlay extends Container {
 	dispose(): void {
 		this.#mediaUnsubscribe?.();
 		this.#closeVideoPlayer();
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty && process.stdout.isTTY) {
+			try {
+				process.stdout.write(encodeKittyDeleteImage(acquireStableImageId("studio:hero-preview")));
+			} catch {
+				// Best-effort cleanup
+			}
+		}
 	}
 
 	/** Open a completed video in the inline frame-cycling player. */
@@ -182,7 +200,7 @@ export class AeryMediaStudioOverlay extends Container {
 		}
 	}
 
-	/** Load an image preview for the selected gallery item (async, cached). */
+	/** Load an image preview for the selected gallery item (converts JPEG/WebP to PNG for Kitty). */
 	#loadPreview(item: MediaGalleryItem | undefined): void {
 		if (!item || item.kind !== "image") {
 			this.#previewImage = undefined;
@@ -193,9 +211,22 @@ export class AeryMediaStudioOverlay extends Container {
 		this.#previewPath = item.path;
 		this.#previewImage = undefined;
 		const ext = item.path.slice(item.path.lastIndexOf(".")).toLowerCase();
-		const mime = EXT_MIME[ext] ?? "image/png";
+		let mime = EXT_MIME[ext] ?? "image/png";
 		try {
-			const buf = fs.readFileSync(item.path);
+			let buf = fs.readFileSync(item.path);
+			// Kitty graphics protocol (f=100) only decodes PNG payloads.
+			// Transcode JPEG/WebP/GIF to PNG in-memory via ffmpeg so Kitty never shows broken boxes.
+			if (TERMINAL.imageProtocol === ImageProtocol.Kitty && mime !== "image/png") {
+				const converted = spawnSync(
+					"ffmpeg",
+					["-v", "error", "-i", item.path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+					{ maxBuffer: 20 * 1024 * 1024, timeout: 8_000 },
+				);
+				if (converted.status === 0 && converted.stdout && converted.stdout.length > 0) {
+					buf = Buffer.from(converted.stdout);
+					mime = "image/png";
+				}
+			}
 			const b64 = buf.toString("base64");
 			this.#previewImage = new Image(
 				b64,
@@ -205,13 +236,10 @@ export class AeryMediaStudioOverlay extends Container {
 				},
 				{
 					maxWidthCells: 60,
-					maxHeightCells: 20,
-					// Stable identity per file: a NEW preview renders placeholder cells
-					// that overwrite the previous grid (no ghost placement behind), and
-					// a regenerated file re-transmits under the same id — replace, not
-					// stack. Without this the kitty placement of the old image is never
-					// erased and peeks out around the new one.
-					imageKey: `studio:${item.path}`,
+					maxHeightCells: 18,
+					// Single stable id for the studio hero preview slot: switching
+					// gallery items replaces in-place instead of stacking ghost copies.
+					imageKey: "studio:hero-preview",
 				},
 			);
 			this.onRequestRender?.();
@@ -227,8 +255,8 @@ export class AeryMediaStudioOverlay extends Container {
 	 */
 	override render(width: number): string[] {
 		const termHeight = process.stdout.rows || 40;
-		const w = Math.max(70, width);
-		const innerW = w - 4;
+		const w = Math.max(40, width);
+		const innerW = Math.max(20, w - 4);
 		const snap = MediaStateManager.instance().getSnapshot();
 		const mode = this.#mediaPanel.getMode();
 		const gallery = snap.gallery;
@@ -240,110 +268,96 @@ export class AeryMediaStudioOverlay extends Container {
 		const imageTab = mode === "image" ? "[● Image]" : "(  Image )";
 		const videoTab = mode === "video" ? "[● Video]" : "(  Video )";
 		const modelText = "model: auto (best free)";
-		const settingsText =
-			mode === "image" ? `${imageTab}  ${videoTab}   ${modelText}` : `${imageTab}  ${videoTab}   ${modelText}`;
+		const settingsText = `${imageTab}  ${videoTab}   ${modelText}`;
 
-		viewport.push(
-			theme.fg(
-				"border",
-				`╭─ ${theme.bold(theme.fg("accent", "✦ Aery Media Studio"))} ${theme.fg("border", "─".repeat(Math.max(0, w - 28)))}╮`,
-			),
+		const titleStr = `╭─ ${theme.bold(theme.fg("accent", "✦ Aery Media Studio"))} `;
+		const titleFill = Math.max(0, w - visibleWidth(titleStr) - 1);
+		viewport.push(theme.fg("border", `${titleStr}${theme.fg("border", "─".repeat(titleFill))}╮`));
+
+		const headerContent = truncateToWidth(
+			`  ${theme.bold(theme.fg("accent", "✦ Generate"))}   ${settingsText}`,
+			w - 2,
 		);
-		const headerContent = `  ${theme.bold(theme.fg("accent", "✦ Generate"))}   ${settingsText}`;
-		const padHead = Math.max(0, w - 2 - headerContent.replace(/\u001b\[[0-9;]*m/g, "").length);
+		const padHead = Math.max(0, w - 2 - visibleWidth(headerContent));
 		viewport.push(theme.fg("border", "│") + headerContent + " ".repeat(padHead) + theme.fg("border", "│"));
 		viewport.push(theme.fg("border", `├${"─".repeat(w - 2)}┤`));
 
 		// 2. Hero Viewport (Large centerpiece taking primary visual weight)
 		if (this.#videoPlayer) {
+			const vidHead = ` ${theme.bold(theme.fg("accent", "🎬 Video Player"))}`;
 			viewport.push(
-				theme.fg(
-					"border",
-					`│ ${theme.bold(theme.fg("accent", "🎬 Video Player"))}${" ".repeat(Math.max(0, w - 18))}│`,
-				),
+				theme.fg("border", "│") +
+					vidHead +
+					" ".repeat(Math.max(0, w - 2 - visibleWidth(vidHead))) +
+					theme.fg("border", "│"),
 			);
 			const playerLines = this.#videoPlayer.render(innerW);
 			for (const l of playerLines) {
-				const cleanLen = visibleWidth(l);
+				// Emit image/Kitty APC lines unwrapped so cursor-up + graphics placement is never corrupted by box borders.
+				if (TERMINAL.isImageLine(l)) {
+					viewport.push(l);
+					continue;
+				}
+				const fitted = truncateToWidth(l, innerW);
+				const cleanLen = visibleWidth(fitted);
 				viewport.push(
-					theme.fg("border", "│ ") + l + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
+					theme.fg("border", "│ ") + fitted + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
 				);
 			}
 		} else if (this.#previewImage) {
+			const imgHead = ` ${theme.bold(theme.fg("accent", "🖼 Hero Preview"))}`;
 			viewport.push(
-				theme.fg(
-					"border",
-					`│ ${theme.bold(theme.fg("accent", "🖼 Hero Preview"))}${" ".repeat(Math.max(0, w - 18))}│`,
-				),
+				theme.fg("border", "│") +
+					imgHead +
+					" ".repeat(Math.max(0, w - 2 - visibleWidth(imgHead))) +
+					theme.fg("border", "│"),
 			);
 			const imgLines = this.#previewImage.render(innerW);
 			for (const l of imgLines) {
-				const cleanLen = visibleWidth(l);
+				if (TERMINAL.isImageLine(l)) {
+					viewport.push(l);
+					continue;
+				}
+				const fitted = truncateToWidth(l, innerW);
+				const cleanLen = visibleWidth(fitted);
 				viewport.push(
-					theme.fg("border", "│ ") + l + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
+					theme.fg("border", "│ ") + fitted + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
 				);
 			}
 		} else if (selected && selected.kind === "video") {
-			viewport.push(
-				theme.fg(
-					"border",
-					`│ ${theme.bold(theme.fg("accent", "🎬 Video Ready"))}${" ".repeat(Math.max(0, w - 17))}│`,
-				),
-			);
+			const boxRow = (content: string) => {
+				const fitted = truncateToWidth(content, w - 2);
+				return theme.fg("border", "│") + fitted + " ".repeat(Math.max(0, w - 2 - visibleWidth(fitted))) + theme.fg("border", "│");
+			};
+			viewport.push(boxRow(` ${theme.bold(theme.fg("accent", "🎬 Video Ready"))}`));
 			viewport.push(theme.fg("border", `│${" ".repeat(w - 2)}│`));
-			const playPrompt = `       ▶ Press [Enter] to play video in terminal player`;
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.bold(theme.fg("success", playPrompt)) +
-					" ".repeat(Math.max(0, w - 2 - playPrompt.length)) +
-					theme.fg("border", "│"),
-			);
+			viewport.push(boxRow(theme.bold(theme.fg("success", "       ▶ Press [Enter] to play video in terminal player"))));
 			viewport.push(theme.fg("border", `│${" ".repeat(w - 2)}│`));
 		} else {
 			// Sleek Hero Empty Canvas
-			viewport.push(
-				theme.fg(
-					"border",
-					`│ ${theme.bold(theme.fg("muted", "✦ Studio Canvas"))}${" ".repeat(Math.max(0, w - 19))}│`,
-				),
-			);
+			const boxRow = (content: string) => {
+				const fitted = truncateToWidth(content, w - 2);
+				return theme.fg("border", "│") + fitted + " ".repeat(Math.max(0, w - 2 - visibleWidth(fitted))) + theme.fg("border", "│");
+			};
+			viewport.push(boxRow(` ${theme.bold(theme.fg("muted", "✦ Studio Canvas"))}`));
 			viewport.push(theme.fg("border", `│${" ".repeat(w - 2)}│`));
-			const welcome1 = "                 ✦ AERY TERMINAL MEDIA STUDIO ✦";
-			const welcome2 = "      Next-generation AI image & video generation in your terminal";
-			const welcome3 = "        Type a prompt below and press [Enter] to generate media";
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.bold(theme.fg("accent", welcome1)) +
-					" ".repeat(Math.max(0, w - 2 - welcome1.length)) +
-					theme.fg("border", "│"),
-			);
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.fg("muted", welcome2) +
-					" ".repeat(Math.max(0, w - 2 - welcome2.length)) +
-					theme.fg("border", "│"),
-			);
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.fg("dim", welcome3) +
-					" ".repeat(Math.max(0, w - 2 - welcome3.length)) +
-					theme.fg("border", "│"),
-			);
+			viewport.push(boxRow(theme.bold(theme.fg("accent", "                 ✦ AERY TERMINAL MEDIA STUDIO ✦"))));
+			viewport.push(boxRow(theme.fg("muted", "      Next-generation AI image & video generation in your terminal")));
+			viewport.push(boxRow(theme.fg("dim", "        Type a prompt below and press [Enter] to generate media")));
 			viewport.push(theme.fg("border", `│${" ".repeat(w - 2)}│`));
 		}
+
+		const boxRow = (content: string) => {
+			const fitted = truncateToWidth(content, w - 2);
+			return theme.fg("border", "│") + fitted + " ".repeat(Math.max(0, w - 2 - visibleWidth(fitted))) + theme.fg("border", "│");
+		};
 
 		// Selected Media Metadata Pill (if gallery has items)
 		if (selected) {
 			viewport.push(theme.fg("border", `├${"─".repeat(w - 2)}┤`));
 			const icon = selected.kind === "image" ? "🖼" : "🎬";
 			const metaStr = ` ${icon} "${selected.prompt.slice(0, 42)}"  ·  ${selected.provider}/${selected.model}  [${snap.selectedIndex + 1}/${gallery.length}]`;
-			const metaCleanLen = metaStr.replace(/\u001b\[[0-9;]*m/g, "").length;
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.fg("accent", metaStr) +
-					" ".repeat(Math.max(0, w - 2 - metaCleanLen)) +
-					theme.fg("border", "│"),
-			);
+			viewport.push(boxRow(theme.fg("accent", metaStr)));
 		}
 
 		// 3. Queue / Activity Ticker (if jobs running or queued)
@@ -352,11 +366,8 @@ export class AeryMediaStudioOverlay extends Container {
 			viewport.push(theme.fg("border", `├${"─".repeat(w - 2)}┤`));
 			const qIcon =
 				activeJob.status === "running" ? theme.fg("warning", "⚡ Rendering") : theme.fg("muted", "⏳ Queued");
-			const qText = ` ${qIcon} "${activeJob.subject.slice(0, 36)}" — ${activeJob.note ?? activeJob.status}`;
-			const qCleanLen = qText.replace(/\u001b\[[0-9;]*m/g, "").length;
-			viewport.push(
-				theme.fg("border", "│") + qText + " ".repeat(Math.max(0, w - 2 - qCleanLen)) + theme.fg("border", "│"),
-			);
+			const qText = ` ${qIcon} "${activeJob.subject.slice(0, 36)}" - ${activeJob.note ?? activeJob.status}`;
+			viewport.push(boxRow(qText));
 		}
 
 		// 4. Model Picker Modal or Prompt Dock
@@ -364,34 +375,23 @@ export class AeryMediaStudioOverlay extends Container {
 			viewport.push(theme.fg("border", `├─ ${theme.bold("Pick Model")} ${"─".repeat(Math.max(0, w - 16))}┤`));
 			const promptLines = this.#mediaPanel.render(innerW);
 			for (const pl of promptLines) {
-				const cleanLen = pl.replace(/\u001b\[[0-9;]*m/g, "").length;
+				const fitted = truncateToWidth(pl, innerW);
+				const cleanLen = visibleWidth(fitted);
 				viewport.push(
-					theme.fg("border", "│ ") + pl + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
+					theme.fg("border", "│ ") + fitted + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
 				);
 			}
 		} else {
 			viewport.push(theme.fg("border", `├─ ${theme.bold("Prompt")} ${"─".repeat(Math.max(0, w - 12))}┤`));
 			const promptVal = `  prompt > ${this.#mediaPanel.getPrompt()}▊`;
-			const pCleanLen = promptVal.length;
-			viewport.push(
-				theme.fg("border", "│") +
-					theme.bold(promptVal) +
-					" ".repeat(Math.max(0, w - 2 - pCleanLen)) +
-					theme.fg("border", "│"),
-			);
+			viewport.push(boxRow(theme.bold(promptVal)));
 		}
 
 		// 5. Dock Controls / Keybinding Bar
 		viewport.push(theme.fg("border", `├${"─".repeat(w - 2)}┤`));
 		const helpBar =
 			"  [tab] mode · [alt+a] aspect · [alt+d] length · [alt+m] model · [←/→] gallery · [enter] render · [esc] close";
-		const hCleanLen = helpBar.length;
-		viewport.push(
-			theme.fg("border", "│") +
-				theme.fg("muted", helpBar) +
-				" ".repeat(Math.max(0, w - 2 - hCleanLen)) +
-				theme.fg("border", "│"),
-		);
+		viewport.push(boxRow(theme.fg("muted", helpBar)));
 		viewport.push(theme.fg("border", `╰${"─".repeat(w - 2)}╯`));
 
 		// Fill/Pad to exactly termHeight so overlay takes full window
