@@ -228,6 +228,8 @@ export class AeryMediaStudioOverlay extends Container {
 				}
 			}
 			const b64 = buf.toString("base64");
+			const termHeight = process.stdout.rows || 40;
+			const maxPreviewRows = Math.max(6, Math.min(18, termHeight - 15));
 			this.#previewImage = new Image(
 				b64,
 				mime,
@@ -236,7 +238,7 @@ export class AeryMediaStudioOverlay extends Container {
 				},
 				{
 					maxWidthCells: 60,
-					maxHeightCells: 18,
+					maxHeightCells: maxPreviewRows,
 					// Single stable id for the studio hero preview slot: switching
 					// gallery items replaces in-place instead of stacking ghost copies.
 					imageKey: "studio:hero-preview",

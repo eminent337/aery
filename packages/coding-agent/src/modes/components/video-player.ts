@@ -264,6 +264,7 @@ export class VideoPlayer implements Component {
 		if (!this.#frames || this.#closed) return;
 		const frameIdx = this.#frameIndex;
 		const framePath = this.#frames.paths[frameIdx];
+		const maxPlayerRows = Math.max(6, Math.min(18, (process.stdout.rows || 40) - 16));
 		if (this.#frameData[frameIdx]) {
 			this.#currentImage = new Image(
 				this.#frameData[frameIdx],
@@ -272,7 +273,7 @@ export class VideoPlayer implements Component {
 				{
 					filename: path.basename(this.videoPath),
 					maxWidthCells: 60,
-					maxHeightCells: 18,
+					maxHeightCells: maxPlayerRows,
 					// Single stable id per video player: every frame REPLACES the
 					// previous frame in-place instead of stacking 240 Kitty placements.
 					imageKey: `vplayer:${this.videoPath}`,
@@ -293,7 +294,7 @@ export class VideoPlayer implements Component {
 					{
 						filename: path.basename(this.videoPath),
 						maxWidthCells: 60,
-						maxHeightCells: 18,
+						maxHeightCells: maxPlayerRows,
 						imageKey: `vplayer:${this.videoPath}`,
 					},
 				);
