@@ -23,8 +23,12 @@ import {
 	readWhatsAppMessages,
 	resolveWhatsAppChatTarget,
 	revokeReadableWhatsAppChat,
+	runWhatsAppPromptSubprocess,
 	sendWhatsAppFile,
 	sendWhatsAppMessage,
+	setWhatsAppAutoListen,
+	startLiveWhatsAppListener,
+	stopLiveWhatsAppListener,
 } from "../connectors/whatsapp";
 import {
 	getWhatsAppWebProfileDir,
@@ -42,6 +46,8 @@ import { wrapUntrustedData } from "./untrusted-envelope";
 const whatsappSchema = z.object({
 	action: z.enum([
 		"status",
+		"start_listener",
+		"stop_listener",
 		"connect_web",
 		"list_chats",
 		"read_messages",
@@ -120,6 +126,27 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 
 		if (!status.linked && !webLinked) {
 			throw new ToolError("WhatsApp is not linked. Pair via /settings -> Connect -> WhatsApp first.");
+		}
+
+		if (params.action === "start_listener") {
+			const res = await startLiveWhatsAppListener({
+				authDir: this.#authDir,
+				onPrompt: text => runWhatsAppPromptSubprocess(text),
+			});
+			setWhatsAppAutoListen(this.#authDir, true);
+			return toolResult<Record<string, unknown>>({ listening: true, selfJid: res.selfJid })
+				.text(
+					`Live WhatsApp listener started (${res.selfJid ?? "self"}). Send a message in "Message Yourself" on WhatsApp to prompt Aery (auto-starts on future launches too).`,
+				)
+				.done();
+		}
+
+		if (params.action === "stop_listener") {
+			await stopLiveWhatsAppListener();
+			setWhatsAppAutoListen(this.#authDir, false);
+			return toolResult<Record<string, unknown>>({ listening: false })
+				.text("Live WhatsApp listener stopped and auto-start disabled.")
+				.done();
 		}
 
 		if (params.action === "list_chats") {

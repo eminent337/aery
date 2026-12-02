@@ -36,6 +36,7 @@ import {
 	APP_NAME,
 	adjustHsv,
 	formatNumber,
+	getAgentDir,
 	getProjectDir,
 	hsvToRgb,
 	isEnoent,
@@ -48,6 +49,7 @@ import chalk from "chalk";
 import type { ScheduledItem } from "../ambient/scheduler";
 import { reset as resetCapabilities } from "../capability";
 import { checkBackgroundUpdate } from "../cli/update-cli";
+import { maybeAutoStartWhatsAppListener } from "../connectors/whatsapp";
 import { KeybindingsManager } from "../config/keybindings";
 import { MODEL_ROLES, type ModelRole } from "../config/model-registry";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
@@ -670,6 +672,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Eagerly initialize StudioStateManager so IRC bus traffic is captured immediately
 		StudioStateManager.instance();
+
+		// Resume WhatsApp live listener automatically if the user enabled it previously
+		maybeAutoStartWhatsAppListener(path.join(getAgentDir(), "whatsapp-auth"));
 
 		// Guard TTY against rogue background console.log/warn/error calls while TUI owns the screen
 		this.#captureTuiConsole();

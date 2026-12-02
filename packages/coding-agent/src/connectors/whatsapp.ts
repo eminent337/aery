@@ -805,6 +805,55 @@ export function getSelfWhatsAppJid(authDir: string): string | null {
 let activeLiveWhatsAppAdapter: BaileysWhatsAppAdapter | null = null;
 let activeLiveWhatsAppRunning = false;
 
+const WHATSAPP_AUTO_LISTEN_MARKER = ".auto-listen";
+
+export function isWhatsAppAutoListenEnabled(authDir: string): boolean {
+	return fs.existsSync(path.join(authDir, WHATSAPP_AUTO_LISTEN_MARKER));
+}
+
+export function setWhatsAppAutoListen(authDir: string, enabled: boolean): void {
+	const marker = path.join(authDir, WHATSAPP_AUTO_LISTEN_MARKER);
+	try {
+		if (enabled) {
+			fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+			fs.writeFileSync(marker, new Date().toISOString(), { mode: 0o600 });
+		} else {
+			fs.rmSync(marker, { force: true });
+		}
+	} catch {
+		// Best-effort persistence
+	}
+}
+
+/** Execute a headless `aery -p` turn for an incoming WhatsApp prompt. */
+export async function runWhatsAppPromptSubprocess(text: string): Promise<string> {
+	const cliEntry = process.argv[1];
+	const cmd = cliEntry ? [process.execPath, cliEntry, "-p", text, "--no-session"] : ["aery", "-p", text, "--no-session"];
+	const proc = Bun.spawn(cmd, {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	await proc.exited;
+	return out.trim() || err.trim() || "Done.";
+}
+
+/**
+ * Non-blocking auto-start for the live WhatsApp listener on Aery startup when
+ * WhatsApp is linked and auto-listen was enabled.
+ */
+export function maybeAutoStartWhatsAppListener(authDir: string): void {
+	if (activeLiveWhatsAppRunning || !getWhatsAppAuthStatus(authDir).linked || !isWhatsAppAutoListenEnabled(authDir)) {
+		return;
+	}
+	void startLiveWhatsAppListener({
+		authDir,
+		onPrompt: text => runWhatsAppPromptSubprocess(text),
+	}).catch(() => {
+		// Keep startup silent if WhatsApp is offline or session expired.
+	});
+}
+
 export function isLiveWhatsAppListenerRunning(): boolean {
 	return activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter !== null;
 }

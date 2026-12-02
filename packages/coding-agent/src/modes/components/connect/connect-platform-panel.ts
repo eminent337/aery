@@ -12,6 +12,8 @@ import {
 	clearWhatsAppAuth,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
+	runWhatsAppPromptSubprocess,
+	setWhatsAppAutoListen,
 	startLiveWhatsAppListener,
 	startWhatsAppQrPairingSession,
 	stopLiveWhatsAppListener,
@@ -581,19 +583,9 @@ export class ConnectPlatformPanel extends Container {
 				try {
 					const { selfJid } = await startLiveWhatsAppListener({
 						authDir: waDir,
-						onPrompt: async text => {
-							const proc = Bun.spawn(["aery", "-p", text, "--no-session"], {
-								stdout: "pipe",
-								stderr: "pipe",
-							});
-							const [out, err] = await Promise.all([
-								new Response(proc.stdout).text(),
-								new Response(proc.stderr).text(),
-							]);
-							await proc.exited;
-							return out.trim() || err.trim() || "Done.";
-						},
+						onPrompt: text => runWhatsAppPromptSubprocess(text),
 					});
+					setWhatsAppAutoListen(waDir, true);
 					this.#statusText = new Text(
 						theme.fg("success", `  ✓ Live listener active for ${selfJid ?? "your account"}. Message Yourself on WhatsApp to chat with Aery!`),
 						0,
@@ -612,6 +604,7 @@ export class ConnectPlatformPanel extends Container {
 			}
 			if (item.value === "wa-stop-listener") {
 				await stopLiveWhatsAppListener();
+				setWhatsAppAutoListen(waDir, false);
 				this.#statusText = new Text(theme.fg("success", "  ✓ Live WhatsApp listener stopped."), 0, 0);
 				this.#buildMenu();
 				this.onRequestRender?.();
@@ -619,6 +612,7 @@ export class ConnectPlatformPanel extends Container {
 			}
 			if (item.value === "wa-disconnect") {
 				await stopLiveWhatsAppListener();
+				setWhatsAppAutoListen(waDir, false);
 				clearWhatsAppAuth(waDir);
 				this.#statusText = new Text(theme.fg("success", "  ✓ WhatsApp unlinked."), 0, 0);
 				this.#buildMenu();
