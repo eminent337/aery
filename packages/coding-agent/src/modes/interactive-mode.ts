@@ -671,6 +671,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Eagerly initialize StudioStateManager so IRC bus traffic is captured immediately
 		StudioStateManager.instance();
 
+		// Guard TTY against rogue background console.log/warn/error calls while TUI owns the screen
+		this.#captureTuiConsole();
+
 		// Start the UI
 		this.ui.start();
 		pushTerminalTitle();
@@ -2506,8 +2509,44 @@ export class InteractiveMode implements InteractiveModeContext {
 		setAutoQaConsentHandler(null, null);
 		if (this.isInitialized) {
 			this.ui.stop();
+			this.#releaseTuiConsole();
 			this.isInitialized = false;
 		}
+	}
+
+	#restoreConsole: (() => void) | null = null;
+
+	#captureTuiConsole(): void {
+		if (this.#restoreConsole) return;
+		const origLog = console.log;
+		const origInfo = console.info;
+		const origWarn = console.warn;
+		const origError = console.error;
+		const swallow =
+			(level: "debug" | "warn" | "error") =>
+			(...args: unknown[]): void => {
+				const text = args
+					.map(a => (typeof a === "string" ? a : a instanceof Error ? a.message : String(a)))
+					.join(" ");
+				if (level === "error") logger.error("tui-console", { text });
+				else if (level === "warn") logger.warn("tui-console", { text });
+				else logger.debug("tui-console", { text });
+			};
+		console.log = swallow("debug");
+		console.info = swallow("debug");
+		console.warn = swallow("warn");
+		console.error = swallow("error");
+		this.#restoreConsole = () => {
+			console.log = origLog;
+			console.info = origInfo;
+			console.warn = origWarn;
+			console.error = origError;
+			this.#restoreConsole = null;
+		};
+	}
+
+	#releaseTuiConsole(): void {
+		this.#restoreConsole?.();
 	}
 
 	async shutdown(): Promise<void> {

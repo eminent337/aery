@@ -219,6 +219,64 @@ export interface OverlayHandle {
 }
 
 /**
+ * Matches CSI cursor-movement, erase, and scroll sequences that would hijack
+ * the terminal cursor position and fold up / corrupt the differential TUI if
+ * emitted inside a component's rendered line. Preserves SGR (`m`), OSC (`]`),
+ * APC (`_`), and DCS (`P`) sequences.
+ */
+const DANGEROUS_CSI_RE = /\x1b\[[0-9;?]*[ABCDEFGHJKSTf]/g;
+
+/**
+ * Sanitize component-rendered lines so `lines.length` always equals the exact
+ * physical row count written to the terminal:
+ * - Splits embedded `\r\n` / `\n` into separate rows (prevents cursor-up drift)
+ * - Strips stray `\r`, `\v`, `\f` and cursor-hijacking CSI escapes
+ * - Leaves Kitty/Sixel image lines untouched
+ */
+export function sanitizeRenderedLines(lines: string[]): string[] {
+	let needsCopy = false;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (typeof line !== "string") {
+			needsCopy = true;
+			break;
+		}
+		if (TERMINAL.isImageLine(line)) continue;
+		if (
+			line.includes("\n") ||
+			line.includes("\r") ||
+			line.includes("\v") ||
+			line.includes("\f") ||
+			DANGEROUS_CSI_RE.test(line)
+		) {
+			DANGEROUS_CSI_RE.lastIndex = 0;
+			needsCopy = true;
+			break;
+		}
+	}
+	if (!needsCopy) return lines;
+
+	const out: string[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		const raw = lines[i];
+		if (typeof raw !== "string") {
+			out.push("");
+			continue;
+		}
+		if (TERMINAL.isImageLine(raw)) {
+			out.push(raw);
+			continue;
+		}
+		const parts = raw.split(/\r\n|\n/);
+		for (let j = 0; j < parts.length; j++) {
+			const cleaned = parts[j]!.replace(/[\r\v\f]/g, "").replace(DANGEROUS_CSI_RE, "");
+			out.push(cleaned);
+		}
+	}
+	return out;
+}
+
+/**
  * Container - a component that contains other components
  */
 export class Container implements Component {
@@ -249,7 +307,14 @@ export class Container implements Component {
 		width = Math.max(1, width);
 		const lines: string[] = [];
 		for (const child of this.children) {
-			const childLines = child.render(width);
+			let childLines: string[];
+			try {
+				childLines = child.render(width);
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				childLines = [`[TUI render error: ${msg.slice(0, Math.max(10, width - 22))}]`];
+			}
+			if (!Array.isArray(childLines)) continue;
 			for (let i = 0; i < childLines.length; i++) {
 				lines.push(childLines[i]);
 			}
@@ -805,6 +870,13 @@ export class TUI extends Container {
 			return;
 		}
 
+		// Global screen repair redraw (Shift+Ctrl+R) - recovers cleanly from any external TTY noise
+		if (matchesKey(data, "shift+ctrl+r")) {
+			this.invalidate();
+			this.requestRender(true, { allowUnknownViewportMutation: true });
+			return;
+		}
+
 		// If focused component is an overlay, verify it's still visible
 		// (visibility can change due to terminal resize or visible() callback)
 		const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
@@ -1179,14 +1251,14 @@ export class TUI extends Container {
 	 */
 	#doRender(): void {
 		if (this.#stopped) return;
-		const width = this.terminal.columns;
-		const height = this.terminal.rows;
+		const width = Math.max(1, this.terminal.columns || 80);
+		const height = Math.max(1, this.terminal.rows || 24);
 
 		// 1. Compose the frame.
-		let baseLines = this.render(width);
+		let baseLines = sanitizeRenderedLines(this.render(width));
 		let lines = baseLines;
 		if (this.overlayStack.length > 0) {
-			lines = this.#compositeOverlays(baseLines, width, height);
+			lines = sanitizeRenderedLines(this.#compositeOverlays(baseLines, width, height));
 		}
 		const cursorPos = this.#extractCursorPosition(lines, height);
 		lines = this.#fitLinesToWidth(this.#applyLineResets(lines), width);
