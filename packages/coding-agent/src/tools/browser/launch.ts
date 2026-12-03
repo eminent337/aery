@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $which, getPuppeteerDir, logger } from "@aryee337/aery-utils";
+import { $which, getAgentDir, getPuppeteerDir, logger } from "@aryee337/aery-utils";
 import * as browsers from "@puppeteer/browsers";
 import type { Browser, CDPSession, Page, default as Puppeteer, Target } from "puppeteer-core";
 import { PUPPETEER_REVISIONS } from "puppeteer-core/internal/revisions.js";
@@ -227,9 +227,37 @@ function resolveSystemChromium(): string | undefined {
 	return undefined;
 }
 
+export function getBrowserProfileDir(): string {
+	return path.join(getAgentDir(), "browser-profile");
+}
+
+function isProfileLocked(profileDir: string): boolean {
+	const lockPath = path.join(profileDir, "SingletonLock");
+	try {
+		const target = fs.readlinkSync(lockPath);
+		const pidStr = target.split("-").pop();
+		const pid = pidStr ? Number(pidStr) : NaN;
+		if (Number.isInteger(pid) && pid > 0) {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				// Stale lock from dead process — clean up
+				fs.rmSync(lockPath, { force: true });
+				return false;
+			}
+		}
+	} catch {
+		// No SingletonLock or unreadable
+	}
+	return false;
+}
+
 export interface LaunchHeadlessOptions {
 	headless: boolean;
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
+	/** Override persistent profile dir, or pass `null` for an ephemeral session. */
+	userDataDir?: string | null;
 }
 
 export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promise<Browser> {
@@ -260,8 +288,17 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	if (ignoreCert === "true" || ignoreCert === "1" || ignoreCert === "yes" || ignoreCert === "on") {
 		launchArgs.push("--ignore-certificate-errors");
 	}
+	let userDataDir: string | undefined;
+	if (opts.userDataDir !== null && process.env.AERY_BROWSER_EPHEMERAL !== "1") {
+		const candidateDir = opts.userDataDir ?? getBrowserProfileDir();
+		fs.mkdirSync(candidateDir, { recursive: true, mode: 0o700 });
+		if (!isProfileLocked(candidateDir)) {
+			userDataDir = candidateDir;
+		}
+	}
 	return await puppeteer.launch({
 		headless: opts.headless,
+		...(userDataDir ? { userDataDir } : {}),
 		defaultViewport: opts.headless ? initialViewport : null,
 		executablePath: await ensureChromiumExecutable(),
 		args: launchArgs,

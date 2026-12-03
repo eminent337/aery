@@ -148,7 +148,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly description =
 		"Zero-LLM encrypted Vault for website logins, API keys, tokens, and secrets. " +
 		"Use `request_secret` to pop up a masked terminal prompt where the user pastes an API key/token without exposing it to the AI, then `run_with_secrets` to execute commands with those secrets injected as env vars and auto-redacted from output. " +
-		"Use `request_login` for website login forms (paired with browser `vault_fill`), and `list`/`status` to inspect metadata.";
+		"Use `request_login` for username/password login forms (paired with browser `vault_fill`), `browser(action='human_login')` for 'Continue with Google' / Gmail SSO / OAuth sites, and `list`/`status` to inspect metadata.";
 	readonly parameters = VaultParamsSchema;
 
 	readonly #dbPath: string;

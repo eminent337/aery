@@ -9,6 +9,7 @@ import { executeVaultBrowserSignIn } from "../security/vault-browser";
 import { enforceInlineByteCap } from "../session/streaming-output";
 import { truncateForPrompt } from "./approval";
 import { acquireBrowser, type BrowserHandle, type BrowserKind, type BrowserKindTag } from "./browser/registry";
+import { getBrowserProfileDir, launchHeadlessBrowser } from "./browser/launch";
 import type { Observation, ScreenshotResult } from "./browser/tab-protocol";
 import { acquireTab, dropHeadlessTabs, getTab, releaseAllTabs, releaseTab, runInTab } from "./browser/tab-supervisor";
 import {
@@ -36,7 +37,7 @@ const appSchema = z.object({
 });
 
 const browserSchema = z.object({
-	action: z.enum(["open", "close", "run", "vault_fill"] as const).describe("operation"),
+	action: z.enum(["open", "close", "run", "vault_fill", "human_login"] as const).describe("operation"),
 	name: z.string().describe("tab id (default 'main')").optional(),
 	url: z.string().describe("url to open").optional(),
 	app: appSchema.optional(),
@@ -140,7 +141,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		_toolCallId: string,
 		params: BrowserParams,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<BrowserToolDetails>,
+		onUpdate?: AgentToolUpdateCallback<BrowserToolDetails>,
 		_ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BrowserToolDetails>> {
 		try {
@@ -162,6 +163,9 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					break;
 				case "vault_fill":
 					result = await this.#vaultFill(name, params, details, timeoutMs, signal);
+					break;
+				case "human_login":
+					result = await this.#humanLogin(name, params, details, onUpdate, signal);
 					break;
 				default:
 					throw new ToolError(`Unsupported action: ${(params as BrowserParams).action}`);
@@ -432,6 +436,79 @@ return await page.evaluate((cfg) => {
 		} finally {
 			vault.close();
 		}
+	}
+
+	/**
+	 * Open a visible Chromium window backed by Aery's persistent browser profile
+	 * so the user can sign in via Google SSO ("Continue with Google"), OAuth,
+	 * passkeys, or 2FA without sharing their Google password with Aery.
+	 */
+	async #humanLogin(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		onUpdate?: AgentToolUpdateCallback<BrowserToolDetails>,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const existingTab = getTab(name);
+		const targetUrl = params.url?.trim() || existingTab?.info.url;
+		if (!targetUrl) {
+			throw new ToolError("Missing required parameter 'url' (or open a tab first) for action 'human_login'.");
+		}
+		await assertPublicUrl(targetUrl);
+
+		// Release headless tabs first so the persistent profile SingletonLock is free.
+		await dropHeadlessTabs();
+		const profileDir = getBrowserProfileDir();
+		const waitMs = Math.min(Math.max((params.timeout ?? 180) * 1000, 15_000), 300_000);
+
+		const browser = await launchHeadlessBrowser({
+			headless: false,
+			userDataDir: profileDir,
+			viewport: params.viewport ? { ...params.viewport, deviceScaleFactor: params.viewport.scale ?? 1 } : undefined,
+		});
+		let lastUrl = targetUrl;
+		try {
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+			onUpdate?.({
+				content: [
+					{
+						type: "text",
+						text: `🌐 Opened visible browser for Google/SSO sign-in: ${targetUrl}\nComplete sign-in (e.g. "Continue with Google" / 2FA), then close the browser window when done.`,
+					},
+				],
+				details: { ...details, url: targetUrl, browser: "headless" },
+			});
+
+			const deadline = Date.now() + waitMs;
+			while (Date.now() < deadline) {
+				if (signal?.aborted) {
+					throw new ToolAbortError();
+				}
+				if (!browser.connected) break;
+				try {
+					const current = page.url();
+					if (current && current !== "about:blank") lastUrl = current;
+				} catch {
+					// Page may have navigated or closed
+				}
+				await new Promise(r => setTimeout(r, 750));
+			}
+		} finally {
+			if (browser.connected) {
+				await browser.close().catch(() => {});
+			}
+		}
+
+		details.url = lastUrl;
+		details.browser = "headless";
+		return toolResult(details)
+			.text(
+				`Completed interactive Google/SSO login (last URL: ${lastUrl}). Session cookies are saved in Aery's persistent browser profile; call browser(action="open", url="${lastUrl}") to continue.`,
+			)
+			.done();
 	}
 }
 
