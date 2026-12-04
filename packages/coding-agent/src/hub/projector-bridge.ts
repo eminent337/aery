@@ -1,0 +1,405 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import type { CDPSession, Page } from "puppeteer-core";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_ACTIVITY_ITEMS = 200;
+const MAX_DIFF_BYTES = 64 * 1024;
+const FILE_MUTATING_TOOLS = new Set(["edit", "write", "bash", "notebook_edit"]);
+
+export interface ProjectorPageSummary {
+	id: string;
+	label: string;
+	url: string;
+	title: string;
+}
+
+export interface ProjectorActivityItem {
+	id: string;
+	kind: "agent" | "tool" | "message";
+	title: string;
+	detail?: string;
+	status: "running" | "done" | "error";
+	timestamp: number;
+}
+
+export interface ProjectorFileChange {
+	path: string;
+	status: string;
+	diff: string;
+}
+
+export type ProjectorInputEvent =
+	| { kind: "click"; x: number; y: number }
+	| { kind: "move"; x: number; y: number }
+	| { kind: "wheel"; deltaX: number; deltaY: number }
+	| { kind: "key"; key?: string; text?: string };
+
+export type ProjectorListener = (type: string, payload: unknown) => void;
+
+interface RegisteredPage {
+	id: string;
+	label: string;
+	page: Page;
+	title: string;
+}
+
+function sanitizeArgs(toolName: string, args: unknown): string | undefined {
+	if (!args || typeof args !== "object") return undefined;
+	if (toolName === "vault") {
+		const record = args as Record<string, unknown>;
+		return JSON.stringify({
+			action: record.action,
+			origin: record.origin,
+			label: record.label,
+			env_var: record.env_var,
+		});
+	}
+	try {
+		const raw = JSON.stringify(args);
+		return raw.length > 240 ? `${raw.slice(0, 240)}...` : raw;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Non-intrusive bridge between Aery's headless browser pages, AgentSession events,
+ * workspace git diffs, and /projector WebSocket viewers.
+ */
+export class ProjectorBridge {
+	static #instance: ProjectorBridge | undefined;
+
+	static getInstance(): ProjectorBridge {
+		if (!ProjectorBridge.#instance) {
+			ProjectorBridge.#instance = new ProjectorBridge();
+		}
+		return ProjectorBridge.#instance;
+	}
+
+	static resetForTest(): void {
+		void ProjectorBridge.#instance?.#stopScreencast();
+		ProjectorBridge.#instance?.#sessionUnsubscribe?.();
+		ProjectorBridge.#instance = undefined;
+	}
+
+	#pages = new Map<string, RegisteredPage>();
+	#viewers = new Set<string>();
+	#listeners = new Set<ProjectorListener>();
+	#selectedPageId: string | undefined;
+	#controlEnabled = false;
+	#activeCdp: CDPSession | undefined;
+	#activeCdpPageId: string | undefined;
+	#activeFrameHandler: ((payload: { data: string; sessionId: number }) => void) | undefined;
+	#lastFrameByPage = new Map<string, { pageId: string; url: string; title: string; data: string; timestamp: number }>();
+	#activity: ProjectorActivityItem[] = [];
+	#changes: ProjectorFileChange[] = [];
+	#cwd = process.cwd();
+	#sessionUnsubscribe: (() => void) | undefined;
+	#boundSession: unknown;
+
+	setCwd(cwd: string): void {
+		this.#cwd = cwd;
+	}
+
+	subscribe(listener: ProjectorListener): () => void {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
+	}
+
+	#emit(type: string, payload: unknown): void {
+		for (const listener of this.#listeners) {
+			try {
+				listener(type, payload);
+			} catch {}
+		}
+	}
+
+	registerPage(id: string, label: string, page: Page): void {
+		const entry: RegisteredPage = { id, label, page, title: label };
+		this.#pages.set(id, entry);
+		if (!this.#selectedPageId) {
+			this.#selectedPageId = id;
+		}
+		try {
+			page.on("close", () => {
+				this.unregisterPage(id);
+			});
+		} catch {}
+		void page
+			.title()
+			.then(title => {
+				if (title && this.#pages.get(id) === entry) {
+					entry.title = title;
+					this.#emit("projector_pages", this.getPagesState());
+				}
+			})
+			.catch(() => {});
+		this.#emit("projector_pages", this.getPagesState());
+		if (this.#viewers.size > 0 && this.#selectedPageId === id) {
+			void this.#ensureScreencast();
+		}
+	}
+
+	unregisterPage(id: string): void {
+		if (!this.#pages.delete(id)) return;
+		this.#lastFrameByPage.delete(id);
+		if (this.#activeCdpPageId === id) {
+			void this.#stopScreencast();
+		}
+		if (this.#selectedPageId === id) {
+			this.#selectedPageId = this.#pages.keys().next().value;
+		}
+		this.#emit("projector_pages", this.getPagesState());
+		if (this.#viewers.size > 0 && this.#selectedPageId) {
+			void this.#ensureScreencast();
+		}
+	}
+
+	listPages(): ProjectorPageSummary[] {
+		return Array.from(this.#pages.values()).map(entry => {
+			let url = "";
+			try {
+				url = entry.page.url();
+			} catch {}
+			return {
+				id: entry.id,
+				label: entry.label,
+				url,
+				title: entry.title,
+			};
+		});
+	}
+
+	getPagesState(): { pages: ProjectorPageSummary[]; selectedPageId: string | null; controlEnabled: boolean } {
+		return {
+			pages: this.listPages(),
+			selectedPageId: this.#selectedPageId ?? null,
+			controlEnabled: this.#controlEnabled,
+		};
+	}
+
+	getActivity(): ProjectorActivityItem[] {
+		return [...this.#activity];
+	}
+
+	getChanges(): ProjectorFileChange[] {
+		return [...this.#changes];
+	}
+
+	getViewerCount(): number {
+		return this.#viewers.size;
+	}
+
+	async addViewer(viewerId: string): Promise<void> {
+		const hadViewers = this.#viewers.size > 0;
+		this.#viewers.add(viewerId);
+		if (!hadViewers) {
+			await this.#ensureScreencast();
+		}
+	}
+
+	async removeViewer(viewerId: string): Promise<void> {
+		this.#viewers.delete(viewerId);
+		if (this.#viewers.size === 0) {
+			this.#controlEnabled = false;
+			await this.#stopScreencast();
+		}
+	}
+
+	async selectPage(pageId: string): Promise<void> {
+		if (!this.#pages.has(pageId)) return;
+		this.#selectedPageId = pageId;
+		this.#emit("projector_pages", this.getPagesState());
+		if (this.#viewers.size > 0) {
+			await this.#ensureScreencast();
+		}
+	}
+
+	setControlMode(enabled: boolean): void {
+		this.#controlEnabled = Boolean(enabled);
+		this.#emit("projector_pages", this.getPagesState());
+	}
+
+	async dispatchInput(event: ProjectorInputEvent): Promise<void> {
+		if (!this.#controlEnabled || !this.#selectedPageId) return;
+		const target = this.#pages.get(this.#selectedPageId);
+		if (!target) return;
+		try {
+			if (event.kind === "click") {
+				await target.page.mouse.click(event.x, event.y);
+			} else if (event.kind === "move") {
+				await target.page.mouse.move(event.x, event.y);
+			} else if (event.kind === "wheel") {
+				await target.page.mouse.wheel({ deltaX: event.deltaX, deltaY: event.deltaY });
+			} else if (event.kind === "key") {
+				if (event.text) {
+					await target.page.keyboard.type(event.text);
+				} else if (event.key) {
+					await target.page.keyboard.press(event.key as any);
+				}
+			}
+		} catch {}
+	}
+
+	bindSession(session: { subscribe?: (cb: (event: any) => void) => () => void } | undefined): void {
+		if (!session?.subscribe || this.#boundSession === session) return;
+		this.#sessionUnsubscribe?.();
+		this.#boundSession = session;
+		this.#sessionUnsubscribe = session.subscribe(event => {
+			this.#handleSessionEvent(event);
+		});
+	}
+
+	#pushActivity(item: ProjectorActivityItem): void {
+		this.#activity.push(item);
+		if (this.#activity.length > MAX_ACTIVITY_ITEMS) {
+			this.#activity.splice(0, this.#activity.length - MAX_ACTIVITY_ITEMS);
+		}
+		this.#emit("projector_activity", { item, items: this.#activity });
+	}
+
+	#handleSessionEvent(event: any): void {
+		if (!event || typeof event !== "object") return;
+		const now = Date.now();
+		if (event.type === "agent_start") {
+			this.#pushActivity({ id: `agent-${now}`, kind: "agent", title: "Agent turn started", status: "running", timestamp: now });
+		} else if (event.type === "agent_end") {
+			this.#pushActivity({ id: `agent-${now}`, kind: "agent", title: "Agent turn finished", status: "done", timestamp: now });
+			void this.refreshChanges();
+		} else if (event.type === "tool_execution_start") {
+			const toolName = String(event.toolName ?? "tool");
+			this.#pushActivity({
+				id: String(event.toolCallId ?? `tool-${now}`),
+				kind: "tool",
+				title: `Running ${toolName}`,
+				detail: sanitizeArgs(toolName, event.args),
+				status: "running",
+				timestamp: now,
+			});
+		} else if (event.type === "tool_execution_end") {
+			const toolName = String(event.toolName ?? "tool");
+			const isError = Boolean(event.isError);
+			this.#pushActivity({
+				id: `${String(event.toolCallId ?? now)}-end`,
+				kind: "tool",
+				title: `${toolName} ${isError ? "failed" : "completed"}`,
+				status: isError ? "error" : "done",
+				timestamp: now,
+			});
+			if (FILE_MUTATING_TOOLS.has(toolName)) {
+				void this.refreshChanges();
+			}
+		}
+	}
+
+	async refreshChanges(): Promise<ProjectorFileChange[]> {
+		try {
+			const { stdout } = await execFileAsync("git", ["status", "--short"], { cwd: this.#cwd, timeout: 4_000 });
+			const lines = stdout
+				.split("\n")
+				.map(l => l.trimEnd())
+				.filter(Boolean)
+				.slice(0, 40);
+			const next: ProjectorFileChange[] = [];
+			for (const line of lines) {
+				const status = line.slice(0, 2).trim() || "M";
+				const filePath = line.slice(3).trim();
+				if (!filePath) continue;
+				let diff = "";
+				try {
+					const diffRes = await execFileAsync("git", ["diff", "--", filePath], {
+						cwd: this.#cwd,
+						timeout: 4_000,
+						maxBuffer: MAX_DIFF_BYTES * 2,
+					});
+					diff = diffRes.stdout || "";
+					if (!diff && status === "??") {
+						diff = `[untracked file: ${filePath}]`;
+					}
+					if (diff.length > MAX_DIFF_BYTES) {
+						diff = `${diff.slice(0, MAX_DIFF_BYTES)}\n... [truncated]`;
+					}
+				} catch {}
+				next.push({ path: filePath, status, diff });
+			}
+			this.#changes = next;
+			this.#emit("projector_changes", { files: next, cwd: this.#cwd });
+			return next;
+		} catch {
+			return this.#changes;
+		}
+	}
+
+	getLastFrame(pageId?: string): { pageId: string; url: string; title: string; data: string; timestamp: number } | undefined {
+		const targetId = pageId ?? this.#selectedPageId;
+		return targetId ? this.#lastFrameByPage.get(targetId) : undefined;
+	}
+
+	async #ensureScreencast(): Promise<void> {
+		if (this.#viewers.size === 0 || !this.#selectedPageId) return;
+		if (this.#activeCdp && this.#activeCdpPageId === this.#selectedPageId) return;
+		await this.#stopScreencast();
+
+		const targetId = this.#selectedPageId;
+		const entry = this.#pages.get(targetId);
+		if (!entry) return;
+		try {
+			if (entry.page.isClosed()) {
+				this.unregisterPage(targetId);
+				return;
+			}
+			const cdp = await entry.page.createCDPSession();
+			const onFrame = (payload: { data: string; sessionId: number }) => {
+				if (this.#activeCdp !== cdp) return;
+				void cdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
+				let url = "";
+				try {
+					url = entry.page.url();
+				} catch {}
+				const frame = {
+					pageId: targetId,
+					url,
+					title: entry.title,
+					data: payload.data,
+					timestamp: Date.now(),
+				};
+				this.#lastFrameByPage.set(targetId, frame);
+				this.#emit("projector_frame", frame);
+			};
+			cdp.on("Page.screencastFrame", onFrame);
+			await cdp.send("Page.startScreencast", {
+				format: "jpeg",
+				quality: 65,
+				maxWidth: 1280,
+				everyNthFrame: 1,
+			});
+			this.#activeCdp = cdp;
+			this.#activeCdpPageId = targetId;
+			this.#activeFrameHandler = onFrame;
+		} catch {
+			await this.#stopScreencast();
+		}
+	}
+
+	async #stopScreencast(): Promise<void> {
+		const cdp = this.#activeCdp;
+		const handler = this.#activeFrameHandler;
+		this.#activeCdp = undefined;
+		this.#activeCdpPageId = undefined;
+		this.#activeFrameHandler = undefined;
+		if (!cdp) return;
+		try {
+			if (handler) {
+				cdp.off("Page.screencastFrame", handler);
+			}
+			await cdp.send("Page.stopScreencast");
+		} catch {}
+		try {
+			await cdp.detach();
+		} catch {}
+	}
+}
