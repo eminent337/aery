@@ -82,7 +82,7 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		expect(html).toContain("Take Control");
 		expect(html).toContain("Activity");
 		expect(html).toContain("Changes");
-		expect(html).toContain("Hide Panel");
+		expect(html).toContain("collapse-btn");
 		expect(html).toContain("collapse-strip");
 	});
 

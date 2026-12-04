@@ -107,9 +107,17 @@ export function renderProjectorHtml(): string {
     border-left: 1px solid var(--border);
     background: var(--panel);
   }
-  aside.collapsed .tabs,
+  aside.collapsed .tab,
   aside.collapsed .panel {
     display: none !important;
+  }
+  aside.collapsed .tabs {
+    justify-content: center;
+  }
+  aside.collapsed .collapse-btn {
+    border-left: none;
+    width: 100%;
+    padding: 0.65rem 0;
   }
   .collapse-strip {
     display: none;
@@ -225,7 +233,6 @@ export function renderProjectorHtml(): string {
   <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
-  <button id="sidebar-toggle-btn" title="Collapse or expand Activity & Changes pane">Hide Panel</button>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
 </header>
 <main id="layout">
@@ -234,12 +241,12 @@ export function renderProjectorHtml(): string {
     <div id="empty-screen">Waiting for Aery to open a browser page (Gmail or Browser tool).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
   <aside id="sidebar">
-    <div id="collapse-strip" class="collapse-strip" title="Click to expand Activity & Changes">Activity &amp; Changes</div>
     <div class="tabs">
       <button class="tab active" data-tab="activity">Activity</button>
       <button class="tab" data-tab="changes">Changes</button>
-      <button id="collapse-btn" class="collapse-btn" title="Collapse pane">&raquo;</button>
+      <button id="collapse-btn" class="collapse-btn" title="Collapse or expand Activity & Changes">&raquo;</button>
     </div>
+    <div id="collapse-strip" class="collapse-strip" title="Click to expand Activity & Changes">Activity &amp; Changes</div>
     <div id="panel-activity" class="panel active"></div>
     <div id="panel-changes" class="panel">
       <div style="margin-bottom: 0.5rem; display: flex; justify-content: flex-end;">
@@ -261,7 +268,6 @@ export function renderProjectorHtml(): string {
   const changesEl = document.getElementById('changes-list');
   const layoutEl = document.getElementById('layout');
   const sidebarEl = document.getElementById('sidebar');
-  const sidebarToggleBtn = document.getElementById('sidebar-toggle-btn');
   const collapseBtn = document.getElementById('collapse-btn');
   const collapseStrip = document.getElementById('collapse-strip');
   let controlEnabled = false;
@@ -271,9 +277,8 @@ export function renderProjectorHtml(): string {
     sidebarCollapsed = !sidebarCollapsed;
     layoutEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
     sidebarEl.classList.toggle('collapsed', sidebarCollapsed);
-    sidebarToggleBtn.textContent = sidebarCollapsed ? 'Show Panel' : 'Hide Panel';
+    collapseBtn.innerHTML = sidebarCollapsed ? '&laquo;' : '&raquo;';
   }
-  sidebarToggleBtn.addEventListener('click', toggleSidebar);
   collapseBtn.addEventListener('click', toggleSidebar);
   collapseStrip.addEventListener('click', toggleSidebar);
 
