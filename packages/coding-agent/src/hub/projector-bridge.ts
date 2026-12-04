@@ -373,8 +373,9 @@ export class ProjectorBridge {
 			cdp.on("Page.screencastFrame", onFrame);
 			await cdp.send("Page.startScreencast", {
 				format: "jpeg",
-				quality: 65,
-				maxWidth: 1280,
+				quality: 75,
+				maxWidth: 1920,
+				maxHeight: 1080,
 				everyNthFrame: 1,
 			});
 			this.#activeCdp = cdp;

@@ -84,6 +84,7 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		expect(html).toContain("Changes");
 		expect(html).toContain("collapse-btn");
 		expect(html).toContain("collapse-strip");
+		expect(html).toContain("fullscreen-btn");
 	});
 
 	it("handles subscribe_projector over /ws and falls back when port is in use", async () => {

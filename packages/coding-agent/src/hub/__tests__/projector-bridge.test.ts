@@ -76,8 +76,9 @@ describe("ProjectorBridge", () => {
 		expect(page.createCDPSession).toHaveBeenCalledTimes(1);
 		expect(page._cdp.send).toHaveBeenCalledWith("Page.startScreencast", {
 			format: "jpeg",
-			quality: 65,
-			maxWidth: 1280,
+			quality: 75,
+			maxWidth: 1920,
+			maxHeight: 1080,
 			everyNthFrame: 1,
 		});
 

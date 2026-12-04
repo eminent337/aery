@@ -81,14 +81,18 @@ export function renderProjectorHtml(): string {
     align-items: center;
     justify-content: center;
     background: #020617;
-    overflow: auto;
-    padding: 0.75rem;
+    overflow: hidden;
+    padding: 0;
+  }
+  .stage:fullscreen {
+    width: 100vw;
+    height: 100vh;
+    background: #020617;
   }
   #screen {
-    max-width: 100%;
-    max-height: 100%;
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
     display: none;
     outline: none;
   }
@@ -233,10 +237,11 @@ export function renderProjectorHtml(): string {
   <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
+  <button id="fullscreen-btn" title="Toggle fullscreen browser viewport">Fullscreen</button>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
 </header>
 <main id="layout">
-  <section class="stage">
+  <section id="stage" class="stage">
     <img id="screen" tabindex="0" alt="Agent Browser Viewport" />
     <div id="empty-screen">Waiting for Aery to open a browser page (Gmail or Browser tool).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
@@ -267,11 +272,23 @@ export function renderProjectorHtml(): string {
   const activityEl = document.getElementById('panel-activity');
   const changesEl = document.getElementById('changes-list');
   const layoutEl = document.getElementById('layout');
+  const stageEl = document.getElementById('stage');
   const sidebarEl = document.getElementById('sidebar');
+  const fullscreenBtn = document.getElementById('fullscreen-btn');
   const collapseBtn = document.getElementById('collapse-btn');
   const collapseStrip = document.getElementById('collapse-strip');
   let controlEnabled = false;
   let sidebarCollapsed = false;
+
+  fullscreenBtn.addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await stageEl.requestFullscreen();
+    } catch {}
+  });
+  document.addEventListener('fullscreenchange', () => {
+    fullscreenBtn.textContent = document.fullscreenElement ? 'Exit Fullscreen' : 'Fullscreen';
+  });
 
   function toggleSidebar() {
     sidebarCollapsed = !sidebarCollapsed;
@@ -380,8 +397,18 @@ export function renderProjectorHtml(): string {
   screen.addEventListener('click', e => {
     if (!controlEnabled) return;
     const r = screen.getBoundingClientRect();
-    const x = Math.round(((e.clientX - r.left) / r.width) * (screen.naturalWidth || r.width));
-    const y = Math.round(((e.clientY - r.top) / r.height) * (screen.naturalHeight || r.height));
+    const nw = screen.naturalWidth || r.width;
+    const nh = screen.naturalHeight || r.height;
+    const scale = Math.min(r.width / nw, r.height / nh);
+    const drawW = nw * scale;
+    const drawH = nh * scale;
+    const offX = (r.width - drawW) / 2;
+    const offY = (r.height - drawH) / 2;
+    const relX = e.clientX - r.left - offX;
+    const relY = e.clientY - r.top - offY;
+    if (relX < 0 || relY < 0 || relX > drawW || relY > drawH) return;
+    const x = Math.round((relX / drawW) * nw);
+    const y = Math.round((relY / drawH) * nh);
     send({ type: 'input_event', event: { kind: 'click', x, y } });
     screen.focus();
   });
