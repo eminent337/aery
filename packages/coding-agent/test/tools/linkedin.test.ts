@@ -1,0 +1,75 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { clearLinkedInAuth, getLinkedInAuthStatus } from "@aryee337/aery/connectors/linkedin-browser";
+import { LinkedInTool } from "@aryee337/aery/tools/linkedin";
+
+describe("LinkedInTool & connector auth", () => {
+	let tmpDir: string;
+	let profileDir: string;
+
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-linkedin-test-"));
+		profileDir = path.join(tmpDir, "linkedin-browser-profile");
+	});
+
+	afterEach(() => {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	it("reports disconnected status, reads linked marker, and disconnects cleanly", async () => {
+		const tool = new LinkedInTool(undefined, profileDir);
+
+		const s1 = await tool.execute("c1", { action: "status" });
+		expect((s1.details as { linked: boolean }).linked).toBe(false);
+
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(profileDir, ".linked.json"),
+			JSON.stringify({ linked: true, name: "Peter Aryee", linkedAt: new Date().toISOString() }),
+		);
+
+		const status = getLinkedInAuthStatus(profileDir);
+		expect(status.linked).toBe(true);
+		expect(status.name).toBe("Peter Aryee");
+
+		const s2 = await tool.execute("c2", { action: "status" });
+		expect((s2.details as { linked: boolean; name?: string }).linked).toBe(true);
+		expect((s2.details as { name?: string }).name).toBe("Peter Aryee");
+
+		const d1 = await tool.execute("c3", { action: "disconnect" });
+		expect((d1.details as { linked: boolean; removed: boolean }).removed).toBe(true);
+		expect(fs.existsSync(profileDir)).toBe(false);
+		expect(clearLinkedInAuth(profileDir)).toBe(false);
+	});
+
+	it("gates send_message and create_post behind 1-click TUI approval popup", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+
+		let prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(
+			tool.execute("c4", { action: "send_message", recipient: "Alice", text: "Hello" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn send_message.");
+
+		await expect(
+			tool.execute("c5", { action: "create_post", text: "Excited to share..." }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]).toContain("Send LinkedIn message to");
+		expect(prompts[1]).toContain("Publish this LinkedIn post?");
+	});
+});

@@ -1,4 +1,4 @@
-export type PlatformId = "slack" | "telegram" | "whatsapp" | "gmail";
+export type PlatformId = "slack" | "telegram" | "whatsapp" | "gmail" | "linkedin";
 
 export type ConnectionStatus = "connected" | "disconnected" | "connecting" | "error";
 

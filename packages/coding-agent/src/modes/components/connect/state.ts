@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { getAgentDir } from "@aryee337/aery-utils";
 import { settings } from "../../../config/settings.js";
 import { GmailCredentialStore } from "../../../connectors/gmail.js";
+import { getLinkedInAuthStatus, getLinkedInProfileDir } from "../../../connectors/linkedin-browser.js";
 import { getWhatsAppAuthStatus } from "../../../connectors/whatsapp.js";
 import type { BotInstance, PlatformConfig, PlatformId } from "./types.js";
 
@@ -118,6 +119,7 @@ export class ConnectStateManager {
 		const telegramActiveCount = telegramBots.filter(b => b.status === "connected").length;
 
 		const waStatus = getWhatsAppAuthStatus(path.join(getAgentDir(), "whatsapp-auth"));
+		const liStatus = getLinkedInAuthStatus(getLinkedInProfileDir(getAgentDir()));
 		const gmailStore = new GmailCredentialStore(path.join(getAgentDir(), "gmail-auth.json"));
 		const gmailCreds = gmailStore.load();
 		const gmailAccounts = gmailStore.listAccounts();
@@ -172,6 +174,16 @@ export class ConnectStateManager {
 				icon: "📧",
 				mode: gmailMode,
 				status: gmailConnected ? "connected" : "disconnected",
+				botTokens: [],
+				bots: [],
+			},
+			{
+				id: "linkedin",
+				name: "LinkedIn",
+				description: "Read profile, search jobs, read/send messages, and post via persistent browser",
+				icon: "💼",
+				mode: liStatus.name ? `Browser: ${liStatus.name}` : "Browser Session",
+				status: liStatus.linked ? "connected" : "disconnected",
 				botTokens: [],
 				bots: [],
 			},

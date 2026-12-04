@@ -9,6 +9,12 @@ import { Container, Input, type SelectItem, SelectList, Spacer, Text } from "@ar
 import { getAgentDir } from "@aryee337/aery-utils";
 import { GmailCredentialStore } from "../../../connectors/gmail.js";
 import {
+	clearLinkedInAuth,
+	getLinkedInAuthStatus,
+	getLinkedInProfileDir,
+	runLinkedInLogin,
+} from "../../../connectors/linkedin-browser.js";
+import {
 	clearWhatsAppAuth,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
@@ -57,6 +63,10 @@ export class ConnectPlatformPanel extends Container {
 		}
 		if (this.platform.id === "gmail") {
 			this.#buildGmailMenu();
+			return;
+		}
+		if (this.platform.id === "linkedin") {
+			this.#buildLinkedInMenu();
 			return;
 		}
 
@@ -876,6 +886,83 @@ export class ConnectPlatformPanel extends Container {
 				this.#syncGmailPlatformSummary(store);
 				const msg = removed ? `Removed Gmail account ${removed}.` : "No Gmail account connected.";
 				this.#statusText = new Text(theme.fg("success", `  ✓ ${msg}`), 0, 0);
+				this.#buildMenu();
+				this.onRequestRender?.();
+			}
+		};
+		this.#selectList.onCancel = () => this.onDone();
+		this.addChild(this.#selectList);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  ↑/↓: navigate · Enter: select · Esc: back"), 0, 0));
+		this.addChild(new DynamicBorder());
+	}
+
+	#buildLinkedInMenu(): void {
+		const profileDir = getLinkedInProfileDir(getAgentDir());
+		const status = getLinkedInAuthStatus(profileDir);
+		this.platform.status = status.linked ? "connected" : "disconnected";
+		this.platform.mode = status.name ? `Browser: ${status.name}` : "Browser Session";
+
+		this.addChild(new DynamicBorder());
+		const statusBadge = status.linked
+			? theme.fg("success", `● Connected${status.name ? ` (${status.name})` : ""}`)
+			: theme.fg("muted", "○ Disconnected");
+		this.addChild(new Text(`💼 ${theme.bold("LinkedIn")}  ${statusBadge}`, 0, 0));
+		this.addChild(new Spacer(1));
+
+		if (this.#statusText) {
+			this.addChild(this.#statusText);
+			this.addChild(new Spacer(1));
+		}
+
+		const options: SelectItem[] = [
+			{
+				value: "linkedin-connect",
+				label: status.linked ? "🔄 Re-authenticate LinkedIn in Browser" : "🔗 Connect / Sign In to LinkedIn",
+				description: "Opens Chromium to linkedin.com/login (supports Google SSO & 2FA)",
+			},
+			...(status.linked
+				? [
+						{
+							value: "linkedin-disconnect",
+							label: "🔌 Disconnect & Clear LinkedIn Session",
+							description: "Unlinks LinkedIn and deletes ~/.aery/agent/linkedin-browser-profile",
+						},
+					]
+				: []),
+		];
+
+		this.#selectList = new SelectList(options, Math.min(options.length + 2, 10), getSelectListTheme());
+		this.#selectList.onSelect = async item => {
+			if (item.value === "linkedin-connect") {
+				this.#statusText = new Text(
+					theme.fg("accent", "  ⏳ Opening Chromium to linkedin.com/login... Sign in and wait for your feed."),
+					0,
+					0,
+				);
+				this.#buildMenu();
+				this.onRequestRender?.();
+				try {
+					const res = await runLinkedInLogin({ profileDir });
+					this.#statusText = new Text(
+						theme.fg("success", `  ✓ LinkedIn connected${res.name ? ` as ${res.name}` : ""}!`),
+						0,
+						0,
+					);
+				} catch (err) {
+					this.#statusText = new Text(
+						theme.fg("error", `  ✖ ${err instanceof Error ? err.message : String(err)}`),
+						0,
+						0,
+					);
+				}
+				this.#buildMenu();
+				this.onRequestRender?.();
+				return;
+			}
+			if (item.value === "linkedin-disconnect") {
+				clearLinkedInAuth(profileDir);
+				this.#statusText = new Text(theme.fg("success", "  ✓ LinkedIn disconnected and session cleared."), 0, 0);
 				this.#buildMenu();
 				this.onRequestRender?.();
 			}

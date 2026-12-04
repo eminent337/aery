@@ -1,0 +1,361 @@
+/**
+ * LinkedIn Persistent Browser Connector (Chromium Profile).
+ *
+ * Lets the user sign into `https://www.linkedin.com/login` once in a visible
+ * Chromium window (`~/.aery/agent/linkedin-browser-profile/`) and lets Aery
+ * read profiles, search jobs, read inbox messages, send messages, and publish
+ * posts (gated by 1-click TUI approval) without storing passwords in plaintext.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { Browser, Page } from "puppeteer-core";
+import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
+
+export const LINKEDIN_LOGIN_URL = "https://www.linkedin.com/login";
+export const LINKEDIN_FEED_URL = "https://www.linkedin.com/feed/";
+
+export interface LinkedInAuthStatus {
+	linked: boolean;
+	name?: string;
+	linkedAt?: string;
+}
+
+export interface LinkedInJobListing {
+	title: string;
+	company: string;
+	location: string;
+	url: string;
+	meta?: string;
+}
+
+export interface LinkedInMessageThread {
+	sender: string;
+	snippet: string;
+	time?: string;
+}
+
+export function getLinkedInProfileDir(agentDir: string): string {
+	return path.join(agentDir, "linkedin-browser-profile");
+}
+
+function getLinkedMarkerPath(profileDir: string): string {
+	return path.join(profileDir, ".linked.json");
+}
+
+export function getLinkedInAuthStatus(profileDir: string): LinkedInAuthStatus {
+	const jsonMarker = getLinkedMarkerPath(profileDir);
+	if (fs.existsSync(jsonMarker)) {
+		try {
+			const parsed = JSON.parse(fs.readFileSync(jsonMarker, "utf8")) as { name?: string; linkedAt?: string };
+			return { linked: true, name: parsed.name, linkedAt: parsed.linkedAt };
+		} catch {
+			return { linked: true };
+		}
+	}
+	if (fs.existsSync(path.join(profileDir, ".linked"))) {
+		return { linked: true };
+	}
+	return { linked: false };
+}
+
+export function clearLinkedInAuth(profileDir: string): boolean {
+	if (!fs.existsSync(profileDir)) return false;
+	fs.rmSync(profileDir, { recursive: true, force: true });
+	return true;
+}
+
+async function launchLinkedInChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
+	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+	const puppeteer = await loadPuppeteer();
+	const executablePath = await ensureChromiumExecutable();
+	return puppeteer.launch({
+		executablePath,
+		headless: options.headless,
+		userDataDir: options.profileDir,
+		ignoreDefaultArgs: ["--enable-automation"],
+		defaultViewport: options.headless ? { width: 1280, height: 860 } : null,
+		args: [
+			"--disable-blink-features=AutomationControlled",
+			"--no-first-run",
+			"--no-default-browser-check",
+			"--window-size=1280,860",
+			"--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		],
+	});
+}
+
+async function hasLinkedInSession(page: Page): Promise<boolean> {
+	const url = page.url();
+	if (/linkedin\.com\/(feed|mynetwork|jobs|messaging|in\/|notifications)/i.test(url)) {
+		return true;
+	}
+	const cookies = await page.cookies("https://www.linkedin.com").catch(() => []);
+	return cookies.some(c => c.name === "li_at" && Boolean(c.value));
+}
+
+async function assertLinkedInReady(page: Page): Promise<void> {
+	const url = page.url();
+	if (/linkedin\.com\/(login|uas\/login|signup)/i.test(url)) {
+		throw new Error(
+			"LinkedIn session expired or not signed in. Re-link via /settings -> Connect -> LinkedIn or linkedin(action='connect').",
+		);
+	}
+	if (/linkedin\.com\/checkpoint\/(challenge|lg\/)/i.test(url)) {
+		throw new Error(
+			"LinkedIn security verification / CAPTCHA checkpoint triggered. Open /settings -> Connect -> LinkedIn to complete verification manually.",
+		);
+	}
+}
+
+/**
+ * Open a visible Chromium window to `https://www.linkedin.com/login` so the user
+ * can sign in once (including Google SSO / 2FA / verification).
+ */
+export async function runLinkedInLogin(options: {
+	profileDir: string;
+	timeoutMs?: number;
+	onOpened?: (url: string) => void;
+}): Promise<LinkedInAuthStatus> {
+	const timeoutMs = options.timeoutMs ?? 240_000;
+	const browser = await launchLinkedInChromium({ profileDir: options.profileDir, headless: false });
+	try {
+		const pages = await browser.pages();
+		const page = pages[0] ?? (await browser.newPage());
+		await page.goto(LINKEDIN_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		options.onOpened?.(LINKEDIN_LOGIN_URL);
+
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (!browser.connected) {
+				throw new Error("Browser window was closed before LinkedIn sign-in finished.");
+			}
+			if (await hasLinkedInSession(page)) {
+				await new Promise(r => setTimeout(r, 2_000));
+				const name = await page
+					.evaluate(() => {
+						const el =
+							document.querySelector(".feed-identity-module__actor-meta a") ??
+							document.querySelector(".profile-rail-card__actor-link");
+						return (el as HTMLElement | null)?.innerText?.trim() || undefined;
+					})
+					.catch(() => undefined);
+				const status: LinkedInAuthStatus = {
+					linked: true,
+					...(name ? { name } : {}),
+					linkedAt: new Date().toISOString(),
+				};
+				fs.writeFileSync(getLinkedMarkerPath(options.profileDir), JSON.stringify(status, null, 2), { mode: 0o600 });
+				return status;
+			}
+			await new Promise(r => setTimeout(r, 1_500));
+		}
+		throw new Error(`LinkedIn login timed out after ${Math.round(timeoutMs / 1000)}s.`);
+	} finally {
+		await browser.close().catch(() => {});
+	}
+}
+
+async function withLinkedInPage<T>(profileDir: string, fn: (page: Page) => Promise<T>): Promise<T> {
+	if (!getLinkedInAuthStatus(profileDir).linked) {
+		throw new Error("LinkedIn is not connected yet. Connect via /settings -> Connect -> LinkedIn or linkedin(action='connect').");
+	}
+	const browser = await launchLinkedInChromium({ profileDir, headless: true });
+	try {
+		const pages = await browser.pages();
+		const page = pages[0] ?? (await browser.newPage());
+		return await fn(page);
+	} finally {
+		await browser.close().catch(() => {});
+	}
+}
+
+export async function readLinkedInProfile(options: {
+	profileDir: string;
+	profileUrl?: string;
+}): Promise<{ url: string; name: string; headline: string; location: string; text: string }> {
+	const targetUrl = options.profileUrl?.trim() || "https://www.linkedin.com/in/me/";
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_500));
+		await assertLinkedInReady(page);
+		return page.evaluate(() => {
+			const name = ((document.querySelector("h1") as HTMLElement | null)?.innerText ?? "").trim();
+			const headline = ((document.querySelector(".text-body-medium") as HTMLElement | null)?.innerText ?? "").trim();
+			const location = (
+				(document.querySelector(".text-body-small.inline.t-black--light") as HTMLElement | null)?.innerText ?? ""
+			).trim();
+			const main = document.querySelector("main") as HTMLElement | null;
+			const text = (main?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
+			return { url: location.length ? window.location.href : window.location.href, name, headline, location, text };
+		});
+	});
+}
+
+export async function searchLinkedInJobs(options: {
+	profileDir: string;
+	query: string;
+	location?: string;
+	limit?: number;
+}): Promise<LinkedInJobListing[]> {
+	const maxCount = Math.min(Math.max(options.limit ?? 15, 1), 30);
+	const params = new URLSearchParams({ keywords: options.query.trim() });
+	if (options.location?.trim()) params.set("location", options.location.trim());
+	const url = `https://www.linkedin.com/jobs/search/?${params.toString()}`;
+
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 3_000));
+		await assertLinkedInReady(page);
+
+		return page.evaluate((limit: number) => {
+			const cards = Array.from(
+				document.querySelectorAll("li.jobs-search-results__list-item, div.job-card-container, ul.jobs-search__results-list li"),
+			);
+			const results: LinkedInJobListing[] = [];
+			for (const card of cards) {
+				if (results.length >= limit) break;
+				const linkEl = card.querySelector("a.job-card-list__title, a[href*='/jobs/view/']") as HTMLAnchorElement | null;
+				const title = (linkEl?.innerText ?? (card.querySelector("h3") as HTMLElement | null)?.innerText ?? "").trim();
+				const company = (
+					(card.querySelector(".job-card-container__primary-description, .artdeco-entity-lockup__subtitle, h4") as HTMLElement | null)
+						?.innerText ?? ""
+				).trim();
+				const location = (
+					(card.querySelector(".job-card-container__metadata-wrapper, .job-search-card__location") as HTMLElement | null)
+						?.innerText ?? ""
+				)
+					.replace(/\n+/g, " ")
+					.trim();
+				const href = linkEl?.href?.split("?")[0] ?? "";
+				if (!title) continue;
+				results.push({ title, company, location, url: href });
+			}
+			return results;
+		}, maxCount);
+	});
+}
+
+export async function readLinkedInMessages(options: {
+	profileDir: string;
+	limit?: number;
+}): Promise<{ threads: LinkedInMessageThread[]; activeThreadText: string }> {
+	const maxCount = Math.min(Math.max(options.limit ?? 15, 1), 30);
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto("https://www.linkedin.com/messaging/", { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 3_000));
+		await assertLinkedInReady(page);
+
+		return page.evaluate((limit: number) => {
+			const items = Array.from(document.querySelectorAll("li.msg-conversation-listitem"));
+			const threads: LinkedInMessageThread[] = [];
+			for (const item of items.slice(0, limit)) {
+				const sender = (
+					(item.querySelector(".msg-conversation-listitem__participant-names") as HTMLElement | null)?.innerText ?? ""
+				).trim();
+				const snippet = (
+					(item.querySelector(".msg-conversation-card__message-snippet") as HTMLElement | null)?.innerText ?? ""
+				)
+					.replace(/\s+/g, " ")
+					.trim();
+				const time = (
+					(item.querySelector(".msg-conversation-card__time-stamp") as HTMLElement | null)?.innerText ?? ""
+				).trim();
+				if (sender || snippet) threads.push({ sender, snippet, time });
+			}
+			const activePane = document.querySelector(".msg-s-message-list-container, .msg-thread") as HTMLElement | null;
+			const activeThreadText = (activePane?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 4000);
+			return { threads, activeThreadText };
+		}, maxCount);
+	});
+}
+
+export async function sendLinkedInMessage(options: {
+	profileDir: string;
+	recipient: string;
+	text: string;
+}): Promise<{ recipient: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const isProfileUrl = /^https?:\/\/(www\.)?linkedin\.com\/in\//i.test(options.recipient.trim());
+		if (isProfileUrl) {
+			await page.goto(options.recipient.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await new Promise(r => setTimeout(r, 2_500));
+			await assertLinkedInReady(page);
+			const msgBtn = await page.$('button[aria-label*="Message"], a[href*="/messaging/compose"]');
+			if (!msgBtn) {
+				throw new Error(`Could not find Message button on ${options.recipient}.`);
+			}
+			await msgBtn.click();
+			await new Promise(r => setTimeout(r, 1_500));
+		} else {
+			await page.goto("https://www.linkedin.com/messaging/", { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await new Promise(r => setTimeout(r, 2_500));
+			await assertLinkedInReady(page);
+			const searchInput = await page.$('input[aria-label*="Search messages"], input[name="searchTerm"]');
+			if (!searchInput) {
+				throw new Error("Could not find LinkedIn message search input.");
+			}
+			await searchInput.click();
+			await searchInput.type(options.recipient.trim(), { delay: 20 });
+			await page.keyboard.press("Enter");
+			await new Promise(r => setTimeout(r, 2_000));
+			const firstThread = await page.$("li.msg-conversation-listitem");
+			if (!firstThread) {
+				throw new Error(`No existing LinkedIn conversation found matching "${options.recipient}". Provide their profile URL (https://www.linkedin.com/in/...) instead.`);
+			}
+			await firstThread.click();
+			await new Promise(r => setTimeout(r, 1_200));
+		}
+
+		const box = await page.$('div.msg-form__contenteditable[contenteditable="true"], div[role="textbox"][aria-label*="Write a message"]');
+		if (!box) {
+			throw new Error("Could not find LinkedIn message compose box.");
+		}
+		await box.click();
+		await box.type(options.text, { delay: 10 });
+		await new Promise(r => setTimeout(r, 400));
+
+		const sendBtn = await page.$('button.msg-form__send-button, button[type="submit"].msg-form__send-btn');
+		if (sendBtn) {
+			await sendBtn.click();
+		} else {
+			await page.keyboard.press("Enter");
+		}
+		await new Promise(r => setTimeout(r, 1_500));
+		return { recipient: options.recipient };
+	});
+}
+
+export async function createLinkedInPost(options: {
+	profileDir: string;
+	text: string;
+}): Promise<{ posted: boolean }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(LINKEDIN_FEED_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_500));
+		await assertLinkedInReady(page);
+
+		const startBtn = await page.$('button.share-box-feed-entry__trigger, button[aria-label*="Start a post"]');
+		if (!startBtn) {
+			throw new Error("Could not find 'Start a post' button on LinkedIn feed.");
+		}
+		await startBtn.click();
+		await new Promise(r => setTimeout(r, 1_500));
+
+		const editor = await page.$('div.ql-editor[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"]');
+		if (!editor) {
+			throw new Error("Could not find LinkedIn post editor.");
+		}
+		await editor.click();
+		await editor.type(options.text, { delay: 10 });
+		await new Promise(r => setTimeout(r, 500));
+
+		const postBtn = await page.$('button.share-actions__primary-action');
+		if (!postBtn) {
+			throw new Error("Could not find LinkedIn 'Post' submit button.");
+		}
+		await postBtn.click();
+		await new Promise(r => setTimeout(r, 2_000));
+		return { posted: true };
+	});
+}

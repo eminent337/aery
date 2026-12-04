@@ -57,6 +57,7 @@ import { BrowserTool } from "./browser";
 import { OwnerMemoryTool } from "./owner-memory";
 import { PersonalAppsTool } from "./personal-apps";
 import { GmailTool } from "./gmail";
+import { LinkedInTool } from "./linkedin";
 import { RunWorkflowTool } from "./run-workflow";
 import { WhatsAppTool } from "./whatsapp";
 import { ProactivityWatchTool } from "./proactivity-watch";
@@ -705,6 +706,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	procedure_skills: () => new ProcedureSkillsTool(),
 	personal_apps: () => new PersonalAppsTool(),
 	gmail: s => new GmailTool(s),
+	linkedin: s => new LinkedInTool(s),
 	run_workflow: s => new RunWorkflowTool(s),
 	whatsapp: s => new WhatsAppTool(s),
 	checkpoint: CheckpointTool.createIf,
