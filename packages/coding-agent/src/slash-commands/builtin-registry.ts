@@ -357,20 +357,21 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "browsercast",
 		description: "Project live headless browser, agent activity, and file diffs in a read-only web viewer",
+		allowArgs: true,
 		subcommands: [
 			{ name: "start", description: "Start and open the Browsercast Projector" },
 			{ name: "status", description: "Show Browsercast Projector URL and viewer count" },
 			{ name: "stop", description: "Stop the Browsercast Projector server" },
 		],
 		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
 			const { handleBrowsercastCommand } = await import("./handlers/browsercast");
-			const args = command.replace(/^\/?browsercast\s*/i, "");
-			const message = await handleBrowsercastCommand(args, {
+			const message = await handleBrowsercastCommand(command.args ?? "", {
 				cwd: runtime.ctx.sessionManager?.getCwd?.() ?? process.cwd(),
 				session: runtime.ctx.session as any,
 			});
-			runtime.ctx.showStatus(message);
-			runtime.ctx.editor.setText("");
+			runtime.ctx.showStatus(message, { dim: false });
+			return commandConsumed();
 		},
 	},
 
