@@ -142,7 +142,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		params: BrowserParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BrowserToolDetails>,
-		_ctx?: AgentToolContext,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BrowserToolDetails>> {
 		try {
 			throwIfAborted(signal);
@@ -162,7 +162,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					result = await this.#run(name, params, details, timeoutMs, signal);
 					break;
 				case "vault_fill":
-					result = await this.#vaultFill(name, params, details, timeoutMs, signal);
+					result = await this.#vaultFill(name, params, details, timeoutMs, signal, ctx);
 					break;
 				case "human_login":
 					result = await this.#humanLogin(name, params, details, onUpdate, signal);
@@ -333,6 +333,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		details: BrowserToolDetails,
 		timeoutMs: number,
 		signal?: AbortSignal,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BrowserToolDetails>> {
 		if (!params.entry_id?.trim()) {
 			throw new ToolError("Missing required parameter 'entry_id' for action 'vault_fill'.");
@@ -346,6 +347,22 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 
 		const vault = new ZeroLlmVault(path.join(getAgentDir(), "vault.db"));
 		try {
+			const entryId = params.entry_id.trim();
+			const meta = vault.getMetadata(entryId);
+			if (ctx?.hasUI && ctx.ui) {
+				const accountLabel = meta?.kind === "login" && meta.username ? ` (${meta.username})` : "";
+				const APPROVE = "✓ Approve sign-in";
+				const CANCEL = "✖ Cancel";
+				const choice = await ctx.ui.select(
+					`Allow Aery to sign into ${tab.info.url} using saved Vault login "${meta?.label ?? entryId}"${accountLabel}?`,
+					[APPROVE, CANCEL],
+					{ signal },
+				);
+				if (choice !== APPROVE) {
+					throw new ToolError("User cancelled Vault sign-in.");
+				}
+			}
+
 			const signInResult = await executeVaultBrowserSignIn(
 				vault,
 				{
