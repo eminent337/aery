@@ -1323,12 +1323,14 @@ export class TUI extends Container {
 				});
 				this.#emitViewportRepaint(lines, width, height, cursorPos);
 				return;
-			case "viewportRepaint":
-				if (intent.appendFrom !== undefined) {
-					this.#emitAppendTail(lines, intent.appendFrom, height, width, prevViewportTop, prevHardwareCursorRow);
-				}
-				this.#emitViewportRepaint(lines, width, height, cursorPos);
+			case "viewportRepaint": {
+				const appendPrefix =
+					intent.appendFrom !== undefined
+						? this.#buildAppendTailSeq(lines, intent.appendFrom, height, width, prevViewportTop, prevHardwareCursorRow)
+						: "";
+				this.#emitViewportRepaint(lines, width, height, cursorPos, appendPrefix);
 				return;
+			}
 			case "deferredMutation":
 				return;
 			case "deferredShrink":
@@ -1956,10 +1958,11 @@ export class TUI extends Container {
 		width: number,
 		height: number,
 		cursorPos: { row: number; col: number } | null,
+		prefix = "",
 	): void {
 		this.#fullRedrawCount += 1;
 		const viewportTop = Math.max(0, lines.length - height);
-		let buffer = `${PAINT_BEGIN}\x1b[H`;
+		let buffer = `${PAINT_BEGIN}${prefix}\x1b[H`;
 		for (let screenRow = 0; screenRow < height; screenRow++) {
 			if (screenRow > 0) buffer += "\r\n";
 			buffer += "\x1b[2K";
@@ -1985,38 +1988,37 @@ export class TUI extends Container {
 	}
 
 	/**
-	 * Push the appended tail into terminal scrollback by `\r\n`-ing past the
-	 * previous viewport bottom. Used as a prefix to {@link #emitViewportRepaint}
-	 * when an offscreen edit and an append land in the same frame; does not
-	 * call {@link #commit} (the following repaint owns final state).
+	 * Build the escape sequence that pushes an appended tail into terminal
+	 * scrollback by `\r\n`-ing past the previous viewport bottom. Used as a
+	 * prefix inside {@link #emitViewportRepaint} so scrollback growth and the
+	 * viewport repaint land in a single synchronized-output frame.
 	 */
-	#emitAppendTail(
+	#buildAppendTailSeq(
 		lines: string[],
 		start: number,
 		height: number,
 		width: number,
 		prevViewportTop: number,
 		prevHardwareCursorRow: number,
-	): void {
-		if (start >= lines.length) return;
-		let buffer = PAINT_BEGIN;
+	): string {
+		if (start >= lines.length) return "";
+		let seq = "";
 		// Clamp tracked cursor to the visible viewport bottom — terminals clamp
 		// on resize, so a prior frame may have committed a row that no longer
 		// exists. Without this the scroll math points outside the viewport.
 		const clampedCursor = Math.min(prevHardwareCursorRow, prevViewportTop + height - 1);
 		const currentScreenRow = Math.max(0, Math.min(height - 1, clampedCursor - prevViewportTop));
 		const moveToBottom = height - 1 - currentScreenRow;
-		if (moveToBottom > 0) buffer += `\x1b[${moveToBottom}B`;
+		if (moveToBottom > 0) seq += `\x1b[${moveToBottom}B`;
 		for (let i = start; i < lines.length; i++) {
-			buffer += "\r\n";
-			buffer += this.#fitLineToWidth(lines[i], width);
+			seq += "\r\n";
+			seq += this.#fitLineToWidth(lines[i], width);
 		}
-		buffer += PAINT_END;
-		this.terminal.write(buffer);
 		const pushedNow = Math.max(0, lines.length - height);
 		if (pushedNow > this.#scrollbackHighWater) {
 			this.#scrollbackHighWater = pushedNow;
 		}
+		return seq;
 	}
 
 	/**

@@ -2642,5 +2642,35 @@ describe("TUI terminal-state regressions", () => {
 				}
 			}
 		}
+
+		it("emits offscreen-edit + tail-append viewportRepaint in a single synchronized-output write", async () => {
+			const term = new VirtualTerminal(40, 6);
+			const tui = new TUI(term);
+			const writes = getWrites(term);
+			const initialLines = Array.from({ length: 12 }, (_, i) => `line-${i}`);
+			const comp = new MutableLinesComponent(initialLines);
+			tui.addChild(comp);
+			try {
+				tui.start();
+				await settle(term);
+
+				const writesBefore = writes.length;
+				const updated = [...initialLines];
+				updated[1] = "line-1-edited-offscreen";
+				updated.push("line-12-appended");
+				comp.setLines(updated);
+				tui.requestRender();
+				await settle(term);
+
+				const frameWrites = writes.slice(writesBefore);
+				expect(frameWrites).toHaveLength(1);
+				const payload = frameWrites[0];
+				expect(payload.split(BSU).length - 1).toBe(1);
+				expect(payload.split(ESU).length - 1).toBe(1);
+				expect(payload).toContain("line-12-appended");
+			} finally {
+				tui.stop();
+			}
+		});
 	});
 });
