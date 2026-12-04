@@ -63,4 +63,33 @@ describe("TUI fold-up and corruption hardening", () => {
 		await term.flush();
 		tui.stop();
 	});
+
+	test("shrinking content near the bottom row never scrolls or floats the UI upward", async () => {
+		const term = new VirtualTerminal(60, 10);
+		const tui = new TUI(term);
+		let rows = Array.from({ length: 10 }, (_, i) => `row-${i}`);
+		tui.addChild({
+			render: () => rows,
+			invalidate: () => {},
+		});
+
+		tui.start();
+		await Bun.sleep(25);
+		await term.flush();
+
+		// Shrink from 10 rows (bottom row) down to 7 rows with a changed header line
+		// (hits #emitDiff shrink path, which previously emitted \r\n at row 9 and floated).
+		rows = ["row-0-updated", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6"];
+		tui.requestRender();
+		await Bun.sleep(30);
+		await term.flush();
+
+		const screen = term.getViewport().map(l => l.trimEnd());
+		expect(screen[0]).toBe("row-0-updated");
+		expect(screen[6]).toBe("row-6");
+		expect(screen[7]).toBe("");
+		expect(screen[8]).toBe("");
+		expect(screen[9]).toBe("");
+		tui.stop();
+	});
 });

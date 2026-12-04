@@ -2043,17 +2043,28 @@ export class TUI extends Container {
 		const viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		const targetRow = Math.max(0, lines.length - 1);
 
-		let buffer = PAINT_BEGIN;
-
 		const clampedCursor = Math.min(prevHardwareCursorRow, prevViewportTop + height - 1);
 		const currentScreenRow = clampedCursor - prevViewportTop;
 		const targetScreenRow = targetRow - viewportTop;
+		const clearStartOffset = lines.length > 0 ? 1 : 0;
+		// If relative cursor moves would clamp at top/bottom of the viewport (causing
+		// upward-move overshoot and UI floating), repaint cleanly from \x1b[H instead.
+		if (
+			currentScreenRow < 0 ||
+			currentScreenRow >= height ||
+			targetScreenRow < 0 ||
+			targetScreenRow + clearStartOffset + extraLines - 1 >= height
+		) {
+			this.#emitViewportRepaint(lines, width, height, cursorPos);
+			return;
+		}
+
+		let buffer = PAINT_BEGIN;
 		const lineDiff = targetScreenRow - currentScreenRow;
 		if (lineDiff > 0) buffer += `\x1b[${lineDiff}B`;
 		else if (lineDiff < 0) buffer += `\x1b[${-lineDiff}A`;
 		buffer += "\r";
 
-		const clearStartOffset = lines.length > 0 ? 1 : 0;
 		if (clearStartOffset > 0) {
 			buffer += `\x1b[${clearStartOffset}B`;
 		}
@@ -2102,6 +2113,27 @@ export class TUI extends Container {
 		const appendStart = appendedLines && firstChanged === this.#previousLines.length && firstChanged > 0;
 		const moveTargetRow = appendStart ? firstChanged - 1 : firstChanged;
 
+		// Guard against shrink-scroll floating or offscreen cursor clamping before writing any bytes:
+		// 1) If shrinking near the bottom row, clearing trailing lines with \r\n would scroll the
+		//    entire UI upward and leave blank rows below.
+		// 2) If relative cursor math starts/targets outside [0, height), \x1b[A/\x1b[B clamps.
+		// In both cases, repaint cleanly from absolute \x1b[H instead.
+		if (!appendStart) {
+			const preScreenRow = hardwareCursorRow - activeViewportTop;
+			const preTargetRow = moveTargetRow - viewportTop;
+			const shrinkLines = Math.max(0, this.#previousLines.length - lines.length);
+			const endScreenRow = Math.max(0, lines.length - 1 - viewportTop);
+			if (
+				preScreenRow < 0 ||
+				preScreenRow >= height ||
+				preTargetRow < 0 ||
+				(shrinkLines > 0 && endScreenRow + shrinkLines >= height)
+			) {
+				this.#emitViewportRepaint(lines, width, height, cursorPos);
+				return;
+			}
+		}
+
 		let buffer = PAINT_BEGIN;
 
 		// Scroll-down branch: target row is past the bottom of the previous
@@ -2146,7 +2178,7 @@ export class TUI extends Container {
 			}
 			const extraLines = this.#previousLines.length - lines.length;
 			for (let i = lines.length; i < this.#previousLines.length; i++) {
-				buffer += "\r\n\x1b[2K";
+				buffer += "\x1b[1B\r\x1b[2K";
 			}
 			buffer += `\x1b[${extraLines}A`;
 		}
