@@ -115,6 +115,9 @@ describe("ProjectorBridge", () => {
 
 		await bridge.dispatchInput({ kind: "key", text: "hello" });
 		expect(page.keyboard.type).toHaveBeenCalledWith("hello");
+
+		await bridge.dispatchInput({ kind: "wheel", deltaX: 0, deltaY: 120 });
+		expect(page.mouse.wheel).toHaveBeenCalledWith({ deltaX: 0, deltaY: 120 });
 	});
 
 	it("caps activity history at 200 items and redacts sensitive vault tool arguments", () => {

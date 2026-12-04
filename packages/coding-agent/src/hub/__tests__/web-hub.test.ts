@@ -114,6 +114,21 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		expect(types).toContain("projector_pages");
 		expect(types).toContain("projector_activity");
 		expect(types).toContain("projector_changes");
+
+		const controlUpdated = await new Promise<boolean>((resolve, reject) => {
+			const timeout = setTimeout(() => reject(new Error("Control mode timeout")), 2000);
+			const prev = ws.onmessage;
+			ws.onmessage = event => {
+				const msg = JSON.parse(String(event.data));
+				if (msg.type === "projector_pages" && msg.payload?.controlEnabled === true) {
+					clearTimeout(timeout);
+					ws.onmessage = prev;
+					resolve(true);
+				}
+			};
+			ws.send(JSON.stringify({ type: "set_control_mode", enabled: true }));
+		});
+		expect(controlUpdated).toBe(true);
 		ws.close();
 
 		const occupiedPort = Number(new URL(hubUrl).port);

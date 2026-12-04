@@ -32,6 +32,8 @@ export interface ProjectorFileChange {
 
 export type ProjectorInputEvent =
 	| { kind: "click"; x: number; y: number }
+	| { kind: "mousedown"; x: number; y: number }
+	| { kind: "mouseup"; x: number; y: number }
 	| { kind: "move"; x: number; y: number }
 	| { kind: "wheel"; deltaX: number; deltaY: number }
 	| { kind: "key"; key?: string; text?: string };
@@ -231,6 +233,12 @@ export class ProjectorBridge {
 		try {
 			if (event.kind === "click") {
 				await target.page.mouse.click(event.x, event.y);
+			} else if (event.kind === "mousedown") {
+				await target.page.mouse.move(event.x, event.y);
+				await target.page.mouse.down();
+			} else if (event.kind === "mouseup") {
+				await target.page.mouse.move(event.x, event.y);
+				await target.page.mouse.up();
 			} else if (event.kind === "move") {
 				await target.page.mouse.move(event.x, event.y);
 			} else if (event.kind === "wheel") {

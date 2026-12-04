@@ -238,11 +238,12 @@ export function renderProjectorHtml(): string {
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
   <button id="fullscreen-btn" title="Toggle fullscreen browser viewport">Fullscreen</button>
+  <span id="conn-badge" style="font-size:0.75rem;color:var(--muted);">Connecting...</span>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
 </header>
 <main id="layout">
   <section id="stage" class="stage">
-    <img id="screen" tabindex="0" alt="Agent Browser Viewport" />
+    <img id="screen" tabindex="0" draggable="false" alt="Agent Browser Viewport" />
     <div id="empty-screen">Waiting for Aery to open a browser page (Gmail or Browser tool).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
   <aside id="sidebar">
@@ -263,12 +264,13 @@ export function renderProjectorHtml(): string {
 </main>
 <script>
 (() => {
-  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  let ws = null;
   const screen = document.getElementById('screen');
   const emptyScreen = document.getElementById('empty-screen');
   const pageSelect = document.getElementById('page-select');
   const urlBar = document.getElementById('url-bar');
   const controlBtn = document.getElementById('control-btn');
+  const connBadge = document.getElementById('conn-badge');
   const activityEl = document.getElementById('panel-activity');
   const changesEl = document.getElementById('changes-list');
   const layoutEl = document.getElementById('layout');
@@ -300,7 +302,18 @@ export function renderProjectorHtml(): string {
   collapseStrip.addEventListener('click', toggleSidebar);
 
   function send(msg) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+      return true;
+    }
+    return false;
+  }
+
+  function applyControlUi(enabled) {
+    controlEnabled = Boolean(enabled);
+    controlBtn.textContent = controlEnabled ? 'Take Control: ON' : 'Read-Only';
+    controlBtn.className = 'pill ' + (controlEnabled ? 'control' : 'readonly');
+    screen.className = controlEnabled ? 'interactive' : '';
   }
 
   function esc(s) {
@@ -309,10 +322,7 @@ export function renderProjectorHtml(): string {
 
   function renderPages(state) {
     const pages = state.pages || [];
-    controlEnabled = Boolean(state.controlEnabled);
-    controlBtn.textContent = controlEnabled ? 'Take Control: ON' : 'Read-Only';
-    controlBtn.className = 'pill ' + (controlEnabled ? 'control' : 'readonly');
-    screen.className = controlEnabled ? 'interactive' : '';
+    applyControlUi(state.controlEnabled);
     if (!pages.length) {
       pageSelect.innerHTML = '<option value="">No active browser pages</option>';
       screen.style.display = 'none';
@@ -366,23 +376,41 @@ export function renderProjectorHtml(): string {
     ).join('');
   }
 
-  ws.addEventListener('open', () => send({ type: 'subscribe_projector' }));
-  ws.addEventListener('message', ev => {
-    const msg = JSON.parse(ev.data);
-    if (msg.type === 'projector_pages') renderPages(msg.payload || {});
-    else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
-      screen.src = 'data:image/jpeg;base64,' + msg.payload.data;
-      screen.style.display = 'block';
-      emptyScreen.style.display = 'none';
-      if (msg.payload.url) urlBar.textContent = msg.payload.url;
-    } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
-    else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
-  });
+  function connectWs() {
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    ws.addEventListener('open', () => {
+      connBadge.textContent = 'Live';
+      connBadge.style.color = 'var(--ok)';
+      send({ type: 'subscribe_projector' });
+    });
+    ws.addEventListener('close', () => {
+      connBadge.textContent = 'Reconnecting...';
+      connBadge.style.color = 'var(--warn)';
+      setTimeout(connectWs, 1500);
+    });
+    ws.addEventListener('message', ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'projector_pages') renderPages(msg.payload || {});
+      else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
+        screen.src = 'data:image/jpeg;base64,' + msg.payload.data;
+        screen.style.display = 'block';
+        emptyScreen.style.display = 'none';
+        if (msg.payload.url) urlBar.textContent = msg.payload.url;
+      } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
+      else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
+    });
+  }
+  connectWs();
 
   pageSelect.addEventListener('change', () => {
     if (pageSelect.value) send({ type: 'select_page', pageId: pageSelect.value });
   });
-  controlBtn.addEventListener('click', () => send({ type: 'set_control_mode', enabled: !controlEnabled }));
+  controlBtn.addEventListener('click', () => {
+    const next = !controlEnabled;
+    if (send({ type: 'set_control_mode', enabled: next })) {
+      applyControlUi(next);
+    }
+  });
   document.getElementById('refresh-diff-btn').addEventListener('click', () => send({ type: 'refresh_diff' }));
 
   document.querySelectorAll('.tab').forEach(btn => {
@@ -394,8 +422,7 @@ export function renderProjectorHtml(): string {
     });
   });
 
-  screen.addEventListener('click', e => {
-    if (!controlEnabled) return;
+  function mapCoords(e) {
     const r = screen.getBoundingClientRect();
     const nw = screen.naturalWidth || r.width;
     const nh = screen.naturalHeight || r.height;
@@ -406,12 +433,44 @@ export function renderProjectorHtml(): string {
     const offY = (r.height - drawH) / 2;
     const relX = e.clientX - r.left - offX;
     const relY = e.clientY - r.top - offY;
-    if (relX < 0 || relY < 0 || relX > drawW || relY > drawH) return;
-    const x = Math.round((relX / drawW) * nw);
-    const y = Math.round((relY / drawH) * nh);
-    send({ type: 'input_event', event: { kind: 'click', x, y } });
+    if (relX < 0 || relY < 0 || relX > drawW || relY > drawH) return null;
+    return {
+      x: Math.round((relX / drawW) * nw),
+      y: Math.round((relY / drawH) * nh),
+    };
+  }
+
+  let lastMoveAt = 0;
+  let lastWheelAt = 0;
+  screen.addEventListener('mousedown', e => {
+    if (!controlEnabled) return;
+    const pt = mapCoords(e);
+    if (!pt) return;
+    send({ type: 'input_event', event: { kind: 'mousedown', x: pt.x, y: pt.y } });
     screen.focus();
   });
+  screen.addEventListener('mouseup', e => {
+    if (!controlEnabled) return;
+    const pt = mapCoords(e);
+    if (!pt) return;
+    send({ type: 'input_event', event: { kind: 'mouseup', x: pt.x, y: pt.y } });
+  });
+  screen.addEventListener('mousemove', e => {
+    if (!controlEnabled) return;
+    const now = Date.now();
+    if (now - lastMoveAt < 50) return;
+    lastMoveAt = now;
+    const pt = mapCoords(e);
+    if (pt) send({ type: 'input_event', event: { kind: 'move', x: pt.x, y: pt.y } });
+  });
+  screen.addEventListener('wheel', e => {
+    if (!controlEnabled) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastWheelAt < 40) return;
+    lastWheelAt = now;
+    send({ type: 'input_event', event: { kind: 'wheel', deltaX: e.deltaX, deltaY: e.deltaY } });
+  }, { passive: false });
   screen.addEventListener('keydown', e => {
     if (!controlEnabled) return;
     e.preventDefault();
