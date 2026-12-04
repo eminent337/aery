@@ -20,6 +20,7 @@ import {
 import type { OutputMeta } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
 import { assertPublicUrl } from "../security/ssrf-guard";
+import { ProjectorBridge } from "../hub/projector-bridge";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -498,6 +499,7 @@ return await page.evaluate((cfg) => {
 		try {
 			const pages = await browser.pages();
 			const page = pages[0] ?? (await browser.newPage());
+			ProjectorBridge.getInstance().registerPage(`human_login:${name}`, `Human Login (${name})`, page);
 			await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
 			onUpdate?.({
 				content: [

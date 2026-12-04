@@ -380,6 +380,29 @@ export class ProjectorBridge {
 			this.#activeCdp = cdp;
 			this.#activeCdpPageId = targetId;
 			this.#activeFrameHandler = onFrame;
+
+			// Emit an immediate snapshot so static / already-loaded pages appear right away
+			// instead of waiting for the next compositor frame from Page.startScreencast.
+			try {
+				const shot = (await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 65 })) as {
+					data?: string;
+				};
+				if (shot?.data && this.#activeCdp === cdp) {
+					let url = "";
+					try {
+						url = entry.page.url();
+					} catch {}
+					const frame = {
+						pageId: targetId,
+						url,
+						title: entry.title,
+						data: shot.data,
+						timestamp: Date.now(),
+					};
+					this.#lastFrameByPage.set(targetId, frame);
+					this.#emit("projector_frame", frame);
+				}
+			} catch {}
 		} catch {
 			await this.#stopScreencast();
 		}

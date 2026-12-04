@@ -247,6 +247,9 @@ export function renderProjectorHtml(): string {
     ).join('');
     const active = pages.find(p => p.id === state.selectedPageId) || pages[0];
     if (active && active.url) urlBar.textContent = active.url;
+    if (screen.style.display === 'none') {
+      emptyScreen.textContent = 'Connected to ' + (active ? (active.label || active.id) : 'page') + ' - waiting for frame...';
+    }
   }
 
   function renderActivity(items) {
