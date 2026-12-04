@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { postmortem } from "@aryee337/aery-utils";
 import type { Browser, Page } from "puppeteer-core";
+import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 import type { GmailLabel, GmailMessageDetail, GmailMessageSummary, GmailProfile } from "./gmail";
 
@@ -241,6 +242,12 @@ export class GmailBrowserClient {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
 		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page });
+		const emailLabel = this.#knownEmail ?? path.basename(this.#profileDir);
+		const pageId = `gmail:${emailLabel}`;
+		ProjectorBridge.getInstance().registerPage(pageId, `Gmail (${emailLabel})`, page);
+		browser.on("disconnected", () => {
+			ProjectorBridge.getInstance().unregisterPage(pageId);
+		});
 		return page;
 	}
 
