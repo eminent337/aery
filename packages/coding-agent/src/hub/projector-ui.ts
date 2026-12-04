@@ -72,6 +72,9 @@ export function renderProjectorHtml(): string {
     display: grid;
     grid-template-columns: 1fr 420px;
   }
+  main.sidebar-collapsed {
+    grid-template-columns: 1fr 34px;
+  }
   .stage {
     position: relative;
     display: flex;
@@ -104,10 +107,44 @@ export function renderProjectorHtml(): string {
     border-left: 1px solid var(--border);
     background: var(--panel);
   }
+  aside.collapsed .tabs,
+  aside.collapsed .panel {
+    display: none !important;
+  }
+  .collapse-strip {
+    display: none;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+  }
+  .collapse-strip:hover {
+    color: var(--accent);
+    background: var(--panel-alt);
+  }
+  aside.collapsed .collapse-strip {
+    display: flex;
+  }
   .tabs {
     display: flex;
     border-bottom: 1px solid var(--border);
   }
+  .collapse-btn {
+    border: none;
+    border-left: 1px solid var(--border);
+    border-radius: 0;
+    padding: 0 0.7rem;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .collapse-btn:hover { color: var(--accent); background: var(--panel-alt); }
   .tab {
     flex: 1;
     border: none;
@@ -188,17 +225,20 @@ export function renderProjectorHtml(): string {
   <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
+  <button id="sidebar-toggle-btn" title="Collapse or expand Activity & Changes pane">Hide Panel</button>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
 </header>
-<main>
+<main id="layout">
   <section class="stage">
     <img id="screen" tabindex="0" alt="Agent Browser Viewport" />
     <div id="empty-screen">Waiting for Aery to open a browser page (Gmail or Browser tool).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
-  <aside>
+  <aside id="sidebar">
+    <div id="collapse-strip" class="collapse-strip" title="Click to expand Activity & Changes">Activity &amp; Changes</div>
     <div class="tabs">
       <button class="tab active" data-tab="activity">Activity</button>
       <button class="tab" data-tab="changes">Changes</button>
+      <button id="collapse-btn" class="collapse-btn" title="Collapse pane">&raquo;</button>
     </div>
     <div id="panel-activity" class="panel active"></div>
     <div id="panel-changes" class="panel">
@@ -219,7 +259,23 @@ export function renderProjectorHtml(): string {
   const controlBtn = document.getElementById('control-btn');
   const activityEl = document.getElementById('panel-activity');
   const changesEl = document.getElementById('changes-list');
+  const layoutEl = document.getElementById('layout');
+  const sidebarEl = document.getElementById('sidebar');
+  const sidebarToggleBtn = document.getElementById('sidebar-toggle-btn');
+  const collapseBtn = document.getElementById('collapse-btn');
+  const collapseStrip = document.getElementById('collapse-strip');
   let controlEnabled = false;
+  let sidebarCollapsed = false;
+
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    layoutEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+    sidebarEl.classList.toggle('collapsed', sidebarCollapsed);
+    sidebarToggleBtn.textContent = sidebarCollapsed ? 'Show Panel' : 'Hide Panel';
+  }
+  sidebarToggleBtn.addEventListener('click', toggleSidebar);
+  collapseBtn.addEventListener('click', toggleSidebar);
+  collapseStrip.addEventListener('click', toggleSidebar);
 
   function send(msg) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
