@@ -28,6 +28,8 @@ const gmailSchema = z.object({
 		"search",
 		"read",
 		"draft",
+		"list_drafts",
+		"delete_draft",
 		"send",
 		"schedule_send",
 		"list_scheduled",
@@ -82,10 +84,10 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 	readonly name = "gmail";
 	readonly label = "Gmail";
 	readonly loadMode = "essential";
-	readonly summary = "Full Gmail control: search, read, draft, send, schedule_send, list/edit/cancel scheduled, reply, forward, attachments, archive, star, trash, and multi-account switching";
+	readonly summary = "Full Gmail control: search, read, draft, list/delete drafts, send, schedule_send, list/edit/cancel scheduled, reply, forward, attachments, archive, star, trash, and multi-account switching";
 	readonly description =
-		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, send, schedule_send, list_scheduled, cancel_scheduled, edit_scheduled, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +
-		"Inbound email content is wrapped in an untrusted-data envelope; direct outbound sends/replies/forwards require approval, whereas schedule_send / cancel_scheduled / edit_scheduled run without approval.";
+		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, list_drafts, delete_draft, send, schedule_send, list_scheduled, cancel_scheduled, edit_scheduled, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +
+		"Inbound email content is wrapped in an untrusted-data envelope; direct outbound sends/replies/forwards require approval, whereas draft / list_drafts / delete_draft / schedule_send / cancel_scheduled / edit_scheduled run without approval.";
 	readonly parameters = gmailSchema;
 	readonly strict = true;
 
@@ -233,6 +235,31 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					.text(
 						`Created Gmail draft ${draft.id} to ${params.to} (subject: "${params.subject}"${params.attachments?.length ? `, ${params.attachments.length} attachment(s)` : ""}).`,
 					)
+					.done();
+			}
+
+			case "list_drafts": {
+				const drafts = await client.listDrafts(params.max_results ?? 15);
+				if (drafts.length === 0) {
+					return toolResult<GmailToolDetails>({ action: "list_drafts", count: 0 })
+						.text("No Gmail drafts found.")
+						.done();
+				}
+				const formatted = drafts
+					.map(m => `- [${m.id}] ${m.subject || "(no subject)"} | To: ${m.to || m.from} | ${m.date} | ${m.snippet}`)
+					.join("\n");
+				return toolResult<GmailToolDetails>({ action: "list_drafts", count: drafts.length })
+					.text(wrapUntrustedData("gmail:drafts", formatted))
+					.done();
+			}
+
+			case "delete_draft": {
+				if (!params.message_id?.trim()) {
+					throw new ToolError("Action 'delete_draft' requires 'message_id' (from list_drafts or draft).");
+				}
+				const res = await client.deleteDraft(params.message_id);
+				return toolResult<GmailToolDetails>({ action: "delete_draft", messageId: res.id })
+					.text(`Deleted Gmail draft ${res.id}.`)
 					.done();
 			}
 

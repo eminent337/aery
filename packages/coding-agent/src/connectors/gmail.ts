@@ -503,7 +503,11 @@ export class GmailClient {
 		if (!res.ok) {
 			throw new Error(`Gmail API error (${res.status}): ${await res.text()}`);
 		}
-		return (await res.json()) as T;
+		if (res.status === 204) {
+			return undefined as T;
+		}
+		const text = await res.text();
+		return (text ? JSON.parse(text) : undefined) as T;
 	}
 
 	async getProfile(): Promise<GmailProfile> {
@@ -596,6 +600,32 @@ export class GmailClient {
 			}),
 		});
 		return { id: data.id, messageId: data.message?.id ?? "" };
+	}
+
+	async listDrafts(maxResults = 15): Promise<GmailMessageSummary[]> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.listDrafts(maxResults);
+		return this.searchMessages({ query: "in:drafts", maxResults });
+	}
+
+	async deleteDraft(draftOrMessageId: string): Promise<{ id: string; deleted: boolean }> {
+		const cleanId = draftOrMessageId.trim();
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.deleteDraft(cleanId);
+		try {
+			await this.#request<void>(`/drafts/${encodeURIComponent(cleanId)}`, { method: "DELETE" });
+			return { id: cleanId, deleted: true };
+		} catch (err) {
+			const list = await this.#request<{ drafts?: Array<{ id: string; message?: { id?: string; threadId?: string } }> }>(
+				"/drafts?maxResults=100",
+			);
+			const match = (list.drafts ?? []).find(
+				d => d.id === cleanId || d.message?.id === cleanId || d.message?.threadId === cleanId,
+			);
+			if (!match) throw err;
+			await this.#request<void>(`/drafts/${encodeURIComponent(match.id)}`, { method: "DELETE" });
+			return { id: cleanId, deleted: true };
+		}
 	}
 
 	async sendMessage(input: GmailComposeInput): Promise<{ id: string; threadId: string }> {

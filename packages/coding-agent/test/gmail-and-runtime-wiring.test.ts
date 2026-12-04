@@ -971,4 +971,59 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(runText).toContain("echo=[REDACTED:STRIPE_API_KEY]");
 		expect(runText).not.toContain(rawSecret);
 	});
+
+	test("GmailTool exposes list_drafts and delete_draft and GmailClient.deleteDraft handles draft/message IDs", async () => {
+		const tool = new GmailTool({ cwd: process.cwd() } as ToolSession);
+		expect(tool.parameters.shape.action.options).toContain("list_drafts");
+		expect(tool.parameters.shape.action.options).toContain("delete_draft");
+		await expect(tool.execute("tc-del-draft-missing", { action: "delete_draft" })).rejects.toThrow(/requires 'message_id'/);
+
+		const dir = makeTempDir("aery-gmail-draft-del-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+		store.save({ accessToken: "tok", expiresAt: Date.now() + 60_000, email: "user@gmail.com" });
+
+		const calls: Array<{ url: string; method: string }> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			calls.push({ url, method });
+			if (url.includes("/messages?") && url.includes("in%3Adrafts")) {
+				return new Response(JSON.stringify({ messages: [{ id: "m-draft-1", threadId: "t-1" }] }), { status: 200 });
+			}
+			if (url.includes("/messages/m-draft-1")) {
+				return new Response(
+					JSON.stringify({
+						id: "m-draft-1",
+						threadId: "t-1",
+						snippet: "Draft snippet",
+						payload: { headers: [{ name: "Subject", value: "Unsent Idea" }, { name: "To", value: "a@b.com" }] },
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/drafts/m-draft-1") && method === "DELETE") {
+				return new Response(JSON.stringify({ error: { code: 404, message: "Not Found" } }), { status: 404 });
+			}
+			if (url.includes("/drafts?maxResults=100")) {
+				return new Response(
+					JSON.stringify({ drafts: [{ id: "d-real-1", message: { id: "m-draft-1", threadId: "t-1" } }] }),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/drafts/d-real-1") && method === "DELETE") {
+				return new Response("", { status: 204 });
+			}
+			return new Response("not found", { status: 404 });
+		};
+
+		const client = new GmailClient(store, mockFetch);
+		const drafts = await client.listDrafts(5);
+		expect(drafts).toHaveLength(1);
+		expect(drafts[0].id).toBe("m-draft-1");
+		expect(drafts[0].subject).toBe("Unsent Idea");
+
+		const deleted = await client.deleteDraft("m-draft-1");
+		expect(deleted).toEqual({ id: "m-draft-1", deleted: true });
+		expect(calls.some(c => c.url.endsWith("/drafts/d-real-1") && c.method === "DELETE")).toBe(true);
+	});
 });

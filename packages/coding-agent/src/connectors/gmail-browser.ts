@@ -611,6 +611,41 @@ export class GmailBrowserClient {
 		return this.searchMessages({ query: "in:scheduled", maxResults });
 	}
 
+	async listDrafts(maxResults = 15): Promise<GmailMessageSummary[]> {
+		return this.searchMessages({ query: "in:drafts", maxResults });
+	}
+
+	async deleteDraft(messageId: string): Promise<{ id: string; deleted: boolean }> {
+		const cleanId = messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#drafts/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			const discardBox = await this.#pollBox(
+				page,
+				() => {
+					const nodes = Array.from(
+						document.querySelectorAll(
+							'div[role="button"][aria-label*="Discard draft" i], button[aria-label*="Discard draft" i], div[role="button"][data-tooltip*="Discard draft" i]',
+						),
+					);
+					const btn = nodes.find(el => {
+						const r = el.getBoundingClientRect();
+						return r.width > 0 && r.height > 0;
+					});
+					if (!btn) return null;
+					const r = btn.getBoundingClientRect();
+					return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+				},
+				8_000,
+			);
+			if (!discardBox) {
+				throw new Error(`Could not find 'Discard draft' button for draft ${cleanId}.`);
+			}
+			await page.mouse.click(discardBox.x, discardBox.y);
+			await new Promise(r => setTimeout(r, 1_500));
+			return { id: cleanId, deleted: true };
+		});
+	}
+
 	async cancelScheduled(messageId: string): Promise<{ id: string; convertedToDraft: boolean }> {
 		const cleanId = messageId.trim();
 		const url = `https://mail.google.com/mail/u/0/#scheduled/${encodeURIComponent(cleanId)}`;
