@@ -6,6 +6,7 @@ import { expandPath } from "../path-utils";
 import { ToolAbortError, ToolError } from "../tool-errors";
 import { pickElectronTarget } from "./attach";
 import { type BrowserHandle, type BrowserKindTag, holdBrowser, releaseBrowser } from "./registry";
+import { ProjectorBridge } from "../../hub/projector-bridge";
 import type {
 	ReadyInfo,
 	RunErrorPayload,
@@ -164,7 +165,20 @@ export async function acquireTab(
 	};
 	worker.onMessage(msg => handleTabMessage(tab, msg));
 	tabs.set(name, tab);
+	void registerTabInProjector(name, browser, info.targetId);
 	return { tab, created: true };
+}
+
+async function registerTabInProjector(name: string, browser: BrowserHandle, targetId: string): Promise<void> {
+	try {
+		const target = browser.browser
+			.targets()
+			.find(t => (t as unknown as { _targetId?: string })._targetId === targetId);
+		const page = (await target?.page()) ?? (await browser.browser.pages())[0];
+		if (page && tabs.get(name)?.state === "alive") {
+			ProjectorBridge.getInstance().registerPage(`browser:${name}`, `Browser (${name})`, page);
+		}
+	} catch {}
 }
 
 export async function runInTab(name: string, opts: RunInTabOptions): Promise<RunResultOk> {
@@ -242,6 +256,7 @@ export async function releaseTab(name: string, opts: ReleaseTabOptions = {}): Pr
 	if (forced && tab.kindTag === "headless") await closeOrphanTarget(tab);
 	await releaseBrowser(tab.browser, { kill: opts.kill ?? false });
 	tabs.delete(name);
+	ProjectorBridge.getInstance().unregisterPage(`browser:${name}`);
 	return true;
 }
 
