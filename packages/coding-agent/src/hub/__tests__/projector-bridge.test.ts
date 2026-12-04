@@ -118,6 +118,14 @@ describe("ProjectorBridge", () => {
 
 		await bridge.dispatchInput({ kind: "wheel", deltaX: 0, deltaY: 120 });
 		expect(page.mouse.wheel).toHaveBeenCalledWith({ deltaX: 0, deltaY: 120 });
+
+		await bridge.dispatchInput({ kind: "key", key: "a", modifiers: ["Control"] });
+		expect(page.keyboard.down).toHaveBeenCalledWith("Control");
+		expect(page.keyboard.press).toHaveBeenCalledWith("a");
+		expect(page.keyboard.up).toHaveBeenCalledWith("Control");
+
+		await bridge.dispatchInput({ kind: "key", text: "pasted p@ss word" });
+		expect(page.keyboard.type).toHaveBeenCalledWith("pasted p@ss word");
 	});
 
 	it("caps activity history at 200 items and redacts sensitive vault tool arguments", () => {

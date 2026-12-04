@@ -36,7 +36,7 @@ export type ProjectorInputEvent =
 	| { kind: "mouseup"; x: number; y: number }
 	| { kind: "move"; x: number; y: number }
 	| { kind: "wheel"; deltaX: number; deltaY: number }
-	| { kind: "key"; key?: string; text?: string };
+	| { kind: "key"; key?: string; text?: string; modifiers?: Array<"Control" | "Alt" | "Meta" | "Shift"> };
 
 export type ProjectorListener = (type: string, payload: unknown) => void;
 
@@ -244,10 +244,16 @@ export class ProjectorBridge {
 			} else if (event.kind === "wheel") {
 				await target.page.mouse.wheel({ deltaX: event.deltaX, deltaY: event.deltaY });
 			} else if (event.kind === "key") {
-				if (event.text) {
+				const mods = (event.modifiers ?? []).filter(m => ["Control", "Alt", "Meta", "Shift"].includes(m));
+				if (event.text && mods.length === 0) {
 					await target.page.keyboard.type(event.text);
 				} else if (event.key) {
-					await target.page.keyboard.press(event.key as any);
+					for (const m of mods) await target.page.keyboard.down(m as any);
+					try {
+						await target.page.keyboard.press(event.key as any);
+					} finally {
+						for (const m of [...mods].reverse()) await target.page.keyboard.up(m as any);
+					}
 				}
 			}
 		} catch {}

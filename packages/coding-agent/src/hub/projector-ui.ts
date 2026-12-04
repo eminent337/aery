@@ -314,6 +314,10 @@ export function renderProjectorHtml(): string {
     controlBtn.textContent = controlEnabled ? 'Take Control: ON' : 'Read-Only';
     controlBtn.className = 'pill ' + (controlEnabled ? 'control' : 'readonly');
     screen.className = controlEnabled ? 'interactive' : '';
+    if (controlEnabled) {
+      controlBtn.blur();
+      screen.focus();
+    }
   }
 
   function esc(s) {
@@ -471,11 +475,34 @@ export function renderProjectorHtml(): string {
     lastWheelAt = now;
     send({ type: 'input_event', event: { kind: 'wheel', deltaX: e.deltaX, deltaY: e.deltaY } });
   }, { passive: false });
-  screen.addEventListener('keydown', e => {
-    if (!controlEnabled) return;
+  const MODIFIER_KEYS = ['Control', 'Alt', 'Meta', 'Shift', 'CapsLock', 'AltGraph'];
+  function isLocalField(el) {
+    return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT');
+  }
+  // Keyboard goes to the agent browser whenever Take Control is ON (no need to keep the image focused).
+  document.addEventListener('keydown', e => {
+    if (!controlEnabled || isLocalField(document.activeElement)) return;
+    if (MODIFIER_KEYS.includes(e.key)) return;
+    const mods = [];
+    if (e.ctrlKey) mods.push('Control');
+    if (e.altKey) mods.push('Alt');
+    if (e.metaKey) mods.push('Meta');
+    // Let Ctrl/Cmd+V fall through so the paste event below can forward clipboard text.
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
     e.preventDefault();
-    if (e.key.length === 1) send({ type: 'input_event', event: { kind: 'key', text: e.key } });
-    else send({ type: 'input_event', event: { kind: 'key', key: e.key } });
+    if (e.key.length === 1 && mods.length === 0) {
+      send({ type: 'input_event', event: { kind: 'key', text: e.key } });
+    } else {
+      if (e.shiftKey && e.key.length !== 1) mods.push('Shift');
+      send({ type: 'input_event', event: { kind: 'key', key: e.key, modifiers: mods } });
+    }
+  });
+  document.addEventListener('paste', e => {
+    if (!controlEnabled || isLocalField(document.activeElement)) return;
+    const text = e.clipboardData ? e.clipboardData.getData('text') : '';
+    if (!text) return;
+    e.preventDefault();
+    send({ type: 'input_event', event: { kind: 'key', text } });
   });
 })();
 </script>
