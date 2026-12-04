@@ -245,6 +245,7 @@ export function sanitizeRenderedLines(lines: string[]): string[] {
 		if (
 			line.includes("\n") ||
 			line.includes("\r") ||
+			line.includes("\t") ||
 			line.includes("\v") ||
 			line.includes("\f") ||
 			DANGEROUS_CSI_RE.test(line)
@@ -269,7 +270,7 @@ export function sanitizeRenderedLines(lines: string[]): string[] {
 		}
 		const parts = raw.split(/\r\n|\n/);
 		for (let j = 0; j < parts.length; j++) {
-			const cleaned = parts[j]!.replace(/[\r\v\f]/g, "").replace(DANGEROUS_CSI_RE, "");
+			const cleaned = parts[j]!.replace(/\t/g, "  ").replace(/[\r\v\f]/g, "").replace(DANGEROUS_CSI_RE, "");
 			out.push(cleaned);
 		}
 	}
@@ -396,6 +397,7 @@ export class TUI extends Container {
 	#suppressNextSuffixScroll = false;
 	#nativeScrollbackDirty = false;
 	#fullRedrawCount = 0;
+	#diffCountSinceAnchor = 0;
 	#clearScrollbackOnNextRender = false;
 	#forceViewportRepaintOnNextRender = false;
 	#allowUnknownViewportMutationOnNextRender = false;
@@ -1933,6 +1935,7 @@ export class TUI extends Container {
 		this.terminal.write(buffer);
 
 		this.#maxLinesRendered = options.clearViewport ? lines.length : Math.max(this.#maxLinesRendered, lines.length);
+		this.#diffCountSinceAnchor = 0;
 		if (options.clearScrollback) {
 			this.#scrollbackHighWater = 0;
 			this.#suppressNextSuffixScroll = lines.length > height;
@@ -1977,6 +1980,7 @@ export class TUI extends Container {
 		this.terminal.write(buffer);
 
 		this.#maxLinesRendered = lines.length;
+		this.#diffCountSinceAnchor = 0;
 		this.#commit(lines, width, height, viewportTop, toRow);
 	}
 
@@ -2123,7 +2127,9 @@ export class TUI extends Container {
 			const preTargetRow = moveTargetRow - viewportTop;
 			const shrinkLines = Math.max(0, this.#previousLines.length - lines.length);
 			const endScreenRow = Math.max(0, lines.length - 1 - viewportTop);
+			const periodicAnchor = lines.length <= height && this.#diffCountSinceAnchor >= 32;
 			if (
+				periodicAnchor ||
 				preScreenRow < 0 ||
 				preScreenRow >= height ||
 				preTargetRow < 0 ||
@@ -2133,6 +2139,7 @@ export class TUI extends Container {
 				return;
 			}
 		}
+		this.#diffCountSinceAnchor += 1;
 
 		let buffer = PAINT_BEGIN;
 

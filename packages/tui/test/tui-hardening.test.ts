@@ -92,4 +92,9 @@ describe("TUI fold-up and corruption hardening", () => {
 		expect(screen[9]).toBe("");
 		tui.stop();
 	});
+
+	test("sanitizeRenderedLines expands literal tabs so terminal tab-stops never cause wrap drift", () => {
+		const out = sanitizeRenderedLines(["col1\tcol2\tcol3"]);
+		expect(out).toEqual(["col1  col2  col3"]);
+	});
 });
