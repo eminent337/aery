@@ -551,11 +551,11 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			vault.close();
 		}
 
-		// Verify Connect tab includes Slack, Telegram, WhatsApp, and Gmail
+		// Verify Connect tab includes Slack, Telegram, WhatsApp, Gmail, and LinkedIn
 		const connectMgr = new ConnectStateManager(process.cwd());
 		const platforms = await connectMgr.loadPlatforms();
 		const platformIds = platforms.map(p => p.id);
-		expect(platformIds).toEqual(["slack", "telegram", "whatsapp", "gmail"]);
+		expect(platformIds).toEqual(["slack", "telegram", "whatsapp", "gmail", "linkedin"]);
 	});
 
 	test("WhatsAppTool normalizes phone numbers, reports status, and blocks external send via TrustGate", async () => {
@@ -732,7 +732,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(store.load()).toBeNull();
 	});
 
-	test("Gmail schedule_send formats dates/times cleanly and enforces TrustGate on schedule_send, reply, and forward", async () => {
+	test("Gmail schedule_send runs without approval while reply and forward enforce TrustGate", async () => {
 		const morning = formatGmailScheduleParts("2026-12-02 09:05");
 		expect(morning.dateStr).toBe("Dec 2, 2026");
 		expect(morning.timeStr).toBe("9:05 AM");
@@ -749,7 +749,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 				body: "Checking in",
 				send_at: "2026-12-02 09:00",
 			}),
-		).rejects.toThrow(/TrustGate/);
+		).rejects.toThrow(/Browser Sign-In/);
 		await expect(
 			tool.execute("g-reply-1", {
 				action: "reply",

@@ -30,6 +30,9 @@ const gmailSchema = z.object({
 		"draft",
 		"send",
 		"schedule_send",
+		"list_scheduled",
+		"cancel_scheduled",
+		"edit_scheduled",
 		"reply",
 		"forward",
 		"archive",
@@ -79,10 +82,10 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 	readonly name = "gmail";
 	readonly label = "Gmail";
 	readonly loadMode = "essential";
-	readonly summary = "Full Gmail control: search, read, draft, send, schedule_send, reply, forward, attachments, archive, star, trash, and multi-account switching";
+	readonly summary = "Full Gmail control: search, read, draft, send, schedule_send, list/edit/cancel scheduled, reply, forward, attachments, archive, star, trash, and multi-account switching";
 	readonly description =
-		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, send, schedule_send, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +
-		"Inbound email content is wrapped in an untrusted-data envelope; outbound sends/schedules/replies/forwards require TrustGate confirmation (or pass draft_only=true).";
+		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, send, schedule_send, list_scheduled, cancel_scheduled, edit_scheduled, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +
+		"Inbound email content is wrapped in an untrusted-data envelope; direct outbound sends/replies/forwards require approval, whereas schedule_send / cancel_scheduled / edit_scheduled run without approval.";
 	readonly parameters = gmailSchema;
 	readonly strict = true;
 
@@ -283,33 +286,6 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				if (!params.to || !params.subject || !params.body || !params.send_at) {
 					throw new ToolError("Action 'schedule_send' requires 'to', 'subject', 'body', and 'send_at'.");
 				}
-				const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
-				const gate = new TrustGate({ rules });
-				const decision = gate.evaluate(
-					{
-						action: "gmail:schedule_send",
-						args: { to: params.to, subject: params.subject, send_at: params.send_at },
-						confirmToken: params.confirm_token,
-					},
-					"confirm",
-				);
-				if (decision.status !== "allowed") {
-					if (_ctx?.hasUI && _ctx.ui) {
-						const ALLOW = `✓ Schedule email to ${params.to} for ${params.send_at}`;
-						const choice = await _ctx.ui.select(
-							`Allow Aery to schedule Gmail to ${params.to} for ${params.send_at}?\nSubject: "${params.subject}"`,
-							[ALLOW, "✖ Cancel"],
-							{ signal: _signal },
-						);
-						if (choice !== ALLOW) {
-							throw new ToolError(`User cancelled Gmail schedule_send to ${params.to}.`);
-						}
-					} else {
-						throw new ToolError(
-							`Gmail schedule_send blocked by TrustGate (${decision.reason}). Ask the user to confirm scheduling an email to ${params.to} for ${params.send_at}, or create a draft first using action="draft".`,
-						);
-					}
-				}
 				const scheduled = await client.scheduleSend({
 					to: params.to,
 					cc: params.cc,
@@ -321,6 +297,63 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				});
 				return toolResult<GmailToolDetails>({ action: "schedule_send", messageId: scheduled.id })
 					.text(`Scheduled Gmail message ${scheduled.id} to ${params.to} for ${scheduled.scheduledFor}.`)
+					.done();
+			}
+
+			case "list_scheduled": {
+				const messages =
+					client instanceof GmailBrowserClient
+						? await client.listScheduled(params.max_results ?? 15)
+						: await client.searchMessages({ query: "in:scheduled", maxResults: params.max_results ?? 15 });
+				if (messages.length === 0) {
+					return toolResult<GmailToolDetails>({ action: "list_scheduled", count: 0 })
+						.text("No scheduled Gmail messages found.")
+						.done();
+				}
+				const formatted = messages
+					.map(m => `- [${m.id}] ${m.subject || "(no subject)"} | From/To: ${m.from || m.to} | ${m.date} | ${m.snippet}`)
+					.join("\n");
+				return toolResult<GmailToolDetails>({ action: "list_scheduled", count: messages.length })
+					.text(wrapUntrustedData("gmail:scheduled", formatted))
+					.done();
+			}
+
+			case "cancel_scheduled": {
+				if (!params.message_id?.trim()) {
+					throw new ToolError("Action 'cancel_scheduled' requires 'message_id' (from list_scheduled).");
+				}
+				if (!(client instanceof GmailBrowserClient)) {
+					throw new ToolError("Action 'cancel_scheduled' requires a connected Gmail Browser session.");
+				}
+				const res = await client.cancelScheduled(params.message_id);
+				return toolResult<GmailToolDetails>({ action: "cancel_scheduled", messageId: res.id })
+					.text(`Cancelled scheduled send for ${res.id} and converted it back to an editable draft.`)
+					.done();
+			}
+
+			case "edit_scheduled": {
+				if (!params.message_id?.trim()) {
+					throw new ToolError("Action 'edit_scheduled' requires 'message_id' (from list_scheduled).");
+				}
+				if (!(client instanceof GmailBrowserClient)) {
+					throw new ToolError("Action 'edit_scheduled' requires a connected Gmail Browser session.");
+				}
+				const res = await client.editScheduled({
+					messageId: params.message_id,
+					to: params.to,
+					cc: params.cc,
+					bcc: params.bcc,
+					subject: params.subject,
+					body: params.body,
+					attachments: params.attachments,
+					sendAt: params.send_at,
+				});
+				return toolResult<GmailToolDetails>({ action: "edit_scheduled", messageId: res.id })
+					.text(
+						res.mode === "scheduled"
+							? `Updated and rescheduled Gmail message ${res.id} for ${res.scheduledFor}.`
+							: `Cancelled schedule and updated Gmail draft ${res.id}.`,
+					)
 					.done();
 			}
 

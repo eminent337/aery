@@ -393,6 +393,124 @@ export class GmailBrowserClient {
 		});
 	}
 
+	async #scheduleComposeOnPage(page: Page, sendAt: string): Promise<{ scheduledFor: string }> {
+		const { dateStr, timeStr, iso } = formatGmailScheduleParts(sendAt);
+
+		// 1. Click visible "More send options" dropdown using real mouse events (Closure UI requires mousedown/mouseup)
+		const moreBox = await page.evaluate(() => {
+			const btns = Array.from(
+				document.querySelectorAll('div[aria-label="More send options"], div[data-tooltip="More send options"]'),
+			);
+			const vis = btns.find(b => b.getBoundingClientRect().width > 0);
+			if (!vis) return null;
+			const r = vis.getBoundingClientRect();
+			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+		});
+		if (!moreBox) {
+			throw new Error("Could not find Gmail 'More send options' dropdown for Schedule Send.");
+		}
+		await page.mouse.click(moreBox.x, moreBox.y);
+		await new Promise(r => setTimeout(r, 700));
+
+		// 2. Click visible "Schedule send" menu item
+		const schedBox = await page.evaluate(() => {
+			const items = Array.from(document.querySelectorAll('div[selector="scheduledSend"], div[role="menuitem"]'));
+			const vis = items.find(
+				el => /schedule send/i.test(el.textContent ?? "") && el.getBoundingClientRect().width > 0,
+			);
+			if (!vis) return null;
+			const r = vis.getBoundingClientRect();
+			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+		});
+		if (!schedBox) {
+			throw new Error("Could not find 'Schedule send' menu item in Gmail.");
+		}
+		await page.mouse.click(schedBox.x, schedBox.y);
+		await new Promise(r => setTimeout(r, 1_200));
+
+		// 3. Click "Pick date & time" / "Select date and time" (supports en-US and en-GB locales)
+		const pickBox = await page.evaluate(() => {
+			const nodes = Array.from(document.querySelectorAll('button, div[role="button"], div[role="menuitem"], div'));
+			const pick = nodes.find(
+				el =>
+					/^(pick|select|choose)\s+date\s*(&|and)\s*time$/i.test((el.textContent ?? "").trim()) &&
+					el.children.length <= 2 &&
+					el.getBoundingClientRect().width > 0,
+			);
+			if (!pick) return null;
+			const r = pick.getBoundingClientRect();
+			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+		});
+		if (!pickBox) {
+			throw new Error("Could not find 'Pick date & time' / 'Select date and time' button in Gmail Schedule Send modal.");
+		}
+		await page.mouse.click(pickBox.x, pickBox.y);
+		await new Promise(r => setTimeout(r, 1_000));
+
+		// 4. Fill Date and Time inputs inside the active Schedule Send dialog (auto-match Gmail locale format)
+		const inputInfo = await page.evaluate(() => {
+			const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
+				d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
+			);
+			const modal = dialogs[dialogs.length - 1] ?? document;
+			const inputs = Array.from(modal.querySelectorAll('input[type="text"], input:not([type])')).filter(
+				el => el.getBoundingClientRect().width > 0,
+			) as HTMLInputElement[];
+			return inputs.slice(0, 2).map(el => {
+				const r = el.getBoundingClientRect();
+				return { x: r.x + r.width / 2, y: r.y + r.height / 2, value: el.value };
+			});
+		});
+		if (inputInfo.length < 2) {
+			throw new Error("Could not locate date/time inputs in Gmail Schedule Send dialog.");
+		}
+		const parsedDate = new Date(sendAt.trim());
+		const existingDateVal = inputInfo[0]!.value ?? "";
+		const existingTimeVal = inputInfo[1]!.value ?? "";
+		const useDayFirst = /^\d{1,2}\s+[A-Za-z]/.test(existingDateVal);
+		const finalDateStr = useDayFirst
+			? `${parsedDate.getDate()} ${MONTHS_SHORT[parsedDate.getMonth()]} ${parsedDate.getFullYear()}`
+			: dateStr;
+		const use24Hour = Boolean(existingTimeVal) && !/[ap]m/i.test(existingTimeVal);
+		const finalTimeStr = use24Hour
+			? `${String(parsedDate.getHours()).padStart(2, "0")}:${String(parsedDate.getMinutes()).padStart(2, "0")}`
+			: timeStr;
+
+		await page.mouse.click(inputInfo[0]!.x, inputInfo[0]!.y, { clickCount: 3 });
+		await page.keyboard.down("Control");
+		await page.keyboard.press("a");
+		await page.keyboard.up("Control");
+		await page.keyboard.type(finalDateStr, { delay: 15 });
+
+		await page.mouse.click(inputInfo[1]!.x, inputInfo[1]!.y, { clickCount: 3 });
+		await page.keyboard.down("Control");
+		await page.keyboard.press("a");
+		await page.keyboard.up("Control");
+		await page.keyboard.type(finalTimeStr, { delay: 15 });
+		await new Promise(r => setTimeout(r, 500));
+
+		// 5. Click confirm "Schedule send" button inside the modal
+		const confirmBox = await page.evaluate(() => {
+			const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
+				d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
+			);
+			const modal = dialogs[dialogs.length - 1] ?? document;
+			const btns = Array.from(modal.querySelectorAll('button, div[role="button"]'));
+			const confirmBtn = btns.find(
+				el => /^schedule send$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
+			);
+			if (!confirmBtn) return null;
+			const r = confirmBtn.getBoundingClientRect();
+			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+		});
+		if (!confirmBox) {
+			throw new Error("Could not click confirm 'Schedule send' button.");
+		}
+		await page.mouse.click(confirmBox.x, confirmBox.y);
+		await new Promise(r => setTimeout(r, 3_000));
+		return { scheduledFor: `${finalDateStr} ${finalTimeStr} (${iso})` };
+	}
+
 	async scheduleSend(options: {
 		to: string;
 		subject: string;
@@ -402,126 +520,107 @@ export class GmailBrowserClient {
 		bcc?: string;
 		attachments?: string[];
 	}): Promise<{ id: string; scheduledFor: string }> {
-		const { dateStr, timeStr, iso } = formatGmailScheduleParts(options.sendAt);
+		formatGmailScheduleParts(options.sendAt);
 		return this.#withGmailPage(`${GMAIL_INBOX_URL}?compose=new`, async page => {
 			await this.#fillComposeDialog(page, options);
+			const { scheduledFor } = await this.#scheduleComposeOnPage(page, options.sendAt);
+			return { id: `browser-scheduled-${Date.now()}`, scheduledFor };
+		});
+	}
 
-			// 1. Click visible "More send options" dropdown using real mouse events (Closure UI requires mousedown/mouseup)
-			const moreBox = await page.evaluate(() => {
-				const btns = Array.from(
-					document.querySelectorAll('div[aria-label="More send options"], div[data-tooltip="More send options"]'),
+	async listScheduled(maxResults = 15): Promise<GmailMessageSummary[]> {
+		return this.searchMessages({ query: "in:scheduled", maxResults });
+	}
+
+	async cancelScheduled(messageId: string): Promise<{ id: string; convertedToDraft: boolean }> {
+		const cleanId = messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#scheduled/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 800));
+			const cancelBox = await page.evaluate(() => {
+				const nodes = Array.from(document.querySelectorAll('button, div[role="button"], span[role="button"]'));
+				const btn = nodes.find(
+					el => /^cancel send$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
 				);
-				const vis = btns.find(b => b.getBoundingClientRect().width > 0);
-				if (!vis) return null;
-				const r = vis.getBoundingClientRect();
+				if (!btn) return null;
+				const r = btn.getBoundingClientRect();
 				return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 			});
-			if (!moreBox) {
-				throw new Error("Could not find Gmail 'More send options' dropdown for Schedule Send.");
+			if (!cancelBox) {
+				throw new Error(`Could not find 'Cancel send' button for scheduled email ${cleanId}.`);
 			}
-			await page.mouse.click(moreBox.x, moreBox.y);
-			await new Promise(r => setTimeout(r, 700));
+			await page.mouse.click(cancelBox.x, cancelBox.y);
+			await new Promise(r => setTimeout(r, 2_000));
+			return { id: cleanId, convertedToDraft: true };
+		});
+	}
 
-			// 2. Click visible "Schedule send" menu item
-			const schedBox = await page.evaluate(() => {
-				const items = Array.from(document.querySelectorAll('div[selector="scheduledSend"], div[role="menuitem"]'));
-				const vis = items.find(
-					el => /schedule send/i.test(el.textContent ?? "") && el.getBoundingClientRect().width > 0,
+	async editScheduled(options: {
+		messageId: string;
+		to?: string;
+		cc?: string;
+		bcc?: string;
+		subject?: string;
+		body?: string;
+		attachments?: string[];
+		sendAt?: string;
+	}): Promise<{ id: string; scheduledFor?: string; mode: "scheduled" | "draft" }> {
+		if (options.sendAt) formatGmailScheduleParts(options.sendAt);
+		const cleanId = options.messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#scheduled/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			await page.waitForSelector("h2.hP, .a3s", { timeout: 15_000 }).catch(() => {});
+			await new Promise(r => setTimeout(r, 800));
+			const cancelBox = await page.evaluate(() => {
+				const nodes = Array.from(document.querySelectorAll('button, div[role="button"], span[role="button"]'));
+				const btn = nodes.find(
+					el => /^cancel send$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
 				);
-				if (!vis) return null;
-				const r = vis.getBoundingClientRect();
+				if (!btn) return null;
+				const r = btn.getBoundingClientRect();
 				return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 			});
-			if (!schedBox) {
-				throw new Error("Could not find 'Schedule send' menu item in Gmail.");
+			if (!cancelBox) {
+				throw new Error(`Could not find 'Cancel send' button for scheduled email ${cleanId}.`);
 			}
-			await page.mouse.click(schedBox.x, schedBox.y);
-			await new Promise(r => setTimeout(r, 1_200));
+			await page.mouse.click(cancelBox.x, cancelBox.y);
+			await page.waitForSelector('div[aria-label="Message Body"]', { timeout: 15_000 });
+			await new Promise(r => setTimeout(r, 800));
 
-			// 3. Click "Pick date & time" / "Select date and time" (supports en-US and en-GB locales)
-			const pickBox = await page.evaluate(() => {
-				const nodes = Array.from(document.querySelectorAll('button, div[role="button"], div[role="menuitem"], div'));
-				const pick = nodes.find(
-					el =>
-						/^(pick|select|choose)\s+date\s*(&|and)\s*time$/i.test((el.textContent ?? "").trim()) &&
-						el.children.length <= 2 &&
-						el.getBoundingClientRect().width > 0,
-				);
-				if (!pick) return null;
-				const r = pick.getBoundingClientRect();
-				return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-			});
-			if (!pickBox) {
-				throw new Error("Could not find 'Pick date & time' / 'Select date and time' button in Gmail Schedule Send modal.");
+			if (options.subject !== undefined) {
+				const subjInput = await page.$('input[name="subjectbox"]');
+				if (subjInput) {
+					await subjInput.click({ clickCount: 3 });
+					await page.keyboard.down("Control");
+					await page.keyboard.press("a");
+					await page.keyboard.up("Control");
+					await subjInput.type(options.subject, { delay: 10 });
+				}
 			}
-			await page.mouse.click(pickBox.x, pickBox.y);
-			await new Promise(r => setTimeout(r, 1_000));
-
-			// 4. Fill Date and Time inputs inside the active Schedule Send dialog (auto-match Gmail locale format)
-			const inputInfo = await page.evaluate(() => {
-				const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
-					d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
-				);
-				const modal = dialogs[dialogs.length - 1] ?? document;
-				const inputs = Array.from(modal.querySelectorAll('input[type="text"], input:not([type])')).filter(
-					el => el.getBoundingClientRect().width > 0,
-				) as HTMLInputElement[];
-				return inputs.slice(0, 2).map(el => {
-					const r = el.getBoundingClientRect();
-					return { x: r.x + r.width / 2, y: r.y + r.height / 2, value: el.value };
-				});
-			});
-			if (inputInfo.length < 2) {
-				throw new Error("Could not locate date/time inputs in Gmail Schedule Send dialog.");
+			if (options.body !== undefined) {
+				const bodyBox = await page.$('div[aria-label="Message Body"]');
+				if (bodyBox) {
+					await bodyBox.click();
+					await page.keyboard.down("Control");
+					await page.keyboard.press("a");
+					await page.keyboard.up("Control");
+					await bodyBox.type(options.body, { delay: 5 });
+				}
 			}
-			const parsedDate = new Date(options.sendAt.trim());
-			const existingDateVal = inputInfo[0]!.value ?? "";
-			const existingTimeVal = inputInfo[1]!.value ?? "";
-			// Detect day-first (en-GB: "2 Dec 2026") vs month-first (en-US: "Dec 2, 2026")
-			const useDayFirst = /^\d{1,2}\s+[A-Za-z]/.test(existingDateVal);
-			const finalDateStr = useDayFirst
-				? `${parsedDate.getDate()} ${MONTHS_SHORT[parsedDate.getMonth()]} ${parsedDate.getFullYear()}`
-				: dateStr;
-			// Detect 24-hour clock (no AM/PM in existing value) vs 12-hour clock
-			const use24Hour = Boolean(existingTimeVal) && !/[ap]m/i.test(existingTimeVal);
-			const finalTimeStr = use24Hour
-				? `${String(parsedDate.getHours()).padStart(2, "0")}:${String(parsedDate.getMinutes()).padStart(2, "0")}`
-				: timeStr;
-
-			// Type Date
-			await page.mouse.click(inputInfo[0]!.x, inputInfo[0]!.y, { clickCount: 3 });
-			await page.keyboard.down("Control");
-			await page.keyboard.press("a");
-			await page.keyboard.up("Control");
-			await page.keyboard.type(finalDateStr, { delay: 15 });
-			// Type Time
-			await page.mouse.click(inputInfo[1]!.x, inputInfo[1]!.y, { clickCount: 3 });
-			await page.keyboard.down("Control");
-			await page.keyboard.press("a");
-			await page.keyboard.up("Control");
-			await page.keyboard.type(finalTimeStr, { delay: 15 });
-			await new Promise(r => setTimeout(r, 500));
-
-			// 5. Click confirm "Schedule send" button inside the modal
-			const confirmBox = await page.evaluate(() => {
-				const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
-					d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
-				);
-				const modal = dialogs[dialogs.length - 1] ?? document;
-				const btns = Array.from(modal.querySelectorAll('button, div[role="button"]'));
-				const confirmBtn = btns.find(
-					el => /^schedule send$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
-				);
-				if (!confirmBtn) return null;
-				const r = confirmBtn.getBoundingClientRect();
-				return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-			});
-			if (!confirmBox) {
-				throw new Error("Could not click confirm 'Schedule send' button.");
+			if (options.attachments && options.attachments.length > 0) {
+				const fileInput = await page.$('input[type="file"]');
+				if (fileInput) {
+					await fileInput.uploadFile(...options.attachments);
+					await new Promise(r => setTimeout(r, 1_500));
+				}
 			}
-			await page.mouse.click(confirmBox.x, confirmBox.y);
-			await new Promise(r => setTimeout(r, 3_000));
-			return { id: `browser-scheduled-${Date.now()}`, scheduledFor: `${dateStr} ${timeStr} (${iso})` };
+			if (options.sendAt) {
+				const { scheduledFor } = await this.#scheduleComposeOnPage(page, options.sendAt);
+				return { id: cleanId, scheduledFor, mode: "scheduled" };
+			}
+			await new Promise(r => setTimeout(r, 1_500));
+			return { id: cleanId, mode: "draft" };
 		});
 	}
 
