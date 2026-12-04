@@ -32,6 +32,8 @@ let cleanupStage: "idle" | "running" | "complete" = "idle";
  *
  * Returns a Promise that settles after all cleanups complete or error out.
  */
+const CLEANUP_TIMEOUT_MS = 2_500;
+
 function runCleanup(reason: Reason): Promise<void> {
 	switch (cleanupStage) {
 		case "idle":
@@ -44,18 +46,30 @@ function runCleanup(reason: Reason): Promise<void> {
 	}
 
 	// Call .cleanup() for each callback that is still "armed".
-	// Use Promise.try to handle sync/async, but only those armed.
+	// Use Promise.try to handle sync/async, bounded by CLEANUP_TIMEOUT_MS so a
+	// hung subprocess/socket never prevents SIGHUP/SIGTERM/SIGINT from exiting.
 	const promises = callbackList.toReversed().map(callback => {
 		return Promise.try(() => callback(reason));
 	});
 
-	return Promise.allSettled(promises).then(results => {
-		for (const result of results) {
-			if (result.status === "rejected") {
-				const err = result.reason instanceof Error ? result.reason : new Error(String(result.reason));
-				logger.error("Cleanup callback failed", { err, stack: err.stack });
+	let timer: Timer | undefined;
+	const timeout = new Promise<void>(resolve => {
+		timer = setTimeout(resolve, CLEANUP_TIMEOUT_MS);
+		timer.unref();
+	});
+
+	return Promise.race([
+		Promise.allSettled(promises).then(results => {
+			for (const result of results) {
+				if (result.status === "rejected") {
+					const err = result.reason instanceof Error ? result.reason : new Error(String(result.reason));
+					logger.error("Cleanup callback failed", { err, stack: err.stack });
+				}
 			}
-		}
+		}),
+		timeout,
+	]).finally(() => {
+		if (timer) clearTimeout(timer);
 		cleanupStage = "complete";
 	});
 }
