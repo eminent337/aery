@@ -9,6 +9,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { postmortem } from "@aryee337/aery-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 import type { GmailLabel, GmailMessageDetail, GmailMessageSummary, GmailProfile } from "./gmail";
@@ -191,20 +192,92 @@ export async function runGmailBrowserLogin(options: {
 }
 
 export class GmailBrowserClient {
+	static readonly #warmSessions = new Map<string, { browser: Browser; page: Page }>();
+	static readonly #profileLocks = new Map<string, Promise<void>>();
+	static #cleanupRegistered = false;
+
+	static async closeAllWarm(): Promise<void> {
+		for (const [key, sess] of GmailBrowserClient.#warmSessions) {
+			GmailBrowserClient.#warmSessions.delete(key);
+			await sess.browser.close().catch(() => {});
+		}
+	}
+
+	static #ensureCleanupHook(): void {
+		if (GmailBrowserClient.#cleanupRegistered) return;
+		GmailBrowserClient.#cleanupRegistered = true;
+		postmortem.register("gmail-warm-browsers", () => GmailBrowserClient.closeAllWarm());
+	}
+
 	readonly #profileDir: string;
 	readonly #knownEmail?: string;
 
 	constructor(options: { profileDir: string; email?: string }) {
 		this.#profileDir = options.profileDir;
 		this.#knownEmail = options.email;
+		GmailBrowserClient.#ensureCleanupHook();
+	}
+
+	async #pollBox<T>(page: Page, evalFn: () => T | null, timeoutMs = 6_000): Promise<T | null> {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			const res = await page.evaluate(evalFn).catch(() => null);
+			if (res) return res;
+			await new Promise(r => setTimeout(r, 80));
+		}
+		return null;
+	}
+
+	async #acquireWarmPage(): Promise<Page> {
+		const existing = GmailBrowserClient.#warmSessions.get(this.#profileDir);
+		if (existing && existing.browser.connected && !existing.page.isClosed()) {
+			return existing.page;
+		}
+		if (existing) {
+			GmailBrowserClient.#warmSessions.delete(this.#profileDir);
+			await existing.browser.close().catch(() => {});
+		}
+		const browser = await launchGmailChromium({ profileDir: this.#profileDir, headless: true });
+		const pages = await browser.pages();
+		const page = pages[0] ?? (await browser.newPage());
+		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page });
+		return page;
 	}
 
 	async #withGmailPage<T>(url: string, fn: (page: Page) => Promise<T>): Promise<T> {
-		const browser = await launchGmailChromium({ profileDir: this.#profileDir, headless: true });
+		const prev = GmailBrowserClient.#profileLocks.get(this.#profileDir) ?? Promise.resolve();
+		let releaseLock!: () => void;
+		const nextLock = new Promise<void>(resolve => {
+			releaseLock = resolve;
+		});
+		GmailBrowserClient.#profileLocks.set(this.#profileDir, nextLock);
+		await prev;
+
 		try {
-			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+			const page = await this.#acquireWarmPage();
+			const current = page.url();
+			const alreadyOnGmail = current.startsWith("https://mail.google.com/mail/");
+			if (alreadyOnGmail && url.startsWith("https://mail.google.com/mail/")) {
+				// Fast SPA navigation when Gmail is already loaded in the warm tab
+				const targetUrl = new URL(url);
+				if (targetUrl.search === "?compose=new") {
+					await page.evaluate(() => {
+						const cm = document.querySelector('div[gh="cm"]');
+						if (cm instanceof HTMLElement) cm.click();
+					});
+					const composeReady = await page
+						.waitForSelector('input[name="subjectbox"]', { timeout: 3_500 })
+						.then(() => true)
+						.catch(() => false);
+					if (!composeReady) {
+						await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+					}
+				} else {
+					await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+				}
+			} else {
+				await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+			}
 
 			// Wait for Gmail UI or redirect to Google Accounts sign-in
 			const deadline = Date.now() + 25_000;
@@ -224,13 +297,19 @@ export class GmailBrowserClient {
 					)
 					.catch(() => false);
 				if (ready) break;
-				await new Promise(r => setTimeout(r, 500));
+				await new Promise(r => setTimeout(r, 200));
 			}
-			// Give Gmail SPA a short beat to render dynamic rows
-			await new Promise(r => setTimeout(r, 1_500));
+			await new Promise(r => setTimeout(r, alreadyOnGmail ? 350 : 1_000));
 			return await fn(page);
+		} catch (err) {
+			// If browser crashed/disconnected, drop warm entry so next call starts fresh
+			const sess = GmailBrowserClient.#warmSessions.get(this.#profileDir);
+			if (sess && (!sess.browser.connected || sess.page.isClosed())) {
+				GmailBrowserClient.#warmSessions.delete(this.#profileDir);
+			}
+			throw err;
 		} finally {
-			await browser.close().catch(() => {});
+			releaseLock();
 		}
 	}
 
@@ -397,7 +476,7 @@ export class GmailBrowserClient {
 		const { dateStr, timeStr, iso } = formatGmailScheduleParts(sendAt);
 
 		// 1. Click visible "More send options" dropdown using real mouse events (Closure UI requires mousedown/mouseup)
-		const moreBox = await page.evaluate(() => {
+		const moreBox = await this.#pollBox(page, () => {
 			const btns = Array.from(
 				document.querySelectorAll('div[aria-label="More send options"], div[data-tooltip="More send options"]'),
 			);
@@ -410,10 +489,9 @@ export class GmailBrowserClient {
 			throw new Error("Could not find Gmail 'More send options' dropdown for Schedule Send.");
 		}
 		await page.mouse.click(moreBox.x, moreBox.y);
-		await new Promise(r => setTimeout(r, 700));
 
-		// 2. Click visible "Schedule send" menu item
-		const schedBox = await page.evaluate(() => {
+		// 2. Poll & click visible "Schedule send" menu item
+		const schedBox = await this.#pollBox(page, () => {
 			const items = Array.from(document.querySelectorAll('div[selector="scheduledSend"], div[role="menuitem"]'));
 			const vis = items.find(
 				el => /schedule send/i.test(el.textContent ?? "") && el.getBoundingClientRect().width > 0,
@@ -426,10 +504,9 @@ export class GmailBrowserClient {
 			throw new Error("Could not find 'Schedule send' menu item in Gmail.");
 		}
 		await page.mouse.click(schedBox.x, schedBox.y);
-		await new Promise(r => setTimeout(r, 1_200));
 
-		// 3. Click "Pick date & time" / "Select date and time" (supports en-US and en-GB locales)
-		const pickBox = await page.evaluate(() => {
+		// 3. Poll & click "Pick date & time" / "Select date and time" (supports en-US and en-GB locales)
+		const pickBox = await this.#pollBox(page, () => {
 			const nodes = Array.from(document.querySelectorAll('button, div[role="button"], div[role="menuitem"], div'));
 			const pick = nodes.find(
 				el =>
@@ -445,10 +522,10 @@ export class GmailBrowserClient {
 			throw new Error("Could not find 'Pick date & time' / 'Select date and time' button in Gmail Schedule Send modal.");
 		}
 		await page.mouse.click(pickBox.x, pickBox.y);
-		await new Promise(r => setTimeout(r, 1_000));
+		await new Promise(r => setTimeout(r, 450));
 
-		// 4. Fill Date and Time inputs inside the active Schedule Send dialog (auto-match Gmail locale format)
-		const inputInfo = await page.evaluate(() => {
+		// 4. Poll & fill Date and Time inputs inside the active Schedule Send dialog (auto-match Gmail locale format)
+		const inputInfo = await this.#pollBox(page, () => {
 			const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
 				d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
 			);
@@ -456,12 +533,13 @@ export class GmailBrowserClient {
 			const inputs = Array.from(modal.querySelectorAll('input[type="text"], input:not([type])')).filter(
 				el => el.getBoundingClientRect().width > 0,
 			) as HTMLInputElement[];
+			if (inputs.length < 2) return null;
 			return inputs.slice(0, 2).map(el => {
 				const r = el.getBoundingClientRect();
 				return { x: r.x + r.width / 2, y: r.y + r.height / 2, value: el.value };
 			});
 		});
-		if (inputInfo.length < 2) {
+		if (!inputInfo || inputInfo.length < 2) {
 			throw new Error("Could not locate date/time inputs in Gmail Schedule Send dialog.");
 		}
 		const parsedDate = new Date(sendAt.trim());
@@ -487,10 +565,11 @@ export class GmailBrowserClient {
 		await page.keyboard.press("a");
 		await page.keyboard.up("Control");
 		await page.keyboard.type(finalTimeStr, { delay: 15 });
-		await new Promise(r => setTimeout(r, 500));
+		await page.keyboard.press("Tab");
+		await new Promise(r => setTimeout(r, 350));
 
-		// 5. Click confirm "Schedule send" button inside the modal
-		const confirmBox = await page.evaluate(() => {
+		// 5. Poll & click confirm "Schedule send" button inside the modal
+		const confirmBox = await this.#pollBox(page, () => {
 			const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')).filter(
 				d => d.getBoundingClientRect().width > 0 && !/^\s*Compose:/i.test((d as HTMLElement).innerText ?? ""),
 			);
@@ -507,7 +586,7 @@ export class GmailBrowserClient {
 			throw new Error("Could not click confirm 'Schedule send' button.");
 		}
 		await page.mouse.click(confirmBox.x, confirmBox.y);
-		await new Promise(r => setTimeout(r, 3_000));
+		await new Promise(r => setTimeout(r, 2_000));
 		return { scheduledFor: `${finalDateStr} ${finalTimeStr} (${iso})` };
 	}
 
@@ -881,7 +960,8 @@ export class GmailBrowserClient {
 		const subjectInput = await page.$('input[name="subjectbox"]');
 		if (subjectInput) {
 			await subjectInput.click();
-			await subjectInput.type(options.subject, { delay: 10 });
+			const inserted = await page.evaluate((text: string) => document.execCommand("insertText", false, text), options.subject);
+			if (!inserted) await subjectInput.type(options.subject);
 		}
 
 		const bodyBox =
@@ -889,7 +969,8 @@ export class GmailBrowserClient {
 			(await page.$('div[aria-label="Message Body"]'));
 		if (bodyBox) {
 			await bodyBox.click();
-			await bodyBox.type(options.body, { delay: 5 });
+			const inserted = await page.evaluate((text: string) => document.execCommand("insertText", false, text), options.body);
+			if (!inserted) await bodyBox.type(options.body);
 		}
 
 		if (options.attachments?.length) {
