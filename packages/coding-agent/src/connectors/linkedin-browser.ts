@@ -77,6 +77,7 @@ async function launchLinkedInChromium(options: { profileDir: string; headless: b
 		defaultViewport: options.headless ? { width: 1280, height: 860 } : null,
 		args: [
 			"--disable-blink-features=AutomationControlled",
+			"--disable-popup-blocking",
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--window-size=1280,860",
