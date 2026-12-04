@@ -9,7 +9,16 @@ export interface HubConfig {
 }
 
 export interface HubEventMessage {
-	type: "agent_update" | "sidecar_update" | "battle_update" | "voice_stream" | "log";
+	type:
+		| "agent_update"
+		| "sidecar_update"
+		| "battle_update"
+		| "voice_stream"
+		| "log"
+		| "projector_pages"
+		| "projector_frame"
+		| "projector_activity"
+		| "projector_changes";
 	payload: unknown;
 	timestamp: number;
 }

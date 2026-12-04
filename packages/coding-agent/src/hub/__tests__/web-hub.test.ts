@@ -73,4 +73,50 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		expect(messageReceived.payload.server).toBe("aery-web-hub");
 		ws.close();
 	});
+
+	it("serves Browsercast Projector UI on GET /projector", async () => {
+		const res = await fetch(`${hubUrl}/projector`);
+		expect(res.status).toBe(200);
+		const html = await res.text();
+		expect(html).toContain("Aery Browsercast Projector");
+		expect(html).toContain("Take Control");
+		expect(html).toContain("Activity");
+		expect(html).toContain("Changes");
+	});
+
+	it("handles subscribe_projector over /ws and falls back when port is in use", async () => {
+		const wsUrl = `${hubUrl.replace("http://", "ws://")}/ws`;
+		const ws = new WebSocket(wsUrl);
+		const types: string[] = [];
+
+		await new Promise<void>((resolve, reject) => {
+			const timeout = setTimeout(() => reject(new Error("Projector WS timeout")), 3000);
+			ws.onopen = () => {
+				ws.send(JSON.stringify({ type: "subscribe_projector" }));
+			};
+			ws.onmessage = event => {
+				const msg = JSON.parse(String(event.data));
+				types.push(msg.type);
+				if (types.includes("projector_pages") && types.includes("projector_activity") && types.includes("projector_changes")) {
+					clearTimeout(timeout);
+					resolve();
+				}
+			};
+			ws.onerror = err => {
+				clearTimeout(timeout);
+				reject(err);
+			};
+		});
+
+		expect(types).toContain("projector_pages");
+		expect(types).toContain("projector_activity");
+		expect(types).toContain("projector_changes");
+		ws.close();
+
+		const occupiedPort = Number(new URL(hubUrl).port);
+		const secondHub = new WebHubServer({ port: occupiedPort, host: "127.0.0.1" });
+		const started = await secondHub.start();
+		expect(started.port).not.toBe(occupiedPort);
+		await secondHub.stop();
+	});
 });

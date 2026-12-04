@@ -9,11 +9,15 @@ import * as os from "node:os";
 import type { Server, ServerWebSocket } from "bun";
 import { AgentRegistry } from "../registry/agent-registry";
 import { SidecarManager } from "../sidecars/sidecar-manager";
+import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
+import { renderProjectorHtml } from "./projector-ui";
 import type { HubConfig, HubEventMessage } from "./types";
 
 export class WebHubServer {
 	private server?: Server<unknown>;
 	private clients = new Set<ServerWebSocket<unknown>>();
+	private projectorViewers = new Map<ServerWebSocket<unknown>, string>();
+	private bridgeUnsubscribe?: () => void;
 	private startedAt = Date.now();
 	private config: HubConfig;
 
@@ -28,11 +32,22 @@ export class WebHubServer {
 	public async start(): Promise<{ port: number; url: string }> {
 		const sidecarManager = SidecarManager.getInstance();
 		await sidecarManager.discover(this.config.cwd);
+		const bridge = ProjectorBridge.getInstance();
+		bridge.setCwd(this.config.cwd);
+		this.bridgeUnsubscribe ??= bridge.subscribe((type, payload) => {
+			if (this.projectorViewers.size === 0) return;
+			const encoded = JSON.stringify({ type, payload, timestamp: Date.now() });
+			for (const viewer of this.projectorViewers.keys()) {
+				try {
+					viewer.send(encoded);
+				} catch {}
+			}
+		});
 
-		this.server = Bun.serve({
-			port: this.config.port,
+		const serveOptions = (port: number) => ({
+			port,
 			hostname: this.config.host,
-			fetch: async (req, server) => {
+			fetch: async (req: Request, server: Server<unknown>) => {
 				const url = new URL(req.url);
 
 				// WebSocket upgrade
@@ -55,7 +70,7 @@ export class WebHubServer {
 						uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
 						cwd: this.config.cwd,
 						hostname: os.hostname(),
-						port: this.config.port,
+						port: this.server?.port ?? this.config.port,
 						agentsCount: agentList.length,
 						sidecarsCount: sidecarList.length,
 					});
@@ -109,6 +124,12 @@ export class WebHubServer {
 					return new Response(logs, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
 				}
 
+				if (url.pathname === "/projector") {
+					return new Response(renderProjectorHtml(), {
+						headers: { "Content-Type": "text/html; charset=utf-8" },
+					});
+				}
+
 				// Dashboard HTML
 				if (url.pathname === "/" || url.pathname === "/index.html") {
 					return new Response(this.renderDashboardHtml(), {
@@ -119,7 +140,7 @@ export class WebHubServer {
 				return new Response("Not Found", { status: 404 });
 			},
 			websocket: {
-				open: ws => {
+				open: (ws: ServerWebSocket<unknown>) => {
 					this.clients.add(ws);
 					ws.send(
 						JSON.stringify({
@@ -129,19 +150,65 @@ export class WebHubServer {
 						}),
 					);
 				},
-				message: (_ws, message) => {
+				message: async (ws: ServerWebSocket<unknown>, message: string | Buffer) => {
 					try {
 						const parsed = JSON.parse(String(message));
 						if (parsed.type === "ping") {
-							_ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+							ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+						} else if (parsed.type === "subscribe_projector") {
+							if (!this.projectorViewers.has(ws)) {
+								const viewerId = `viewer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+								this.projectorViewers.set(ws, viewerId);
+								await bridge.addViewer(viewerId);
+							}
+							ws.send(JSON.stringify({ type: "projector_pages", payload: bridge.getPagesState(), timestamp: Date.now() }));
+							const cachedFrame = bridge.getLastFrame();
+							if (cachedFrame) {
+								ws.send(JSON.stringify({ type: "projector_frame", payload: cachedFrame, timestamp: Date.now() }));
+							}
+							ws.send(
+								JSON.stringify({
+									type: "projector_activity",
+									payload: { items: bridge.getActivity() },
+									timestamp: Date.now(),
+								}),
+							);
+							const files = await bridge.refreshChanges();
+							ws.send(
+								JSON.stringify({
+									type: "projector_changes",
+									payload: { files, cwd: this.config.cwd },
+									timestamp: Date.now(),
+								}),
+							);
+						} else if (parsed.type === "select_page" && typeof parsed.pageId === "string") {
+							await bridge.selectPage(parsed.pageId);
+						} else if (parsed.type === "set_control_mode") {
+							bridge.setControlMode(Boolean(parsed.enabled));
+						} else if (parsed.type === "input_event" && parsed.event) {
+							await bridge.dispatchInput(parsed.event as ProjectorInputEvent);
+						} else if (parsed.type === "refresh_diff") {
+							await bridge.refreshChanges();
 						}
 					} catch {}
 				},
-				close: ws => {
+				close: async (ws: ServerWebSocket<unknown>) => {
 					this.clients.delete(ws);
+					const viewerId = this.projectorViewers.get(ws);
+					if (viewerId) {
+						this.projectorViewers.delete(ws);
+						await bridge.removeViewer(viewerId);
+					}
 				},
 			},
 		});
+
+		try {
+			this.server = Bun.serve(serveOptions(this.config.port));
+		} catch (err) {
+			if (this.config.port === 0) throw err;
+			this.server = Bun.serve(serveOptions(0));
+		}
 
 		const actualPort = this.server.port ?? this.config.port;
 		return {
@@ -165,6 +232,13 @@ export class WebHubServer {
 	}
 
 	public async stop(): Promise<void> {
+		const bridge = ProjectorBridge.getInstance();
+		for (const viewerId of this.projectorViewers.values()) {
+			await bridge.removeViewer(viewerId);
+		}
+		this.projectorViewers.clear();
+		this.bridgeUnsubscribe?.();
+		this.bridgeUnsubscribe = undefined;
 		for (const client of this.clients) {
 			try {
 				client.close();
