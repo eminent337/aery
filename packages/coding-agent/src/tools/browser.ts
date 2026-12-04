@@ -28,6 +28,7 @@ export { extractReadableFromHtml, type ReadableFormat, type ReadableResult } fro
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
 
 const DEFAULT_TAB_NAME = "main";
+const SESSION_APPROVED_VAULT_LOGINS = new Set<string>();
 
 const appSchema = z.object({
 	path: z.string().describe("binary path to spawn").optional(),
@@ -349,16 +350,25 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		try {
 			const entryId = params.entry_id.trim();
 			const meta = vault.getMetadata(entryId);
-			if (ctx?.hasUI && ctx.ui) {
+			let originKey = entryId;
+			try {
+				originKey = `${entryId}@${new URL(tab.info.url).origin}`;
+			} catch {
+				// Use entryId fallback for non-HTTP URLs (e.g. about:blank)
+			}
+			if (ctx?.hasUI && ctx.ui && !SESSION_APPROVED_VAULT_LOGINS.has(originKey)) {
 				const accountLabel = meta?.kind === "login" && meta.username ? ` (${meta.username})` : "";
-				const APPROVE = "✓ Approve sign-in";
+				const APPROVE_ONCE = "✓ Approve once";
+				const APPROVE_SESSION = "✓ Approve for this session";
 				const CANCEL = "✖ Cancel";
 				const choice = await ctx.ui.select(
 					`Allow Aery to sign into ${tab.info.url} using saved Vault login "${meta?.label ?? entryId}"${accountLabel}?`,
-					[APPROVE, CANCEL],
+					[APPROVE_ONCE, APPROVE_SESSION, CANCEL],
 					{ signal },
 				);
-				if (choice !== APPROVE) {
+				if (choice === APPROVE_SESSION) {
+					SESSION_APPROVED_VAULT_LOGINS.add(originKey);
+				} else if (choice !== APPROVE_ONCE) {
 					throw new ToolError("User cancelled Vault sign-in.");
 				}
 			}
