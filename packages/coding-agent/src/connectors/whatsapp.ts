@@ -8,6 +8,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { logger } from "@aryee337/aery-utils";
 import type { UnifiedThreadBridge } from "./unified-thread";
 
 /**
@@ -233,11 +234,14 @@ export class WhatsAppConnector {
 		}
 		let reply: string;
 		try {
+			logger.debug("WhatsApp incoming prompt", { jid: msg.jid, textLen: text.length });
 			reply = await this.#onPrompt(text, msg.jid);
 		} catch (err) {
+			logger.warn("WhatsApp prompt failed", { jid: msg.jid, error: err instanceof Error ? err.message : String(err) });
 			reply = `${AERY_WHATSAPP_REPLY_PREFIX}Error: ${err instanceof Error ? err.message : String(err)}`;
 		}
 		await this.#transport.sendMessage(msg.jid, reply);
+		logger.debug("WhatsApp reply sent", { jid: msg.jid, replyLen: reply.length });
 		if (this.#bridge) {
 			await this.#bridge.publish({ channel: "telegram", role: "assistant", content: reply });
 		}
@@ -925,9 +929,11 @@ export async function startLiveWhatsAppListener(options: {
 				},
 				onConnectionChange: state => {
 					if (state === "open") {
+						logger.debug("WhatsApp live listener connected", { selfJid });
 						finish(resolve);
 					} else if (state === "close" && activeLiveWhatsAppAdapter === adapter) {
 						// Permanent logout (401) or manual disconnect.
+						logger.warn("WhatsApp live listener closed permanently");
 						activeLiveWhatsAppRunning = false;
 					}
 				},
