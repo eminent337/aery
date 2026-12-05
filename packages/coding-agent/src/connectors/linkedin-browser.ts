@@ -618,7 +618,31 @@ export async function updateLinkedInAbout(options: {
 			);
 		}
 		if (!filled) {
-			throw new Error("Could not find LinkedIn About editor on /edit/forms/summary/new/.");
+			const el = await page
+				.waitForSelector('div.ProseMirror[contenteditable="true"], div[role="textbox"][contenteditable="true"]', {
+					timeout: 8_000,
+				})
+				.catch(() => null);
+			if (el) {
+				await el.click();
+				await new Promise(r => setTimeout(r, 200));
+				await page.keyboard.down("Control");
+				await page.keyboard.press("a");
+				await page.keyboard.up("Control");
+				await page.keyboard.press("Backspace");
+				await page.evaluate((text: string) => {
+					document.execCommand("insertText", false, text);
+				}, options.about.trim());
+				filled = true;
+			}
+		}
+		if (!filled) {
+			const diag = await page.evaluate(() => ({
+				url: location.href,
+				pm: document.querySelectorAll("div.ProseMirror").length,
+				tb: document.querySelectorAll('[role="textbox"]').length,
+			}));
+			throw new Error(`Could not find LinkedIn About editor on ${diag.url} (ProseMirror=${diag.pm}, textbox=${diag.tb}).`);
 		}
 		await new Promise(r => setTimeout(r, 300));
 		const saved = await clickModalSaveButton(page);
