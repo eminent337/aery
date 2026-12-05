@@ -487,12 +487,48 @@ return await page.evaluate((cfg) => {
 				},
 			);
 
+			let postState: { url?: string; title?: string; securityCheck?: boolean } = {};
+			if (signInResult.submitted) {
+				try {
+					const startUrl = tab.info.url;
+					const settleCode = `
+const start = ${JSON.stringify(startUrl)};
+const deadline = Date.now() + 1800;
+while (Date.now() < deadline) {
+  if (page.url() !== start) break;
+  await new Promise(r => setTimeout(r, 200));
+}
+return await page.evaluate(() => {
+  const txt = (document.body?.innerText || "").toLowerCase();
+  const securityCheck = /security check|verify you are human|captcha|unusual activity|two-factor|verification code/.test(txt);
+  return { url: location.href, title: document.title, securityCheck };
+});
+`;
+					const { returnValue } = await runInTab(name, {
+						code: settleCode,
+						timeoutMs: Math.min(timeoutMs, 5_000),
+						signal,
+						session: this.session,
+					});
+					if (returnValue && typeof returnValue === "object") {
+						postState = returnValue as typeof postState;
+						if (postState.url) details.url = postState.url;
+					}
+				} catch {}
+			}
+
 			const summary = [
-				`Vault sign-in executed for "${signInResult.entry.label}" (${signInResult.entry.id}) on ${tab.info.url}`,
+				`Vault sign-in executed for "${signInResult.entry.label}" (${signInResult.entry.id}) on ${postState.url ?? tab.info.url}`,
 				`Username filled: ${signInResult.filledUsername}`,
 				`Password filled: ${signInResult.filledPassword}`,
 				`TOTP filled: ${signInResult.filledTotp}`,
 				`Submitted: ${signInResult.submitted}`,
+				...(postState.title ? [`Page title: ${postState.title}`] : []),
+				...(postState.securityCheck
+					? [
+							"Notice: Site is showing a security/verification check. If needed, open /browsercast and click Read-Only -> Take Control: ON to complete it directly on this live tab.",
+						]
+					: []),
 			].join("\n");
 			details.result = summary;
 			return toolResult(details).text(summary).done();

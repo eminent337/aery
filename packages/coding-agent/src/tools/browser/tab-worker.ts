@@ -362,6 +362,9 @@ async function clickQueryHandlerText(
 				await Bun.sleep(100);
 				continue;
 			}
+			await target.evaluate(el => {
+				if (el instanceof Element) el.scrollIntoView({ block: "center", inline: "nearest" });
+			}).catch(() => {});
 			const actionability = await isClickActionable(target);
 			if (!actionability.ok) {
 				lastReason = actionability.reason;
@@ -679,10 +682,38 @@ export class WorkerCore {
 				const html = (await untilAborted(signal, () => page.content())) as string;
 				return extractReadableFromHtml(html, page.url(), format);
 			},
-			click: async selector => {
+			click: async (selector, opts?: { force?: boolean; timeoutMs?: number }) => {
 				const resolved = normalizeSelector(selector);
-				if (resolved.startsWith("text/")) await clickQueryHandlerText(page, resolved, timeoutMs, signal);
-				else await untilAborted(signal, () => page.locator(resolved).setTimeout(timeoutMs).click());
+				const clickTimeout = opts?.timeoutMs ?? timeoutMs;
+				if (opts?.force) {
+					const ok = await untilAborted(signal, () =>
+						page.evaluate(sel => {
+							const find = (): Element | null => {
+								if (sel.startsWith("text/")) {
+									const needle = sel.slice(5).trim().toLowerCase();
+									const all = Array.from(document.querySelectorAll("button, a, [role='button'], input[type='submit'], span, div"));
+									return all.find(el => (el.textContent || "").trim().toLowerCase().includes(needle) && el.getBoundingClientRect().width > 0) || null;
+								}
+								return document.querySelector(sel);
+							};
+							const el = find();
+							if (!el) return false;
+							el.scrollIntoView({ block: "center", inline: "nearest" });
+							const r = el.getBoundingClientRect();
+							const init: MouseEventInit = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+							el.dispatchEvent(new PointerEvent("pointerdown", init));
+							el.dispatchEvent(new MouseEvent("mousedown", init));
+							el.dispatchEvent(new PointerEvent("pointerup", init));
+							el.dispatchEvent(new MouseEvent("mouseup", init));
+							el.dispatchEvent(new MouseEvent("click", init));
+							return true;
+						}, resolved),
+					);
+					if (!ok) throw new ToolError(`Force click could not find element matching ${selector}`);
+					return;
+				}
+				if (resolved.startsWith("text/")) await clickQueryHandlerText(page, resolved, clickTimeout, signal);
+				else await untilAborted(signal, () => page.locator(resolved).setTimeout(clickTimeout).click());
 			},
 			type: async (selector, text) => {
 				const handle = (await untilAborted(signal, () =>
