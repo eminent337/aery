@@ -9,9 +9,28 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { postmortem } from "@aryee337/aery-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
+
+const warmLinkedInSessions = new Map<string, { browser: Browser; page: Page }>();
+const linkedinProfileLocks = new Map<string, Promise<void>>();
+const cachedLinkedInProfileBase = new Map<string, string>();
+let linkedinCleanupRegistered = false;
+
+export async function closeAllWarmLinkedIn(): Promise<void> {
+	for (const [key, sess] of warmLinkedInSessions) {
+		warmLinkedInSessions.delete(key);
+		await sess.browser.close().catch(() => {});
+	}
+}
+
+function ensureLinkedInCleanupHook(): void {
+	if (linkedinCleanupRegistered) return;
+	linkedinCleanupRegistered = true;
+	postmortem.register("linkedin-warm-browsers", () => closeAllWarmLinkedIn());
+}
 
 export const LINKEDIN_LOGIN_URL = "https://www.linkedin.com/login";
 export const LINKEDIN_FEED_URL = "https://www.linkedin.com/feed/";
@@ -61,6 +80,12 @@ export function getLinkedInAuthStatus(profileDir: string): LinkedInAuthStatus {
 }
 
 export function clearLinkedInAuth(profileDir: string): boolean {
+	cachedLinkedInProfileBase.delete(profileDir);
+	const warm = warmLinkedInSessions.get(profileDir);
+	if (warm) {
+		warmLinkedInSessions.delete(profileDir);
+		void warm.browser.close().catch(() => {});
+	}
 	if (!fs.existsSync(profileDir)) return false;
 	fs.rmSync(profileDir, { recursive: true, force: true });
 	return true;
@@ -120,6 +145,12 @@ export async function runLinkedInLogin(options: {
 	onOpened?: (url: string) => void;
 }): Promise<LinkedInAuthStatus> {
 	const timeoutMs = options.timeoutMs ?? 240_000;
+	const warm = warmLinkedInSessions.get(options.profileDir);
+	if (warm) {
+		warmLinkedInSessions.delete(options.profileDir);
+		await warm.browser.close().catch(() => {});
+	}
+	cachedLinkedInProfileBase.delete(options.profileDir);
 	const browser = await launchLinkedInChromium({ profileDir: options.profileDir, headless: false });
 	try {
 		const pages = await browser.pages();
@@ -162,15 +193,38 @@ async function withLinkedInPage<T>(profileDir: string, fn: (page: Page) => Promi
 	if (!getLinkedInAuthStatus(profileDir).linked) {
 		throw new Error("LinkedIn is not connected yet. Connect via /settings -> Connect -> LinkedIn or linkedin(action='connect').");
 	}
-	const browser = await launchLinkedInChromium({ profileDir, headless: true });
+	ensureLinkedInCleanupHook();
+	const prev = linkedinProfileLocks.get(profileDir) ?? Promise.resolve();
+	let releaseLock!: () => void;
+	const nextLock = new Promise<void>(resolve => {
+		releaseLock = resolve;
+	});
+	linkedinProfileLocks.set(profileDir, nextLock);
+	await prev;
+
 	try {
-		const pages = await browser.pages();
-		const page = pages[0] ?? (await browser.newPage());
-		ProjectorBridge.getInstance().registerPage("linkedin", "LinkedIn", page);
-		return await fn(page);
+		let sess = warmLinkedInSessions.get(profileDir);
+		if (!sess || !sess.browser.connected || sess.page.isClosed()) {
+			if (sess) {
+				warmLinkedInSessions.delete(profileDir);
+				await sess.browser.close().catch(() => {});
+			}
+			const browser = await launchLinkedInChromium({ profileDir, headless: true });
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			sess = { browser, page };
+			warmLinkedInSessions.set(profileDir, sess);
+			ProjectorBridge.getInstance().registerPage("linkedin", "LinkedIn", page);
+			browser.on("disconnected", () => {
+				if (warmLinkedInSessions.get(profileDir) === sess) {
+					warmLinkedInSessions.delete(profileDir);
+				}
+				ProjectorBridge.getInstance().unregisterPage("linkedin");
+			});
+		}
+		return await fn(sess.page);
 	} finally {
-		ProjectorBridge.getInstance().unregisterPage("linkedin");
-		await browser.close().catch(() => {});
+		releaseLock();
 	}
 }
 
@@ -364,11 +418,17 @@ export async function createLinkedInPost(options: {
 	});
 }
 
-async function resolveLinkedInProfileBase(page: Page): Promise<string> {
+async function resolveLinkedInProfileBase(page: Page, profileDir?: string): Promise<string> {
+	const cached = profileDir ? cachedLinkedInProfileBase.get(profileDir) : undefined;
+	if (cached) return cached;
 	await page.goto("https://www.linkedin.com/in/me/", { waitUntil: "domcontentloaded", timeout: 45_000 });
-	await new Promise(r => setTimeout(r, 2_000));
+	await new Promise(r => setTimeout(r, 1_500));
 	await assertLinkedInReady(page);
-	return page.url().split("?")[0].replace(/\/?$/, "/");
+	const resolved = page.url().split("?")[0].replace(/\/?$/, "/");
+	if (profileDir && /\/in\/[^/]+\/$/.test(resolved) && !resolved.endsWith("/in/me/")) {
+		cachedLinkedInProfileBase.set(profileDir, resolved);
+	}
+	return resolved;
 }
 
 async function fillModalField(page: Page, selectors: string[], value: string, labelNames: string[] = []): Promise<boolean> {
@@ -443,16 +503,65 @@ async function clickModalSaveButton(page: Page): Promise<boolean> {
 	});
 }
 
+async function waitAndFillModalField(
+	page: Page,
+	selectors: string[],
+	value: string,
+	labelNames: string[] = [],
+	timeoutMs = 12_000,
+): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const ok = await fillModalField(page, selectors, value, labelNames);
+		if (ok) return true;
+		await new Promise(r => setTimeout(r, 250));
+	}
+	return false;
+}
+
+async function fillTipTapOrTextbox(page: Page, selectors: string[], value: string, timeoutMs = 12_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const point = await page.evaluate((sels: string[]) => {
+			for (const sel of sels) {
+				const els = Array.from(document.querySelectorAll(sel));
+				const vis = els.find(el => {
+					const r = el.getBoundingClientRect();
+					return r.width > 0 && r.height > 0;
+				});
+				if (vis instanceof HTMLElement) {
+					vis.scrollIntoView({ block: "center" });
+					const r = vis.getBoundingClientRect();
+					return { x: r.left + Math.min(40, r.width / 2), y: r.top + Math.min(24, r.height / 2) };
+				}
+			}
+			return null;
+		}, selectors);
+		if (point) {
+			await page.mouse.click(point.x, point.y);
+			await new Promise(r => setTimeout(r, 250));
+			await page.keyboard.down("Control");
+			await page.keyboard.press("a");
+			await page.keyboard.up("Control");
+			await page.keyboard.press("Backspace");
+			await page.evaluate((text: string) => {
+				document.execCommand("insertText", false, text);
+			}, value);
+			return true;
+		}
+		await new Promise(r => setTimeout(r, 250));
+	}
+	return false;
+}
+
 export async function updateLinkedInHeadline(options: {
 	profileDir: string;
 	headline: string;
 }): Promise<{ updated: boolean; headline: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		const base = await resolveLinkedInProfileBase(page);
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
 		await page.goto(`${base}edit/intro/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await new Promise(r => setTimeout(r, 2_500));
-		await assertLinkedInReady(page);
-		const filled = await fillModalField(
+		const filled = await waitAndFillModalField(
 			page,
 			[
 				'input[id*="headline" i]',
@@ -463,15 +572,16 @@ export async function updateLinkedInHeadline(options: {
 			options.headline.trim(),
 			["Headline"],
 		);
+		await assertLinkedInReady(page);
 		if (!filled) {
 			throw new Error("Could not find LinkedIn Headline input on /edit/intro/.");
 		}
-		await new Promise(r => setTimeout(r, 400));
+		await new Promise(r => setTimeout(r, 300));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
 			throw new Error("Could not find 'Save' button on LinkedIn Intro page.");
 		}
-		await new Promise(r => setTimeout(r, 2_000));
+		await new Promise(r => setTimeout(r, 1_800));
 		return { updated: true, headline: options.headline.trim() };
 	});
 }
@@ -481,49 +591,37 @@ export async function updateLinkedInAbout(options: {
 	about: string;
 }): Promise<{ updated: boolean; length: number }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		const base = await resolveLinkedInProfileBase(page);
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
 		await page.goto(`${base}edit/forms/summary/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await page.waitForSelector('textarea, #aboutCounterRefProfileAboutForm, [role="textbox"]', { timeout: 12_000 }).catch(() => {});
-		await new Promise(r => setTimeout(r, 1_500));
-		await assertLinkedInReady(page);
-		let filled = await fillModalField(
+		let filled = await fillTipTapOrTextbox(
 			page,
-			['textarea[id*="summary" i]', 'textarea[name*="summary" i]', 'div[role="dialog"] textarea', "textarea"],
+			[
+				'div.ProseMirror[contenteditable="true"][aria-label*="About" i]',
+				'div[role="textbox"][aria-label*="About" i]',
+				'div.ProseMirror[contenteditable="true"]',
+				'div[role="textbox"][contenteditable="true"]',
+			],
 			options.about.trim(),
-			["About", "Summary"],
+			12_000,
 		);
+		await assertLinkedInReady(page);
 		if (!filled) {
-			// LinkedIn's newer React About editor mounts/focuses inside the box above #aboutCounterRefProfileAboutForm.
-			const box = await page.evaluate(() => {
-				const c = document.getElementById("aboutCounterRefProfileAboutForm");
-				const editorBox = c?.parentElement?.parentElement?.firstElementChild as HTMLElement | null;
-				if (!editorBox) return null;
-				editorBox.scrollIntoView({ block: "center" });
-				const r = editorBox.getBoundingClientRect();
-				return r.width > 0 && r.height > 0 ? { x: r.left + Math.min(40, r.width / 2), y: r.top + Math.min(24, r.height / 2) } : null;
-			});
-			if (box) {
-				await page.mouse.click(box.x, box.y);
-				await new Promise(r => setTimeout(r, 400));
-				await page.keyboard.down("Control");
-				await page.keyboard.press("a");
-				await page.keyboard.up("Control");
-				await page.keyboard.press("Backspace");
-				await page.evaluate((text: string) => {
-					document.execCommand("insertText", false, text);
-				}, options.about.trim());
-				filled = true;
-			}
+			filled = await fillModalField(
+				page,
+				['textarea[id*="summary" i]', 'textarea[name*="summary" i]', 'div[role="dialog"] textarea', "textarea"],
+				options.about.trim(),
+				["About", "Summary"],
+			);
 		}
 		if (!filled) {
 			throw new Error("Could not find LinkedIn About editor on /edit/forms/summary/new/.");
 		}
-		await new Promise(r => setTimeout(r, 400));
+		await new Promise(r => setTimeout(r, 300));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
 			throw new Error("Could not find 'Save' button on LinkedIn About page.");
 		}
-		await new Promise(r => setTimeout(r, 2_000));
+		await new Promise(r => setTimeout(r, 1_800));
 		return { updated: true, length: options.about.trim().length };
 	});
 }
@@ -590,27 +688,26 @@ export async function addLinkedInExperience(options: {
 	description?: string;
 }): Promise<{ added: boolean; title: string; company: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		const base = await resolveLinkedInProfileBase(page);
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
 		await page.goto(`${base}edit/forms/position/new/`, {
 			waitUntil: "domcontentloaded",
 			timeout: 45_000,
 		});
-		await new Promise(r => setTimeout(r, 2_500));
-		await assertLinkedInReady(page);
-
-		const titleOk = await fillModalField(
+		const titleOk = await waitAndFillModalField(
 			page,
-			['input[id*="title" i]', 'input[name*="title" i]', 'input[placeholder*="Retail Sales" i]'],
+			['input[id*="title" i]', 'input[name*="title" i]', 'input[placeholder*="Senior Product Manager" i]', 'input[placeholder*="Retail Sales" i]'],
 			options.title.trim(),
 			["Title", "Job title"],
 		);
+		await assertLinkedInReady(page);
 		if (!titleOk) throw new Error("Could not find Job Title input on LinkedIn Add Experience form.");
 
-		const companyOk = await fillModalField(
+		const companyOk = await waitAndFillModalField(
 			page,
 			['input[id*="company" i]', 'input[placeholder*="Microsoft" i]'],
 			options.company.trim(),
 			["Company name", "Company or organization", "Organization"],
+			6_000,
 		);
 		if (!companyOk) throw new Error("Could not find Company input on LinkedIn Add Experience form.");
 		await new Promise(r => setTimeout(r, 900));
@@ -657,12 +754,24 @@ export async function addLinkedInExperience(options: {
 		);
 
 		if (options.description?.trim()) {
-			await fillModalField(
+			const tipOk = await fillTipTapOrTextbox(
 				page,
-				['textarea[id*="description" i]', 'textarea[name*="description" i]', "textarea"],
+				[
+					'div.ProseMirror[contenteditable="true"][aria-label*="Highlights" i]',
+					'div[role="textbox"][aria-label*="Highlights" i]',
+					'div.ProseMirror[contenteditable="true"]',
+				],
 				options.description.trim(),
-				["Description"],
+				3_000,
 			);
+			if (!tipOk) {
+				await fillModalField(
+					page,
+					['textarea[id*="description" i]', 'textarea[name*="description" i]', "textarea"],
+					options.description.trim(),
+					["Description", "Highlights"],
+				);
+			}
 		}
 
 		await new Promise(r => setTimeout(r, 400));
