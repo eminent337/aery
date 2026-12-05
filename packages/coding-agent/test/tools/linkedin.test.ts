@@ -120,4 +120,59 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts[2]).toContain('Add skill "Geospatial AI"');
 		expect(prompts[3]).toContain('Add LinkedIn Experience: "GeoAI Engineer" at "Acme"');
 	});
+
+	it("validates and gates react_post, comment_post, and send_connection behind 1-click approval", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("s0", { action: "react_post" })).rejects.toThrow(/requires 'post_url'/);
+		await expect(tool.execute("s1", { action: "comment_post", post_url: "https://linkedin.com/feed/update/1" })).rejects.toThrow(
+			/requires both 'post_url' and 'text'/,
+		);
+		await expect(tool.execute("s2", { action: "send_connection" })).rejects.toThrow(/requires 'profile_url'/);
+
+		await expect(
+			tool.execute(
+				"s3",
+				{ action: "react_post", post_url: "https://linkedin.com/feed/update/1" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn react_post.");
+		await expect(
+			tool.execute(
+				"s4",
+				{ action: "comment_post", post_url: "https://linkedin.com/feed/update/1", text: "Great post!" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn comment_post.");
+		await expect(
+			tool.execute(
+				"s5",
+				{ action: "send_connection", profile_url: "https://linkedin.com/in/someone" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn send_connection.");
+
+		expect(prompts).toHaveLength(3);
+		expect(prompts[0]).toContain("Like LinkedIn post?");
+		expect(prompts[1]).toContain("Comment on LinkedIn post");
+		expect(prompts[2]).toContain("Send LinkedIn connection request to");
+	});
 });

@@ -19,13 +19,17 @@ import {
 	addLinkedInExperience,
 	addLinkedInSkill,
 	clearLinkedInAuth,
+	commentLinkedInPost,
 	createLinkedInPost,
 	getLinkedInAuthStatus,
 	getLinkedInProfileDir,
+	reactLinkedInPost,
+	readLinkedInFeed,
 	readLinkedInMessages,
 	readLinkedInProfile,
 	runLinkedInLogin,
 	searchLinkedInJobs,
+	sendLinkedInConnection,
 	sendLinkedInMessage,
 	updateLinkedInAbout,
 	updateLinkedInHeadline,
@@ -47,12 +51,17 @@ const linkedinSchema = z.object({
 		"read_messages",
 		"send_message",
 		"create_post",
+		"read_feed",
+		"react_post",
+		"comment_post",
+		"send_connection",
 		"update_headline",
 		"update_about",
 		"add_skill",
 		"add_experience",
 	] as const),
-	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' (defaults to your own profile)"),
+	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' or 'send_connection'"),
+	post_url: z.string().optional().describe("LinkedIn post URL for action='react_post' or 'comment_post'"),
 	query: z.string().optional().describe("Job search keywords for action='search_jobs'"),
 	location: z.string().optional().describe("Optional location filter for action='search_jobs' or 'add_experience'"),
 	recipient: z.string().optional().describe("Recipient name or profile URL for action='send_message'"),
@@ -74,10 +83,10 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly name = "linkedin";
 	readonly label = "LinkedIn";
 	readonly loadMode = "essential";
-	readonly summary = "Connect LinkedIn, read/edit profile, search jobs, read/send messages, and publish posts with approval";
+	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post/comment/react/connect/edit with approval";
 	readonly description =
-		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_profile, search_jobs, read_messages, send_message, create_post, update_headline, update_about, add_skill, add_experience). " +
-		"External writes (send_message, create_post, update_headline, update_about, add_skill, add_experience) require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
+		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, add_experience). " +
+		"External writes require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
 
@@ -346,6 +355,86 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ added: true, title: res.title, company: res.company })
 				.text(`Added LinkedIn Experience: ${res.title} at ${res.company}.`)
+				.done();
+		}
+
+		if (params.action === "read_feed") {
+			const posts = await readLinkedInFeed({
+				profileDir: this.#profileDir,
+				limit: params.limit,
+			});
+			if (posts.length === 0) {
+				return toolResult<Record<string, unknown>>({ count: 0 })
+					.text("No posts visible in LinkedIn feed.")
+					.done();
+			}
+			const formatted = posts
+				.map((p, i) => `${i + 1}. ${p.author}${p.url ? ` (${p.url})` : ""}\n   ${p.text}`)
+				.join("\n\n");
+			return toolResult<Record<string, unknown>>({ count: posts.length })
+				.text(wrapUntrustedData("linkedin:feed", formatted))
+				.done();
+		}
+
+		if (params.action === "react_post") {
+			if (!params.post_url?.trim()) {
+				throw new ToolError("Action 'react_post' requires 'post_url'.");
+			}
+			await this.#confirmExternalWrite(
+				"react_post",
+				`Like LinkedIn post?\n${params.post_url.trim()}`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await reactLinkedInPost({
+				profileDir: this.#profileDir,
+				postUrl: params.post_url,
+			});
+			return toolResult<Record<string, unknown>>({ reacted: true, postUrl: res.postUrl })
+				.text(`Liked LinkedIn post ${res.postUrl}.`)
+				.done();
+		}
+
+		if (params.action === "comment_post") {
+			if (!params.post_url?.trim() || !params.text?.trim()) {
+				throw new ToolError("Action 'comment_post' requires both 'post_url' and 'text'.");
+			}
+			await this.#confirmExternalWrite(
+				"comment_post",
+				`Comment on LinkedIn post ${params.post_url.trim()}?\n"${params.text.trim().slice(0, 140)}"`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await commentLinkedInPost({
+				profileDir: this.#profileDir,
+				postUrl: params.post_url,
+				text: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ commented: true, postUrl: res.postUrl })
+				.text(`Commented on LinkedIn post ${res.postUrl}.`)
+				.done();
+		}
+
+		if (params.action === "send_connection") {
+			if (!params.profile_url?.trim()) {
+				throw new ToolError("Action 'send_connection' requires 'profile_url'.");
+			}
+			await this.#confirmExternalWrite(
+				"send_connection",
+				`Send LinkedIn connection request to ${params.profile_url.trim()}?${params.text?.trim() ? `\nNote: "${params.text.trim().slice(0, 120)}"` : ""}`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await sendLinkedInConnection({
+				profileDir: this.#profileDir,
+				profileUrl: params.profile_url,
+				note: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ sent: true, profileUrl: res.profileUrl })
+				.text(`Sent LinkedIn connection request to ${res.profileUrl}.`)
 				.done();
 		}
 

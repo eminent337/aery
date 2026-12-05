@@ -483,17 +483,40 @@ export async function updateLinkedInAbout(options: {
 	return withLinkedInPage(options.profileDir, async page => {
 		const base = await resolveLinkedInProfileBase(page);
 		await page.goto(`${base}edit/forms/summary/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await page.waitForSelector("textarea", { timeout: 12_000 }).catch(() => {});
+		await page.waitForSelector('textarea, #aboutCounterRefProfileAboutForm, [role="textbox"]', { timeout: 12_000 }).catch(() => {});
 		await new Promise(r => setTimeout(r, 1_500));
 		await assertLinkedInReady(page);
-		const filled = await fillModalField(
+		let filled = await fillModalField(
 			page,
 			['textarea[id*="summary" i]', 'textarea[name*="summary" i]', 'div[role="dialog"] textarea', "textarea"],
 			options.about.trim(),
 			["About", "Summary"],
 		);
 		if (!filled) {
-			throw new Error("Could not find LinkedIn About textarea on /edit/forms/summary/new/.");
+			// LinkedIn's newer React About editor mounts/focuses inside the box above #aboutCounterRefProfileAboutForm.
+			const box = await page.evaluate(() => {
+				const c = document.getElementById("aboutCounterRefProfileAboutForm");
+				const editorBox = c?.parentElement?.parentElement?.firstElementChild as HTMLElement | null;
+				if (!editorBox) return null;
+				editorBox.scrollIntoView({ block: "center" });
+				const r = editorBox.getBoundingClientRect();
+				return r.width > 0 && r.height > 0 ? { x: r.left + Math.min(40, r.width / 2), y: r.top + Math.min(24, r.height / 2) } : null;
+			});
+			if (box) {
+				await page.mouse.click(box.x, box.y);
+				await new Promise(r => setTimeout(r, 400));
+				await page.keyboard.down("Control");
+				await page.keyboard.press("a");
+				await page.keyboard.up("Control");
+				await page.keyboard.press("Backspace");
+				await page.evaluate((text: string) => {
+					document.execCommand("insertText", false, text);
+				}, options.about.trim());
+				filled = true;
+			}
+		}
+		if (!filled) {
+			throw new Error("Could not find LinkedIn About editor on /edit/forms/summary/new/.");
 		}
 		await new Promise(r => setTimeout(r, 400));
 		const saved = await clickModalSaveButton(page);
@@ -649,5 +672,194 @@ export async function addLinkedInExperience(options: {
 		}
 		await new Promise(r => setTimeout(r, 2_000));
 		return { added: true, title: options.title.trim(), company: options.company.trim() };
+	});
+}
+
+export interface LinkedInFeedPost {
+	author: string;
+	text: string;
+	url: string;
+}
+
+export async function readLinkedInFeed(options: {
+	profileDir: string;
+	limit?: number;
+}): Promise<LinkedInFeedPost[]> {
+	const limit = Math.min(Math.max(options.limit ?? 10, 1), 25);
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(LINKEDIN_FEED_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_500));
+		await assertLinkedInReady(page);
+		await page.evaluate(() => window.scrollBy(0, 700));
+		await new Promise(r => setTimeout(r, 800));
+		return page.evaluate((maxItems: number) => {
+			const cards = Array.from(
+				document.querySelectorAll('div.feed-shared-update-v2, div[data-urn^="urn:li:activity"], main [role="article"]'),
+			);
+			const out: LinkedInFeedPost[] = [];
+			for (const card of cards) {
+				if (out.length >= maxItems) break;
+				const text = ((card as HTMLElement).innerText ?? "").replace(/\s+/g, " ").trim();
+				if (text.length < 20) continue;
+				const urn = card.getAttribute("data-urn") || "";
+				const linkEl = card.querySelector('a[href*="/feed/update/"], a[href*="/posts/"]') as HTMLAnchorElement | null;
+				const url = linkEl?.href || (urn ? `https://www.linkedin.com/feed/update/${urn}/` : "");
+				const authorEl = card.querySelector('span[dir="ltr"], a[href*="/in/"], a[href*="/company/"]') as HTMLElement | null;
+				const author = (authorEl?.innerText ?? "").split("\n")[0]?.trim() || "Unknown";
+				out.push({ author, text: text.slice(0, 500), url });
+			}
+			return out;
+		}, limit);
+	});
+}
+
+export async function reactLinkedInPost(options: {
+	profileDir: string;
+	postUrl: string;
+}): Promise<{ reacted: boolean; postUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(options.postUrl.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_000));
+		await assertLinkedInReady(page);
+		const clicked = await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll("button"));
+			const likeBtn = btns.find(b => {
+				const aria = (b.getAttribute("aria-label") ?? "").trim();
+				const txt = (b.textContent ?? "").trim();
+				return (/\blike\b/i.test(aria) || /^like$/i.test(txt)) && b.getBoundingClientRect().width > 0;
+			});
+			if (!(likeBtn instanceof HTMLElement)) return false;
+			likeBtn.scrollIntoView({ block: "center" });
+			likeBtn.click();
+			return true;
+		});
+		if (!clicked) {
+			throw new Error(`Could not find Like button on LinkedIn post: ${options.postUrl}`);
+		}
+		await new Promise(r => setTimeout(r, 1_200));
+		return { reacted: true, postUrl: options.postUrl.trim() };
+	});
+}
+
+export async function commentLinkedInPost(options: {
+	profileDir: string;
+	postUrl: string;
+	text: string;
+}): Promise<{ commented: boolean; postUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(options.postUrl.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_000));
+		await assertLinkedInReady(page);
+
+		await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll("button"));
+			const commentBtn = btns.find(b => {
+				const aria = (b.getAttribute("aria-label") ?? "").trim();
+				const txt = (b.textContent ?? "").trim();
+				return (/\bcomment\b/i.test(aria) || /^comment$/i.test(txt)) && b.getBoundingClientRect().width > 0;
+			});
+			if (commentBtn instanceof HTMLElement) commentBtn.click();
+		});
+		await new Promise(r => setTimeout(r, 900));
+
+		const editor = await page.$('div.ql-editor[contenteditable="true"], div[role="textbox"][contenteditable="true"], textarea');
+		if (!editor) {
+			throw new Error(`Could not find comment input on LinkedIn post: ${options.postUrl}`);
+		}
+		await editor.click();
+		await editor.type(options.text.trim(), { delay: 15 });
+		await new Promise(r => setTimeout(r, 400));
+
+		const submitted = await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll("button"));
+			const submitBtn = btns.find(b => {
+				const txt = (b.textContent ?? "").trim();
+				return /^(comment|post)$/i.test(txt) && b.getBoundingClientRect().width > 0 && !b.disabled;
+			});
+			if (!(submitBtn instanceof HTMLElement)) return false;
+			submitBtn.click();
+			return true;
+		});
+		if (!submitted) {
+			throw new Error("Could not find enabled Comment/Post submit button.");
+		}
+		await new Promise(r => setTimeout(r, 1_500));
+		return { commented: true, postUrl: options.postUrl.trim() };
+	});
+}
+
+export async function sendLinkedInConnection(options: {
+	profileDir: string;
+	profileUrl: string;
+	note?: string;
+}): Promise<{ sent: boolean; profileUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(options.profileUrl.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_500));
+		await assertLinkedInReady(page);
+
+		let clickedConnect = await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll("main button, main a"));
+			const btn = btns.find(el => /^connect$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0);
+			if (btn instanceof HTMLElement) {
+				btn.click();
+				return true;
+			}
+			return false;
+		});
+
+		if (!clickedConnect) {
+			await page.evaluate(() => {
+				const moreBtn = Array.from(document.querySelectorAll("main button")).find(
+					b => /^more$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0,
+				);
+				if (moreBtn instanceof HTMLElement) moreBtn.click();
+			});
+			await new Promise(r => setTimeout(r, 600));
+			clickedConnect = await page.evaluate(() => {
+				const items = Array.from(document.querySelectorAll('[role="menuitem"], div[role="button"], span'));
+				const item = items.find(el => /^connect$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0);
+				if (item instanceof HTMLElement) {
+					item.click();
+					return true;
+				}
+				return false;
+			});
+		}
+		if (!clickedConnect) {
+			throw new Error(`Could not find Connect button on profile: ${options.profileUrl}`);
+		}
+		await new Promise(r => setTimeout(r, 900));
+
+		if (options.note?.trim()) {
+			await page.evaluate(() => {
+				const btn = Array.from(document.querySelectorAll("button")).find(
+					b => /add a note/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0,
+				);
+				if (btn instanceof HTMLElement) btn.click();
+			});
+			await new Promise(r => setTimeout(r, 500));
+			const noteBox = await page.$("textarea");
+			if (noteBox) {
+				await noteBox.click();
+				await noteBox.type(options.note.trim().slice(0, 300), { delay: 10 });
+				await new Promise(r => setTimeout(r, 400));
+			}
+		}
+
+		const sent = await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll("button"));
+			const sendBtn = btns.find(
+				b => /^(send|send without a note)$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0,
+			);
+			if (!(sendBtn instanceof HTMLElement)) return false;
+			sendBtn.click();
+			return true;
+		});
+		if (!sent) {
+			throw new Error("Could not find 'Send' button in LinkedIn Connect modal.");
+		}
+		await new Promise(r => setTimeout(r, 1_500));
+		return { sent: true, profileUrl: options.profileUrl.trim() };
 	});
 }
