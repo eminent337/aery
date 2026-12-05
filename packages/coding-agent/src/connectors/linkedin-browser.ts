@@ -828,6 +828,194 @@ export async function addLinkedInExperience(options: {
 	});
 }
 
+export interface LinkedInExperienceSummary {
+	id: string;
+	editUrl: string;
+	summary: string;
+}
+
+export async function listLinkedInExperience(options: {
+	profileDir: string;
+}): Promise<LinkedInExperienceSummary[]> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}details/experience/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await page.waitForSelector('main a[href*="/edit/forms/"]', { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 800));
+		await assertLinkedInReady(page);
+		return page.evaluate(() => {
+			const links = Array.from(document.querySelectorAll('main a[href*="/edit/forms/"]')) as HTMLAnchorElement[];
+			const seen = new Set<string>();
+			const out: LinkedInExperienceSummary[] = [];
+			for (const a of links) {
+				const href = a.href.split("?")[0];
+				if (!href || seen.has(href) || /\/new\/?$/.test(href)) continue;
+				seen.add(href);
+				const idMatch = href.match(/\/edit\/forms\/([^/]+)\/?$/);
+				const id = idMatch?.[1] ?? href;
+				const row = a.closest("li") ?? a.parentElement?.parentElement;
+				const aria = (a.getAttribute("aria-label") ?? "").trim();
+				const summary = ((row as HTMLElement | null)?.innerText ?? aria).replace(/\s+/g, " ").trim().slice(0, 220);
+				out.push({ id, editUrl: href, summary: summary || aria || id });
+			}
+			return out;
+		});
+	});
+}
+
+function resolveExperienceEditUrl(base: string, experienceIdOrUrl: string): string {
+	const raw = experienceIdOrUrl.trim();
+	if (/^https?:\/\//i.test(raw)) return raw;
+	return `${base}details/experience/edit/forms/${encodeURIComponent(raw)}/`;
+}
+
+export async function editLinkedInExperience(options: {
+	profileDir: string;
+	experienceIdOrUrl: string;
+	title?: string;
+	company?: string;
+	startYear?: number;
+	startMonth?: number;
+	endYear?: number;
+	endMonth?: number;
+	location?: string;
+	description?: string;
+}): Promise<{ updated: boolean; editUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		const editUrl = resolveExperienceEditUrl(base, options.experienceIdOrUrl);
+		await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await page.waitForSelector("button", { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 1_500));
+		await assertLinkedInReady(page);
+
+		if (options.title?.trim()) {
+			const ok = await waitAndFillModalField(
+				page,
+				['input[id*="title" i]', 'input[name*="title" i]', 'input[placeholder*="Senior Product Manager" i]'],
+				options.title.trim(),
+				["Title", "Job title"],
+			);
+			if (!ok) throw new Error(`Could not find Job Title input on ${editUrl}.`);
+		}
+
+		if (options.company?.trim()) {
+			const ok = await waitAndFillModalField(
+				page,
+				['input[id*="company" i]', 'input[placeholder*="Microsoft" i]'],
+				options.company.trim(),
+				["Company name", "Company or organization", "Organization"],
+				8_000,
+			);
+			if (!ok) throw new Error(`Could not find Company input on ${editUrl}.`);
+			await new Promise(r => setTimeout(r, 900));
+			const companyOption = await page.$('[role="option"], .basic-typeahead__selectable');
+			if (companyOption) {
+				await companyOption.click();
+				await new Promise(r => setTimeout(r, 400));
+			}
+		}
+
+		if (options.location?.trim()) {
+			await waitAndFillModalField(page, ['input[id*="location" i]', 'input[name*="location" i]'], options.location.trim(), ["Location"], 5_000);
+		}
+
+		if (options.startYear || options.startMonth || options.endYear || options.endMonth) {
+			await page.evaluate(
+				(cfg: { startMonth?: number; startYear?: number; endMonth?: number; endYear?: number }) => {
+					const setSelect = (sels: string[], val: string) => {
+						for (const sel of sels) {
+							const el = document.querySelector(sel);
+							if (el instanceof HTMLSelectElement) {
+								el.value = val;
+								el.dispatchEvent(new Event("change", { bubbles: true }));
+								return true;
+							}
+						}
+						return false;
+					};
+					if (cfg.startMonth) setSelect(['select[id*="start" i][name*="month" i]', 'select[name*="startDate.month" i]'], String(cfg.startMonth));
+					if (cfg.startYear) setSelect(['select[id*="start" i][name*="year" i]', 'select[name*="startDate.year" i]'], String(cfg.startYear));
+					if (cfg.endYear) {
+						const cb = document.querySelector('input[type="checkbox"][id*="current" i], input[type="checkbox"][name*="current" i]');
+						if (cb instanceof HTMLInputElement && cb.checked) cb.click();
+						if (cfg.endMonth) setSelect(['select[id*="end" i][name*="month" i]', 'select[name*="endDate.month" i]'], String(cfg.endMonth));
+						setSelect(['select[id*="end" i][name*="year" i]', 'select[name*="endDate.year" i]'], String(cfg.endYear));
+					}
+				},
+				{ startMonth: options.startMonth, startYear: options.startYear, endMonth: options.endMonth, endYear: options.endYear },
+			);
+		}
+
+		if (options.description?.trim()) {
+			const tipOk = await fillTipTapOrTextbox(
+				page,
+				[
+					'div.ProseMirror[contenteditable="true"][aria-label*="Highlights" i]',
+					'div[role="textbox"][aria-label*="Highlights" i]',
+					'div.ProseMirror[contenteditable="true"]',
+				],
+				options.description.trim(),
+				8_000,
+			);
+			if (!tipOk) {
+				await fillModalField(
+					page,
+					['textarea[id*="description" i]', 'textarea[name*="description" i]', "textarea"],
+					options.description.trim(),
+					["Description", "Highlights"],
+				);
+			}
+		}
+
+		await new Promise(r => setTimeout(r, 300));
+		const saved = await clickModalSaveButton(page);
+		if (!saved) throw new Error(`Could not find 'Save' button on ${editUrl}.`);
+		await new Promise(r => setTimeout(r, 1_800));
+		return { updated: true, editUrl };
+	});
+}
+
+export async function deleteLinkedInExperience(options: {
+	profileDir: string;
+	experienceIdOrUrl: string;
+}): Promise<{ deleted: boolean; editUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		const editUrl = resolveExperienceEditUrl(base, options.experienceIdOrUrl);
+		await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const deadline = Date.now() + 15_000;
+		let clickedDelete = false;
+		while (Date.now() < deadline && !clickedDelete) {
+			clickedDelete = await page.evaluate(() => {
+				const btns = Array.from(document.querySelectorAll("button"));
+				const delBtn = btns.find(
+					b => /^(delete experience|delete)$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0,
+				);
+				if (delBtn instanceof HTMLElement) {
+					delBtn.scrollIntoView({ block: "center" });
+					delBtn.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedDelete) await new Promise(r => setTimeout(r, 250));
+		}
+		await assertLinkedInReady(page);
+		if (!clickedDelete) {
+			throw new Error(`Could not find 'Delete experience' button on ${editUrl}.`);
+		}
+		await new Promise(r => setTimeout(r, 700));
+		await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll('div[role="dialog"] button, button'));
+			const confirmBtn = btns.find(b => /^delete$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
+			if (confirmBtn instanceof HTMLElement) confirmBtn.click();
+		});
+		await new Promise(r => setTimeout(r, 1_800));
+		return { deleted: true, editUrl };
+	});
+}
+
 export interface LinkedInFeedPost {
 	author: string;
 	text: string;

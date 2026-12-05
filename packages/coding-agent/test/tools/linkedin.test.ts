@@ -175,4 +175,34 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts[1]).toContain("Comment on LinkedIn post");
 		expect(prompts[2]).toContain("Send LinkedIn connection request to");
 	});
+
+	it("validates and gates edit_experience and delete_experience behind 1-click approval", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("e0", { action: "edit_experience" })).rejects.toThrow(/requires 'experience_id'/);
+		await expect(tool.execute("e1", { action: "delete_experience" })).rejects.toThrow(/requires 'experience_id'/);
+
+		await expect(
+			tool.execute("e2", { action: "edit_experience", experience_id: "12345", title: "Senior GeoAI" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn edit_experience.");
+		await expect(
+			tool.execute("e3", { action: "delete_experience", experience_id: "12345" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn delete_experience.");
+
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]).toContain('Save edits to LinkedIn Experience "12345"?');
+		expect(prompts[1]).toContain('Delete LinkedIn Experience "12345"?');
+	});
 });

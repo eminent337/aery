@@ -21,8 +21,11 @@ import {
 	clearLinkedInAuth,
 	commentLinkedInPost,
 	createLinkedInPost,
+	deleteLinkedInExperience,
+	editLinkedInExperience,
 	getLinkedInAuthStatus,
 	getLinkedInProfileDir,
+	listLinkedInExperience,
 	reactLinkedInPost,
 	readLinkedInFeed,
 	readLinkedInMessages,
@@ -59,7 +62,11 @@ const linkedinSchema = z.object({
 		"update_about",
 		"add_skill",
 		"add_experience",
+		"list_experience",
+		"edit_experience",
+		"delete_experience",
 	] as const),
+	experience_id: z.string().optional().describe("Experience ID or editUrl from list_experience for edit_experience / delete_experience"),
 	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' or 'send_connection'"),
 	post_url: z.string().optional().describe("LinkedIn post URL for action='react_post' or 'comment_post'"),
 	query: z.string().optional().describe("Job search keywords for action='search_jobs'"),
@@ -85,7 +92,7 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly loadMode = "essential";
 	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post/comment/react/connect/edit with approval";
 	readonly description =
-		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, add_experience). " +
+		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, add_experience, list_experience, edit_experience, delete_experience). " +
 		"External writes require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
@@ -355,6 +362,67 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ added: true, title: res.title, company: res.company })
 				.text(`Added LinkedIn Experience: ${res.title} at ${res.company}.`)
+				.done();
+		}
+
+		if (params.action === "list_experience") {
+			const items = await listLinkedInExperience({ profileDir: this.#profileDir });
+			if (items.length === 0) {
+				return toolResult<Record<string, unknown>>({ count: 0 })
+					.text("No LinkedIn experience entries found.")
+					.done();
+			}
+			const formatted = items.map(e => `- [${e.id}] ${e.summary} (${e.editUrl})`).join("\n");
+			return toolResult<Record<string, unknown>>({ count: items.length })
+				.text(wrapUntrustedData("linkedin:experience", formatted))
+				.done();
+		}
+
+		if (params.action === "edit_experience") {
+			if (!params.experience_id?.trim()) {
+				throw new ToolError("Action 'edit_experience' requires 'experience_id' (from list_experience).");
+			}
+			await this.#confirmExternalWrite(
+				"edit_experience",
+				`Save edits to LinkedIn Experience "${params.experience_id.trim()}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await editLinkedInExperience({
+				profileDir: this.#profileDir,
+				experienceIdOrUrl: params.experience_id,
+				title: params.title,
+				company: params.company,
+				startYear: params.start_year,
+				startMonth: params.start_month,
+				endYear: params.end_year,
+				endMonth: params.end_month,
+				location: params.location,
+				description: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ updated: true, editUrl: res.editUrl })
+				.text(`Updated LinkedIn Experience (${res.editUrl}).`)
+				.done();
+		}
+
+		if (params.action === "delete_experience") {
+			if (!params.experience_id?.trim()) {
+				throw new ToolError("Action 'delete_experience' requires 'experience_id' (from list_experience).");
+			}
+			await this.#confirmExternalWrite(
+				"delete_experience",
+				`Delete LinkedIn Experience "${params.experience_id.trim()}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await deleteLinkedInExperience({
+				profileDir: this.#profileDir,
+				experienceIdOrUrl: params.experience_id,
+			});
+			return toolResult<Record<string, unknown>>({ deleted: true, editUrl: res.editUrl })
+				.text(`Deleted LinkedIn Experience (${res.editUrl}).`)
 				.done();
 		}
 
