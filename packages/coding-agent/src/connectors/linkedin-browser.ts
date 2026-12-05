@@ -694,17 +694,23 @@ export async function readLinkedInFeed(options: {
 		await new Promise(r => setTimeout(r, 800));
 		return page.evaluate((maxItems: number) => {
 			const cards = Array.from(
-				document.querySelectorAll('div.feed-shared-update-v2, div[data-urn^="urn:li:activity"], main [role="article"]'),
+				document.querySelectorAll(
+					'[data-view-name="feed-full-update"], div.feed-shared-update-v2, div[data-urn^="urn:li:activity"], main [role="article"]',
+				),
 			);
 			const out: LinkedInFeedPost[] = [];
 			for (const card of cards) {
 				if (out.length >= maxItems) break;
-				const text = ((card as HTMLElement).innerText ?? "").replace(/\s+/g, " ").trim();
+				const commentary = card.querySelector('[data-view-name="feed-commentary"]') as HTMLElement | null;
+				const rawText = commentary?.innerText ?? (card as HTMLElement).innerText ?? "";
+				const text = rawText.replace(/\s+/g, " ").trim();
 				if (text.length < 20) continue;
-				const urn = card.getAttribute("data-urn") || "";
+				const urn = card.getAttribute("data-urn") || card.closest("[data-urn]")?.getAttribute("data-urn") || "";
 				const linkEl = card.querySelector('a[href*="/feed/update/"], a[href*="/posts/"]') as HTMLAnchorElement | null;
 				const url = linkEl?.href || (urn ? `https://www.linkedin.com/feed/update/${urn}/` : "");
-				const authorEl = card.querySelector('span[dir="ltr"], a[href*="/in/"], a[href*="/company/"]') as HTMLElement | null;
+				const authorEl = card.querySelector(
+					'[data-view-name="feed-actor"], span[dir="ltr"], a[href*="/in/"], a[href*="/company/"]',
+				) as HTMLElement | null;
 				const author = (authorEl?.innerText ?? "").split("\n")[0]?.trim() || "Unknown";
 				out.push({ author, text: text.slice(0, 500), url });
 			}
@@ -722,11 +728,17 @@ export async function reactLinkedInPost(options: {
 		await new Promise(r => setTimeout(r, 2_000));
 		await assertLinkedInReady(page);
 		const clicked = await page.evaluate(() => {
+			const direct = document.querySelector('[data-view-name*="reaction" i] button, button[data-view-name*="reaction" i]');
+			if (direct instanceof HTMLElement && direct.getBoundingClientRect().width > 0) {
+				direct.scrollIntoView({ block: "center" });
+				direct.click();
+				return true;
+			}
 			const btns = Array.from(document.querySelectorAll("button"));
 			const likeBtn = btns.find(b => {
 				const aria = (b.getAttribute("aria-label") ?? "").trim();
 				const txt = (b.textContent ?? "").trim();
-				return (/\blike\b/i.test(aria) || /^like$/i.test(txt)) && b.getBoundingClientRect().width > 0;
+				return (/\blike\b|\breact\b/i.test(aria) || /^like$/i.test(txt)) && b.getBoundingClientRect().width > 0;
 			});
 			if (!(likeBtn instanceof HTMLElement)) return false;
 			likeBtn.scrollIntoView({ block: "center" });
@@ -752,6 +764,11 @@ export async function commentLinkedInPost(options: {
 		await assertLinkedInReady(page);
 
 		await page.evaluate(() => {
+			const direct = document.querySelector('[data-view-name="feed-comment-button"]');
+			if (direct instanceof HTMLElement && direct.getBoundingClientRect().width > 0) {
+				direct.click();
+				return;
+			}
 			const btns = Array.from(document.querySelectorAll("button"));
 			const commentBtn = btns.find(b => {
 				const aria = (b.getAttribute("aria-label") ?? "").trim();
