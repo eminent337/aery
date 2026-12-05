@@ -519,27 +519,31 @@ async function waitAndFillModalField(
 	return false;
 }
 
-async function fillTipTapOrTextbox(page: Page, selectors: string[], value: string, timeoutMs = 12_000): Promise<boolean> {
+async function fillTipTapOrTextbox(page: Page, selectors: string[], value: string, timeoutMs = 15_000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		const point = await page.evaluate((sels: string[]) => {
+		const targetInfo = await page.evaluate((sels: string[]) => {
 			for (const sel of sels) {
 				const els = Array.from(document.querySelectorAll(sel));
-				const vis = els.find(el => {
-					const r = el.getBoundingClientRect();
-					return r.width > 0 && r.height > 0;
-				});
+				const vis =
+					els.find(el => {
+						const r = el.getBoundingClientRect();
+						return r.width > 0 && r.height > 0;
+					}) ?? els[0];
 				if (vis instanceof HTMLElement) {
 					vis.scrollIntoView({ block: "center" });
 					const r = vis.getBoundingClientRect();
-					return { x: r.left + Math.min(40, r.width / 2), y: r.top + Math.min(24, r.height / 2) };
+					vis.focus();
+					return { x: r.left + Math.min(40, r.width / 2), y: r.top + Math.min(24, r.height / 2), hasBox: r.width > 0 && r.height > 0 };
 				}
 			}
 			return null;
 		}, selectors);
-		if (point) {
-			await page.mouse.click(point.x, point.y);
-			await new Promise(r => setTimeout(r, 250));
+		if (targetInfo) {
+			if (targetInfo.hasBox) {
+				await page.mouse.click(targetInfo.x, targetInfo.y);
+				await new Promise(r => setTimeout(r, 200));
+			}
 			await page.keyboard.down("Control");
 			await page.keyboard.press("a");
 			await page.keyboard.up("Control");
@@ -602,7 +606,7 @@ export async function updateLinkedInAbout(options: {
 				'div[role="textbox"][contenteditable="true"]',
 			],
 			options.about.trim(),
-			12_000,
+			15_000,
 		);
 		await assertLinkedInReady(page);
 		if (!filled) {
@@ -631,36 +635,45 @@ export async function addLinkedInSkill(options: {
 	skill: string;
 }): Promise<{ added: boolean; skill: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		const base = await resolveLinkedInProfileBase(page);
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
 		await page.goto(`${base}details/skills/`, {
 			waitUntil: "domcontentloaded",
 			timeout: 45_000,
 		});
-		await new Promise(r => setTimeout(r, 2_500));
-		await assertLinkedInReady(page);
-		const openedForm = await page.evaluate(() => {
-			const els = Array.from(document.querySelectorAll('a, button'));
-			const btn = els.find(el => {
-				const txt = (el.getAttribute("aria-label") || el.textContent || "").trim();
-				return /add skill/i.test(txt) && el.getBoundingClientRect().width > 0;
+		const addDeadline = Date.now() + 8_000;
+		let openedForm = false;
+		while (Date.now() < addDeadline && !openedForm) {
+			openedForm = await page.evaluate(() => {
+				const els = Array.from(document.querySelectorAll("a, button"));
+				const btn = els.find(el => {
+					const txt = (el.getAttribute("aria-label") || el.textContent || "").trim();
+					return /add skill/i.test(txt) && el.getBoundingClientRect().width > 0;
+				});
+				if (btn instanceof HTMLElement) {
+					btn.click();
+					return true;
+				}
+				return false;
 			});
-			if (btn instanceof HTMLElement) {
-				btn.click();
-				return true;
-			}
-			return false;
-		});
-		if (openedForm) {
-			await new Promise(r => setTimeout(r, 1_500));
+			if (!openedForm) await new Promise(r => setTimeout(r, 250));
 		}
-		const input = await page.$(
-			'input[id*="skill" i], input[placeholder*="Skill" i], div[role="dialog"] input[type="text"]',
+		await assertLinkedInReady(page);
+
+		const skillFilled = await waitAndFillModalField(
+			page,
+			[
+				'input[id*="skill" i]',
+				'input[placeholder*="Skill" i]',
+				'input[aria-label*="Skill" i]',
+				'div[role="dialog"] input[type="text"]',
+			],
+			options.skill.trim(),
+			["Skill"],
+			12_000,
 		);
-		if (!input) {
+		if (!skillFilled) {
 			throw new Error("Could not find LinkedIn Skill input on /details/skills/.");
 		}
-		await input.click();
-		await input.type(options.skill.trim(), { delay: 30 });
 		await new Promise(r => setTimeout(r, 900));
 		const option = await page.$('[role="option"], .basic-typeahead__selectable');
 		if (option) {
@@ -671,7 +684,7 @@ export async function addLinkedInSkill(options: {
 		if (!saved) {
 			throw new Error("Could not find 'Save' button on LinkedIn Add Skill form.");
 		}
-		await new Promise(r => setTimeout(r, 2_000));
+		await new Promise(r => setTimeout(r, 1_800));
 		return { added: true, skill: options.skill.trim() };
 	});
 }
