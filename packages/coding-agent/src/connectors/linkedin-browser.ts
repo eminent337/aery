@@ -235,17 +235,18 @@ export async function readLinkedInProfile(options: {
 	const targetUrl = options.profileUrl?.trim() || "https://www.linkedin.com/in/me/";
 	return withLinkedInPage(options.profileDir, async page => {
 		await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await new Promise(r => setTimeout(r, 2_500));
+		await page.waitForSelector("main h1, h1, main h2", { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 800));
 		await assertLinkedInReady(page);
 		return page.evaluate(() => {
-			const name = ((document.querySelector("h1") as HTMLElement | null)?.innerText ?? "").trim();
+			const name = ((document.querySelector("main h1, h1, main h2") as HTMLElement | null)?.innerText ?? "").trim();
 			const headline = ((document.querySelector(".text-body-medium") as HTMLElement | null)?.innerText ?? "").trim();
 			const location = (
 				(document.querySelector(".text-body-small.inline.t-black--light") as HTMLElement | null)?.innerText ?? ""
 			).trim();
 			const main = document.querySelector("main") as HTMLElement | null;
 			const text = (main?.innerText ?? "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 6000);
-			return { url: location.length ? window.location.href : window.location.href, name, headline, location, text };
+			return { url: window.location.href, name, headline, location, text };
 		});
 	});
 }
@@ -462,10 +463,23 @@ async function fillModalField(page: Page, selectors: string[], value: string, la
 					}
 					let cur: HTMLElement | null = lbl.parentElement;
 					for (let depth = 0; depth < 3 && cur; depth += 1) {
-						const found = cur.querySelector("input:not([type='hidden']):not([type='radio']), textarea");
-						if (found instanceof HTMLInputElement || found instanceof HTMLTextAreaElement) {
-							target = found;
+						const candidates = Array.from(
+							cur.querySelectorAll("input:not([type='hidden']):not([type='radio']):not([type='checkbox']), textarea"),
+						).filter(el => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) as Array<
+							HTMLInputElement | HTMLTextAreaElement
+						>;
+						if (candidates.length === 1) {
+							target = candidates[0];
 							break;
+						}
+						if (candidates.length > 1) {
+							const afterLabel = candidates.find(
+								el => (lbl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+							);
+							if (afterLabel) {
+								target = afterLabel;
+								break;
+							}
 						}
 						cur = cur.parentElement;
 					}
@@ -821,9 +835,14 @@ export async function readLinkedInFeed(options: {
 	const limit = Math.min(Math.max(options.limit ?? 10, 1), 25);
 	return withLinkedInPage(options.profileDir, async page => {
 		await page.goto(LINKEDIN_FEED_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await new Promise(r => setTimeout(r, 2_500));
+		await page.evaluate(() => window.scrollBy(0, 700)).catch(() => {});
+		await page
+			.waitForSelector(
+				'[data-view-name="feed-full-update"], [data-view-name="feed-commentary"], div.feed-shared-update-v2, div[data-urn^="urn:li:activity"]',
+				{ timeout: 20_000 },
+			)
+			.catch(() => {});
 		await assertLinkedInReady(page);
-		await page.evaluate(() => window.scrollBy(0, 700));
 		await new Promise(r => setTimeout(r, 800));
 		return page.evaluate((maxItems: number) => {
 			const cards = Array.from(
