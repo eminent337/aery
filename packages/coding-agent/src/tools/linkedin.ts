@@ -16,6 +16,8 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aer
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
+	addLinkedInExperience,
+	addLinkedInSkill,
 	clearLinkedInAuth,
 	createLinkedInPost,
 	getLinkedInAuthStatus,
@@ -25,6 +27,8 @@ import {
 	runLinkedInLogin,
 	searchLinkedInJobs,
 	sendLinkedInMessage,
+	updateLinkedInAbout,
+	updateLinkedInHeadline,
 } from "../connectors/linkedin-browser";
 import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
@@ -43,12 +47,23 @@ const linkedinSchema = z.object({
 		"read_messages",
 		"send_message",
 		"create_post",
+		"update_headline",
+		"update_about",
+		"add_skill",
+		"add_experience",
 	] as const),
 	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' (defaults to your own profile)"),
 	query: z.string().optional().describe("Job search keywords for action='search_jobs'"),
-	location: z.string().optional().describe("Optional location filter for action='search_jobs'"),
+	location: z.string().optional().describe("Optional location filter for action='search_jobs' or 'add_experience'"),
 	recipient: z.string().optional().describe("Recipient name or profile URL for action='send_message'"),
-	text: z.string().optional().describe("Message or post body for send_message / create_post"),
+	text: z.string().optional().describe("Body text for send_message, create_post, update_headline, update_about, or description for add_experience"),
+	skill: z.string().optional().describe("Skill name for action='add_skill'"),
+	title: z.string().optional().describe("Job title for action='add_experience'"),
+	company: z.string().optional().describe("Company name for action='add_experience'"),
+	start_year: z.number().int().min(1950).max(2100).optional().describe("Start year for action='add_experience'"),
+	start_month: z.number().int().min(1).max(12).optional().describe("Start month (1-12) for action='add_experience'"),
+	end_year: z.number().int().min(1950).max(2100).optional().describe("End year for action='add_experience' (omit if current role)"),
+	end_month: z.number().int().min(1).max(12).optional().describe("End month (1-12) for action='add_experience'"),
 	limit: z.number().int().min(1).max(30).optional().describe("Max job results or message threads (default 15)"),
 	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for external write actions"),
 });
@@ -59,10 +74,10 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly name = "linkedin";
 	readonly label = "LinkedIn";
 	readonly loadMode = "essential";
-	readonly summary = "Connect LinkedIn, read profile/messages, search jobs, and send messages or posts with approval";
+	readonly summary = "Connect LinkedIn, read/edit profile, search jobs, read/send messages, and publish posts with approval";
 	readonly description =
-		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_profile, search_jobs, read_messages, send_message, create_post). " +
-		"External writes (send_message, create_post) require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
+		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_profile, search_jobs, read_messages, send_message, create_post, update_headline, update_about, add_skill, add_experience). " +
+		"External writes (send_message, create_post, update_headline, update_about, add_skill, add_experience) require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
 
@@ -244,6 +259,93 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ posted: true })
 				.text("Published LinkedIn post.")
+				.done();
+		}
+
+		if (params.action === "update_headline") {
+			if (!params.text?.trim()) {
+				throw new ToolError("Action 'update_headline' requires 'text' with the new headline.");
+			}
+			await this.#confirmExternalWrite(
+				"update_headline",
+				`Update LinkedIn headline to:\n"${params.text.trim().slice(0, 160)}"`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await updateLinkedInHeadline({
+				profileDir: this.#profileDir,
+				headline: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ updated: true, headline: res.headline })
+				.text(`Updated LinkedIn headline to "${res.headline}".`)
+				.done();
+		}
+
+		if (params.action === "update_about") {
+			if (!params.text?.trim()) {
+				throw new ToolError("Action 'update_about' requires 'text' with the new About summary.");
+			}
+			await this.#confirmExternalWrite(
+				"update_about",
+				`Update LinkedIn About section (${params.text.trim().length} chars)?\n"${params.text.trim().slice(0, 140)}"`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await updateLinkedInAbout({
+				profileDir: this.#profileDir,
+				about: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ updated: true, length: res.length })
+				.text(`Updated LinkedIn About section (${res.length} chars).`)
+				.done();
+		}
+
+		if (params.action === "add_skill") {
+			if (!params.skill?.trim()) {
+				throw new ToolError("Action 'add_skill' requires 'skill'.");
+			}
+			await this.#confirmExternalWrite(
+				"add_skill",
+				`Add skill "${params.skill.trim()}" to your LinkedIn profile?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInSkill({
+				profileDir: this.#profileDir,
+				skill: params.skill,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, skill: res.skill })
+				.text(`Added skill "${res.skill}" to your LinkedIn profile.`)
+				.done();
+		}
+
+		if (params.action === "add_experience") {
+			if (!params.title?.trim() || !params.company?.trim() || !params.start_year) {
+				throw new ToolError("Action 'add_experience' requires 'title', 'company', and 'start_year'.");
+			}
+			await this.#confirmExternalWrite(
+				"add_experience",
+				`Add LinkedIn Experience: "${params.title.trim()}" at "${params.company.trim()}" (${params.start_year})?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInExperience({
+				profileDir: this.#profileDir,
+				title: params.title,
+				company: params.company,
+				startYear: params.start_year,
+				startMonth: params.start_month,
+				endYear: params.end_year,
+				endMonth: params.end_month,
+				location: params.location,
+				description: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, title: res.title, company: res.company })
+				.text(`Added LinkedIn Experience: ${res.title} at ${res.company}.`)
 				.done();
 		}
 

@@ -72,4 +72,52 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts[0]).toContain("Send LinkedIn message to");
 		expect(prompts[1]).toContain("Publish this LinkedIn post?");
 	});
+
+	it("validates and gates update_headline, update_about, add_skill, and add_experience behind 1-click approval", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("p0", { action: "update_headline" })).rejects.toThrow(/requires 'text'/);
+		await expect(tool.execute("p1", { action: "update_about" })).rejects.toThrow(/requires 'text'/);
+		await expect(tool.execute("p2", { action: "add_skill" })).rejects.toThrow(/requires 'skill'/);
+		await expect(tool.execute("p3", { action: "add_experience", title: "Dev" })).rejects.toThrow(
+			/requires 'title', 'company', and 'start_year'/,
+		);
+
+		await expect(
+			tool.execute("p4", { action: "update_headline", text: "GeoAI Engineer" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn update_headline.");
+		await expect(
+			tool.execute("p5", { action: "update_about", text: "Building GeoAI systems." }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn update_about.");
+		await expect(
+			tool.execute("p6", { action: "add_skill", skill: "Geospatial AI" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn add_skill.");
+		await expect(
+			tool.execute(
+				"p7",
+				{ action: "add_experience", title: "GeoAI Engineer", company: "Acme", start_year: 2024 },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn add_experience.");
+
+		expect(prompts).toHaveLength(4);
+		expect(prompts[0]).toContain("Update LinkedIn headline to:");
+		expect(prompts[1]).toContain("Update LinkedIn About section");
+		expect(prompts[2]).toContain('Add skill "Geospatial AI"');
+		expect(prompts[3]).toContain('Add LinkedIn Experience: "GeoAI Engineer" at "Acme"');
+	});
 });
