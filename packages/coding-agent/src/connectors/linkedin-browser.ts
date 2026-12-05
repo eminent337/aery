@@ -423,9 +423,13 @@ async function resolveLinkedInProfileBase(page: Page, profileDir?: string): Prom
 	const cached = profileDir ? cachedLinkedInProfileBase.get(profileDir) : undefined;
 	if (cached) return cached;
 	await page.goto("https://www.linkedin.com/in/me/", { waitUntil: "domcontentloaded", timeout: 45_000 });
-	await new Promise(r => setTimeout(r, 1_500));
+	const deadline = Date.now() + 15_000;
+	let resolved = page.url().split("?")[0].replace(/\/?$/, "/");
+	while (Date.now() < deadline && (!/\/in\/[^/]+\/$/.test(resolved) || resolved.endsWith("/in/me/"))) {
+		await new Promise(r => setTimeout(r, 250));
+		resolved = page.url().split("?")[0].replace(/\/?$/, "/");
+	}
 	await assertLinkedInReady(page);
-	const resolved = page.url().split("?")[0].replace(/\/?$/, "/");
 	if (profileDir && /\/in\/[^/]+\/$/.test(resolved) && !resolved.endsWith("/in/me/")) {
 		cachedLinkedInProfileBase.set(profileDir, resolved);
 	}
@@ -632,9 +636,11 @@ export async function updateLinkedInAbout(options: {
 			);
 		}
 		if (!filled) {
+			// LinkedIn SPA occasionally skips hydrating TipTap on first soft transition; reload once cleanly.
+			await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
 			const el = await page
 				.waitForSelector('div.ProseMirror[contenteditable="true"], div[role="textbox"][contenteditable="true"]', {
-					timeout: 8_000,
+					timeout: 15_000,
 				})
 				.catch(() => null);
 			if (el) {
