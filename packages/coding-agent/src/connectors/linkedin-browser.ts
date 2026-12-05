@@ -364,9 +364,16 @@ export async function createLinkedInPost(options: {
 	});
 }
 
-async function fillModalField(page: Page, selectors: string[], value: string): Promise<boolean> {
+async function resolveLinkedInProfileBase(page: Page): Promise<string> {
+	await page.goto("https://www.linkedin.com/in/me/", { waitUntil: "domcontentloaded", timeout: 45_000 });
+	await new Promise(r => setTimeout(r, 2_000));
+	await assertLinkedInReady(page);
+	return page.url().split("?")[0].replace(/\/?$/, "/");
+}
+
+async function fillModalField(page: Page, selectors: string[], value: string, labelNames: string[] = []): Promise<boolean> {
 	return page.evaluate(
-		(sels: string[], val: string) => {
+		(sels: string[], val: string, labels: string[]) => {
 			const isVisible = (el: Element) => {
 				const r = el.getBoundingClientRect();
 				return r.width > 0 && r.height > 0;
@@ -378,6 +385,31 @@ async function fillModalField(page: Page, selectors: string[], value: string): P
 				if (vis instanceof HTMLInputElement || vis instanceof HTMLTextAreaElement) {
 					target = vis;
 					break;
+				}
+			}
+			if (!target && labels.length > 0) {
+				const labelEls = Array.from(document.querySelectorAll("label, p, span, h2, h3"));
+				for (const name of labels) {
+					const re = new RegExp(`^${name}\\*?\\s*$`, "i");
+					const lbl = labelEls.find(el => re.test((el.textContent ?? "").trim()));
+					if (!lbl) continue;
+					if (lbl instanceof HTMLLabelElement && lbl.htmlFor) {
+						const byFor = document.getElementById(lbl.htmlFor);
+						if (byFor instanceof HTMLInputElement || byFor instanceof HTMLTextAreaElement) {
+							target = byFor;
+							break;
+						}
+					}
+					let cur: HTMLElement | null = lbl.parentElement;
+					for (let depth = 0; depth < 3 && cur; depth += 1) {
+						const found = cur.querySelector("input:not([type='hidden']):not([type='radio']), textarea");
+						if (found instanceof HTMLInputElement || found instanceof HTMLTextAreaElement) {
+							target = found;
+							break;
+						}
+						cur = cur.parentElement;
+					}
+					if (target) break;
 				}
 			}
 			if (!target) return false;
@@ -392,6 +424,7 @@ async function fillModalField(page: Page, selectors: string[], value: string): P
 		},
 		selectors,
 		value,
+		labelNames,
 	);
 }
 
@@ -401,9 +434,7 @@ async function clickModalSaveButton(page: Page): Promise<boolean> {
 			const r = el.getBoundingClientRect();
 			return r.width > 0 && r.height > 0;
 		};
-		const candidates = Array.from(
-			document.querySelectorAll('div[role="dialog"] button, form button, button.artdeco-button--primary'),
-		);
+		const candidates = Array.from(document.querySelectorAll("button"));
 		const saveBtn = candidates.find(el => isVisible(el) && /^save$/i.test((el.textContent ?? "").trim()));
 		if (!(saveBtn instanceof HTMLElement)) return false;
 		saveBtn.scrollIntoView({ block: "center" });
@@ -417,11 +448,9 @@ export async function updateLinkedInHeadline(options: {
 	headline: string;
 }): Promise<{ updated: boolean; headline: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		await page.goto("https://www.linkedin.com/in/me/edit/intro/", { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await page
-			.waitForSelector('input[id*="headline" i], input[name*="headline" i], textarea[id*="headline" i]', { timeout: 12_000 })
-			.catch(() => {});
-		await new Promise(r => setTimeout(r, 800));
+		const base = await resolveLinkedInProfileBase(page);
+		await page.goto(`${base}edit/intro/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await new Promise(r => setTimeout(r, 2_500));
 		await assertLinkedInReady(page);
 		const filled = await fillModalField(
 			page,
@@ -432,14 +461,15 @@ export async function updateLinkedInHeadline(options: {
 				'textarea[name*="headline" i]',
 			],
 			options.headline.trim(),
+			["Headline"],
 		);
 		if (!filled) {
-			throw new Error("Could not find LinkedIn Headline input on /in/me/edit/intro/.");
+			throw new Error("Could not find LinkedIn Headline input on /edit/intro/.");
 		}
 		await new Promise(r => setTimeout(r, 400));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
-			throw new Error("Could not find 'Save' button on LinkedIn Intro modal.");
+			throw new Error("Could not find 'Save' button on LinkedIn Intro page.");
 		}
 		await new Promise(r => setTimeout(r, 2_000));
 		return { updated: true, headline: options.headline.trim() };
@@ -451,22 +481,24 @@ export async function updateLinkedInAbout(options: {
 	about: string;
 }): Promise<{ updated: boolean; length: number }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		await page.goto("https://www.linkedin.com/in/me/edit/about/", { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await page.waitForSelector('div[role="dialog"] textarea, textarea', { timeout: 12_000 }).catch(() => {});
-		await new Promise(r => setTimeout(r, 800));
+		const base = await resolveLinkedInProfileBase(page);
+		await page.goto(`${base}edit/forms/summary/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await page.waitForSelector("textarea", { timeout: 12_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 1_500));
 		await assertLinkedInReady(page);
 		const filled = await fillModalField(
 			page,
 			['textarea[id*="summary" i]', 'textarea[name*="summary" i]', 'div[role="dialog"] textarea', "textarea"],
 			options.about.trim(),
+			["About", "Summary"],
 		);
 		if (!filled) {
-			throw new Error("Could not find LinkedIn About textarea on /in/me/edit/about/.");
+			throw new Error("Could not find LinkedIn About textarea on /edit/forms/summary/new/.");
 		}
 		await new Promise(r => setTimeout(r, 400));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
-			throw new Error("Could not find 'Save' button on LinkedIn About modal.");
+			throw new Error("Could not find 'Save' button on LinkedIn About page.");
 		}
 		await new Promise(r => setTimeout(r, 2_000));
 		return { updated: true, length: options.about.trim().length };
@@ -478,22 +510,33 @@ export async function addLinkedInSkill(options: {
 	skill: string;
 }): Promise<{ added: boolean; skill: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		await page.goto("https://www.linkedin.com/in/me/edit/forms/skills/new/", {
+		const base = await resolveLinkedInProfileBase(page);
+		await page.goto(`${base}details/skills/`, {
 			waitUntil: "domcontentloaded",
 			timeout: 45_000,
 		});
-		await page
-			.waitForSelector('input[id*="skill" i], input[placeholder*="Skill" i], div[role="dialog"] input[type="text"]', {
-				timeout: 12_000,
-			})
-			.catch(() => {});
-		await new Promise(r => setTimeout(r, 800));
+		await new Promise(r => setTimeout(r, 2_500));
 		await assertLinkedInReady(page);
+		const openedForm = await page.evaluate(() => {
+			const els = Array.from(document.querySelectorAll('a, button'));
+			const btn = els.find(el => {
+				const txt = (el.getAttribute("aria-label") || el.textContent || "").trim();
+				return /add skill/i.test(txt) && el.getBoundingClientRect().width > 0;
+			});
+			if (btn instanceof HTMLElement) {
+				btn.click();
+				return true;
+			}
+			return false;
+		});
+		if (openedForm) {
+			await new Promise(r => setTimeout(r, 1_500));
+		}
 		const input = await page.$(
 			'input[id*="skill" i], input[placeholder*="Skill" i], div[role="dialog"] input[type="text"]',
 		);
 		if (!input) {
-			throw new Error("Could not find LinkedIn Skill input on /in/me/edit/forms/skills/new/.");
+			throw new Error("Could not find LinkedIn Skill input on /details/skills/.");
 		}
 		await input.click();
 		await input.type(options.skill.trim(), { delay: 30 });
@@ -505,7 +548,7 @@ export async function addLinkedInSkill(options: {
 		}
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
-			throw new Error("Could not find 'Save' button on LinkedIn Add Skill modal.");
+			throw new Error("Could not find 'Save' button on LinkedIn Add Skill form.");
 		}
 		await new Promise(r => setTimeout(r, 2_000));
 		return { added: true, skill: options.skill.trim() };
@@ -524,27 +567,29 @@ export async function addLinkedInExperience(options: {
 	description?: string;
 }): Promise<{ added: boolean; title: string; company: string }> {
 	return withLinkedInPage(options.profileDir, async page => {
-		await page.goto("https://www.linkedin.com/in/me/edit/forms/position/new/", {
+		const base = await resolveLinkedInProfileBase(page);
+		await page.goto(`${base}edit/forms/position/new/`, {
 			waitUntil: "domcontentloaded",
 			timeout: 45_000,
 		});
-		await page
-			.waitForSelector('input[id*="title" i], input[name*="title" i]', { timeout: 12_000 })
-			.catch(() => {});
-		await new Promise(r => setTimeout(r, 800));
+		await new Promise(r => setTimeout(r, 2_500));
 		await assertLinkedInReady(page);
 
 		const titleOk = await fillModalField(
 			page,
 			['input[id*="title" i]', 'input[name*="title" i]', 'input[placeholder*="Retail Sales" i]'],
 			options.title.trim(),
+			["Title", "Job title"],
 		);
 		if (!titleOk) throw new Error("Could not find Job Title input on LinkedIn Add Experience form.");
 
-		const companyInput = await page.$('input[id*="company" i], input[placeholder*="Microsoft" i]');
-		if (!companyInput) throw new Error("Could not find Company input on LinkedIn Add Experience form.");
-		await companyInput.click();
-		await companyInput.type(options.company.trim(), { delay: 25 });
+		const companyOk = await fillModalField(
+			page,
+			['input[id*="company" i]', 'input[placeholder*="Microsoft" i]'],
+			options.company.trim(),
+			["Company name", "Company or organization", "Organization"],
+		);
+		if (!companyOk) throw new Error("Could not find Company input on LinkedIn Add Experience form.");
 		await new Promise(r => setTimeout(r, 900));
 		const companyOption = await page.$('[role="option"], .basic-typeahead__selectable');
 		if (companyOption) {
@@ -553,7 +598,7 @@ export async function addLinkedInExperience(options: {
 		}
 
 		if (options.location?.trim()) {
-			await fillModalField(page, ['input[id*="location" i]', 'input[name*="location" i]'], options.location.trim());
+			await fillModalField(page, ['input[id*="location" i]', 'input[name*="location" i]'], options.location.trim(), ["Location"]);
 		}
 
 		await page.evaluate(
@@ -593,13 +638,14 @@ export async function addLinkedInExperience(options: {
 				page,
 				['textarea[id*="description" i]', 'textarea[name*="description" i]', "textarea"],
 				options.description.trim(),
+				["Description"],
 			);
 		}
 
 		await new Promise(r => setTimeout(r, 400));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) {
-			throw new Error("Could not find 'Save' button on LinkedIn Add Experience modal.");
+			throw new Error("Could not find 'Save' button on LinkedIn Add Experience form.");
 		}
 		await new Promise(r => setTimeout(r, 2_000));
 		return { added: true, title: options.title.trim(), company: options.company.trim() };
