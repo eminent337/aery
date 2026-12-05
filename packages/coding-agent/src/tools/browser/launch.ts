@@ -292,8 +292,16 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	if (opts.userDataDir !== null && process.env.AERY_BROWSER_EPHEMERAL !== "1") {
 		const candidateDir = opts.userDataDir ?? getBrowserProfileDir();
 		fs.mkdirSync(candidateDir, { recursive: true, mode: 0o700 });
+		const lockDeadline = Date.now() + 1_500;
+		while (isProfileLocked(candidateDir) && Date.now() < lockDeadline) {
+			await new Promise(r => setTimeout(r, 100));
+		}
 		if (!isProfileLocked(candidateDir)) {
 			userDataDir = candidateDir;
+		} else {
+			logger.warn("Browser profile locked; falling back to ephemeral session (cookies will not persist)", {
+				candidateDir,
+			});
 		}
 	}
 	return await puppeteer.launch({

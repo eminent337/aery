@@ -383,9 +383,27 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 						const fillCode = `
 return await page.evaluate((cfg) => {
   const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
-  const fill = (selector, value) => {
-    if (!selector || typeof value !== "string") return false;
-    const el = document.querySelector(selector);
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+  };
+  const resolveInput = (selector, fallbacks) => {
+    if (selector) {
+      const direct = document.querySelector(selector);
+      if (direct) return direct;
+    }
+    for (const fb of fallbacks) {
+      const candidates = Array.from(document.querySelectorAll(fb));
+      const vis = candidates.find(isVisible) || candidates[0];
+      if (vis) return vis;
+    }
+    return null;
+  };
+  const fill = (selector, fallbacks, value) => {
+    if (typeof value !== "string") return false;
+    const el = resolveInput(selector, fallbacks);
     if (!el) return false;
     el.focus();
     if (nativeSetter && el instanceof HTMLInputElement) {
@@ -397,16 +415,33 @@ return await page.evaluate((cfg) => {
     el.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
   };
-  const filledUsername = fill(cfg.usernameSelector, cfg.username);
-  const filledPassword = fill(cfg.passwordSelector, cfg.password);
-  const filledTotp = cfg.totpSelector && cfg.totpCode ? fill(cfg.totpSelector, cfg.totpCode) : false;
+  const passwordEl = resolveInput(cfg.passwordSelector, ['input[type="password"]']);
+  const filledUsername = fill(
+    cfg.usernameSelector,
+    [
+      'input[autocomplete="username"]',
+      'input[name="session_key"]',
+      'input[type="email"]',
+      'input[name="email"]',
+      'input[name*="email" i]',
+      'input[name*="user" i]',
+      'input[aria-label*="email" i]',
+      'input[aria-label*="phone" i]',
+      'input[type="text"]',
+    ],
+    cfg.username,
+  );
+  const filledPassword = fill(cfg.passwordSelector, ['input[type="password"]'], cfg.password);
+  const filledTotp = cfg.totpCode
+    ? fill(cfg.totpSelector, ['input[autocomplete="one-time-code"]', 'input[name*="otp" i]', 'input[name*="code" i]'], cfg.totpCode)
+    : false;
   let submitted = false;
   const findSubmit = () => {
     if (cfg.submitSelector) {
       const direct = document.querySelector(cfg.submitSelector);
       if (direct) return direct;
     }
-    const byAttr = document.querySelector('button[name="login"], div[role="button"][aria-label*="Log in" i], div[role="button"][aria-label*="Sign in" i]');
+    const byAttr = document.querySelector('button[name="login"], button[type="submit"], div[role="button"][aria-label*="Log in" i], div[role="button"][aria-label*="Sign in" i]');
     if (byAttr) return byAttr;
     const btns = Array.from(document.querySelectorAll('button, div[role="button"], input[type="submit"]'));
     return btns.find(b => /^(log\\s*in|sign\\s*in|continue)$/i.test((b.textContent || b.value || "").trim()) && b.getBoundingClientRect().width > 0) || null;
@@ -416,7 +451,7 @@ return await page.evaluate((cfg) => {
     btn.click();
     submitted = true;
   } else {
-    const pw = cfg.passwordSelector ? document.querySelector(cfg.passwordSelector) : null;
+    const pw = passwordEl || document.querySelector('input[type="password"]');
     if (pw && pw.form) {
       pw.form.requestSubmit ? pw.form.requestSubmit() : pw.form.submit();
       submitted = true;
