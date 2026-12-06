@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { convertToLlm } from "@aryee337/aery/session/messages";
+import { isValidImageData } from "@aryee337/aery/utils/image-loading";
 import type { Message } from "@aryee337/aery-ai";
 import { inferCopilotInitiator } from "@aryee337/aery-ai/providers/github-copilot-headers";
 import type { AgentMessage } from "@aryee337/aery-core";
@@ -91,5 +92,65 @@ describe("convertToLlm custom message mapping", () => {
 		expect(converted[0]?.role).toBe("user");
 		expectAttribution(converted[0], "user");
 		expect(inferCopilotInitiator(converted)).toBe("user");
+	});
+});
+
+describe("corrupted image validation and sanitization", () => {
+	// Minimal valid 1x1 transparent PNG
+	const VALID_PNG_B64 =
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+	const TRUNCATED_PNG_B64 = VALID_PNG_B64.slice(0, 64);
+
+	it("validates PNG and JPEG markers and strips truncated images in convertToLlm", () => {
+		expect(isValidImageData(VALID_PNG_B64, "image/png")).toBe(true);
+		expect(isValidImageData(TRUNCATED_PNG_B64, "image/png")).toBe(false);
+
+		const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]).toString(
+			"base64",
+		);
+		const truncatedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString(
+			"base64",
+		);
+		expect(isValidImageData(validJpeg, "image/jpeg")).toBe(true);
+		expect(isValidImageData(truncatedJpeg, "image/jpeg")).toBe(false);
+
+		const messages: AgentMessage[] = [
+			{
+				role: "toolResult",
+				toolCallId: "tc-valid",
+				toolName: "read",
+				isError: false,
+				timestamp: Date.now(),
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", mimeType: "image/png", data: VALID_PNG_B64 },
+				],
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tc-broken",
+				toolName: "read",
+				isError: false,
+				timestamp: Date.now(),
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", mimeType: "image/png", data: TRUNCATED_PNG_B64 },
+				],
+			},
+		];
+
+		const converted = convertToLlm(messages);
+		expect(converted).toHaveLength(2);
+		expect(converted[0]?.content).toEqual([
+			{ type: "text", text: "Read image file [image/png]" },
+			{ type: "image", mimeType: "image/png", data: VALID_PNG_B64 },
+		]);
+		expect(converted[1]?.content).toEqual([
+			{ type: "text", text: "Read image file [image/png]" },
+			{
+				type: "text",
+				text: "[Omitted corrupted or truncated image (image/png) from session history]",
+			},
+		]);
 	});
 });

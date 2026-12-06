@@ -30,6 +30,22 @@ export {
 
 import type { OutputMeta } from "../tools/output-meta";
 import { formatOutputNotice } from "../tools/output-meta";
+import { isValidImageData } from "../utils/image-loading";
+
+function sanitizeImageBlocks<T extends { type: string; data?: string; mimeType?: string }>(blocks: T[]): T[] {
+	let changed = false;
+	const out = blocks.map(block => {
+		if (block.type === "image" && !isValidImageData(block.data ?? "", block.mimeType ?? "")) {
+			changed = true;
+			return {
+				type: "text",
+				text: `[Omitted corrupted or truncated image (${block.mimeType || "unknown"}) from session history]`,
+			} as unknown as T;
+		}
+		return block;
+	});
+	return changed ? out : blocks;
+}
 
 export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
@@ -428,7 +444,8 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					};
 				case "custom":
 				case "hookMessage": {
-					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
+					const rawContent = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
+					const content = sanitizeImageBlocks(rawContent);
 					const role = "user";
 					const attribution = m.attribution;
 					return {
@@ -475,7 +492,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					];
 					for (const file of m.files) {
 						if (file.image) {
-							content.push(file.image);
+							content.push(...sanitizeImageBlocks([file.image]));
 						}
 					}
 					return {
@@ -486,7 +503,11 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					};
 				}
 				case "user":
-					return { ...m, attribution: m.attribution ?? "user" };
+					return {
+						...m,
+						content: Array.isArray(m.content) ? sanitizeImageBlocks(m.content) : m.content,
+						attribution: m.attribution ?? "user",
+					};
 				case "developer":
 					return { ...m, attribution: m.attribution ?? "agent" };
 				case "assistant":
@@ -494,7 +515,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 				case "toolResult":
 					return {
 						...m,
-						content: getPrunedToolResultContent(m as ToolResultMessage),
+						content: sanitizeImageBlocks(getPrunedToolResultContent(m as ToolResultMessage)),
 						attribution: m.attribution ?? "agent",
 					};
 				default:

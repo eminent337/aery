@@ -9447,12 +9447,34 @@ export class AgentSession {
 		return false;
 	}
 
-	async #tryCrossProviderFallback(retryAfterMs?: number): Promise<boolean> {
+	async #tryCrossProviderFallback(retryAfterMs?: number, errorMessage?: string): Promise<boolean> {
 		const current = this.model;
 		if (!current) return false;
+		// Never switch providers for malformed/corrupted payload 400 errors; switching models cannot fix bad input.
+		if (
+			errorMessage &&
+			/Unable to process input|corrupted|malformed|unexpected end of file|invalid_request_error/i.test(errorMessage)
+		) {
+			return false;
+		}
 		if (!this.#providerFallbackRouter) {
-			const available = this.#modelRegistry.getAvailable();
-			const candidates = available.map(m => ({
+			const available = this.#modelRegistry
+				.getAvailable()
+				// Skip retired/deprecated legacy Gemini 1.x models that return 404 on v1beta.
+				.filter(m => !/gemini-1\./i.test(m.id));
+			const roleSelectors = new Set<string>();
+			for (const roleVal of Object.values(this.settings.get("modelRoles") ?? {})) {
+				if (typeof roleVal === "string" && roleVal.trim()) roleSelectors.add(roleVal.trim().toLowerCase());
+			}
+			const prioritized = [...available].sort((a, b) => {
+				const aKey = `${a.provider}/${a.id}`.toLowerCase();
+				const bKey = `${b.provider}/${b.id}`.toLowerCase();
+				const aRole = roleSelectors.has(aKey) ? 0 : 1;
+				const bRole = roleSelectors.has(bKey) ? 0 : 1;
+				if (aRole !== bRole) return aRole - bRole;
+				return 0;
+			});
+			const candidates = prioritized.map(m => ({
 				provider: m.provider,
 				modelId: m.id,
 				tier: (/flash|mini|haiku|small|lite/i.test(m.id) ? "fast" : "pro") as "fast" | "pro",
@@ -9644,7 +9666,7 @@ export class AgentSession {
 			this.#noteRetryFallbackCooldown(currentSelector, parsedRetryAfterMs, errorMessage);
 			switchedModel = await this.#tryRetryModelFallback(currentSelector);
 			if (!switchedModel && this.model) {
-				switchedModel = await this.#tryCrossProviderFallback(parsedRetryAfterMs);
+				switchedModel = await this.#tryCrossProviderFallback(parsedRetryAfterMs, errorMessage);
 			}
 			if (switchedModel) {
 				delayMs = 0;
