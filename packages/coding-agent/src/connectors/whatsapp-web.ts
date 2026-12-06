@@ -15,6 +15,23 @@ import type { WhatsAppCachedMessage } from "./whatsapp";
 
 export const WHATSAPP_WEB_URL = "https://web.whatsapp.com/";
 
+const whatsappProfileLocks = new Map<string, Promise<void>>();
+
+async function withWhatsAppWebLock<T>(profileDir: string, fn: () => Promise<T>): Promise<T> {
+	const prev = whatsappProfileLocks.get(profileDir) ?? Promise.resolve();
+	let release!: () => void;
+	const next = new Promise<void>(resolve => {
+		release = resolve;
+	});
+	whatsappProfileLocks.set(profileDir, next);
+	await prev;
+	try {
+		return await fn();
+	} finally {
+		release();
+	}
+}
+
 export function getWhatsAppWebProfileDir(authDir: string): string {
 	return path.join(path.dirname(authDir), "whatsapp-web-profile");
 }
@@ -35,7 +52,7 @@ export function parseWhatsAppWebPrePlainText(raw: string): { sender: string; tim
 	return { timeLabel: "", sender: "" };
 }
 
-function clearStaleWhatsAppLock(profileDir: string): void {
+function clearStaleWhatsAppLock(profileDir: string): number | null {
 	const lockPath = path.join(profileDir, "SingletonLock");
 	try {
 		const target = fs.readlinkSync(lockPath);
@@ -43,18 +60,31 @@ function clearStaleWhatsAppLock(profileDir: string): void {
 		if (Number.isInteger(pid) && pid > 0) {
 			try {
 				process.kill(pid, 0);
+				return pid;
 			} catch {
 				fs.rmSync(lockPath, { force: true });
+				return null;
 			}
 		}
 	} catch {
 		// No SingletonLock
 	}
+	return null;
 }
 
 async function launchWhatsAppChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
-	clearStaleWhatsAppLock(options.profileDir);
+	const lockDeadline = Date.now() + 3_000;
+	let activePid = clearStaleWhatsAppLock(options.profileDir);
+	while (activePid !== null && Date.now() < lockDeadline) {
+		await new Promise(r => setTimeout(r, 200));
+		activePid = clearStaleWhatsAppLock(options.profileDir);
+	}
+	if (activePid !== null) {
+		throw new Error(
+			`WhatsApp Web browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}). Wait for the other WhatsApp operation to finish.`,
+		);
+	}
 	const puppeteer = await loadPuppeteer();
 	const executablePath = await ensureChromiumExecutable();
 	return puppeteer.launch({
@@ -132,81 +162,84 @@ export async function listWhatsAppWebChats(options: {
 		return [];
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 25, 1), 100);
-	const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
-	try {
-		const pages = await browser.pages();
-		const page = pages[0] ?? (await browser.newPage());
-		await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+	return withWhatsAppWebLock(options.profileDir, async () => {
+		const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
+		try {
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 
-		const deadline = Date.now() + 35_000;
-		let ready = false;
-		while (Date.now() < deadline) {
-			if (await isWhatsAppWebChatListReady(page)) {
-				ready = true;
-				break;
-			}
-			const hasQr = await page
-				.evaluate(() => Boolean(document.querySelector('canvas[aria-label*="Scan"]')))
-				.catch(() => false);
-			if (hasQr) {
-				throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
-			}
-			await new Promise(r => setTimeout(r, 600));
-		}
-		if (!ready) {
-			throw new Error("Timed out loading WhatsApp Web chat list.");
-		}
-		await new Promise(r => setTimeout(r, 1_000));
-
-		const q = options.query?.trim();
-		if (q) {
-			const searchBox =
-				(await page.$('input[data-tab="3"]')) ??
-				(await page.$('input[aria-label*="Search"]')) ??
-				(await page.$('div[contenteditable="true"][data-tab="3"]')) ??
-				(await page.$('div[aria-label="Search input textbox"]')) ??
-				(await page.$('#side [role="textbox"]'));
-			if (searchBox) {
-				await searchBox.click();
-				await page.keyboard.down("Control");
-				await page.keyboard.press("a");
-				await page.keyboard.up("Control");
-				await page.keyboard.press("Backspace");
-				await searchBox.type(q, { delay: 20 });
-				await new Promise(r => setTimeout(r, 2_000));
-			}
-		}
-
-		const names = await page.evaluate(
-			(args: { query: string; limit: number }) => {
-				const lower = args.query.toLowerCase();
-				const els = Array.from(
-					document.querySelectorAll(
-						'#pane-side span[title], #pane-side [role="gridcell"] span, #pane-side [role="row"] span, #pane-side [role="listitem"] span',
-					),
-				).filter(el => el.getBoundingClientRect().width > 0);
-				const seen = new Set<string>();
-				const out: string[] = [];
-				const skipRe = /^(chats|messages|contacts|groups|unread|favorites|archived|\d{1,2}:\d{2}\s*(am|pm)?|yesterday|today)$|\bis also in this group$/i;
-				for (const el of els) {
-					const label = (el.getAttribute("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim();
-					if (!label || label.length > 80 || skipRe.test(label)) continue;
-					if (lower && !label.toLowerCase().includes(lower)) continue;
-					const key = label.toLowerCase();
-					if (seen.has(key)) continue;
-					seen.add(key);
-					out.push(label);
-					if (out.length >= args.limit) break;
+			const deadline = Date.now() + 35_000;
+			let ready = false;
+			while (Date.now() < deadline) {
+				if (await isWhatsAppWebChatListReady(page)) {
+					ready = true;
+					break;
 				}
-				return out;
-			},
-			{ query: q ?? "", limit: maxCount },
-		);
+				const hasQr = await page
+					.evaluate(() => Boolean(document.querySelector('canvas[aria-label*="Scan"]')))
+					.catch(() => false);
+				if (hasQr) {
+					throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
+				}
+				await new Promise(r => setTimeout(r, 600));
+			}
+			if (!ready) {
+				throw new Error("Timed out loading WhatsApp Web chat list.");
+			}
+			await new Promise(r => setTimeout(r, 1_000));
 
-		return names.map(name => ({ jid: name, name, isGroup: false }));
-	} finally {
-		await browser.close().catch(() => {});
-	}
+			const q = options.query?.trim();
+			if (q) {
+				const searchBox =
+					(await page.$('input[data-tab="3"]')) ??
+					(await page.$('input[aria-label*="Search"]')) ??
+					(await page.$('div[contenteditable="true"][data-tab="3"]')) ??
+					(await page.$('div[aria-label="Search input textbox"]')) ??
+					(await page.$('#side [role="textbox"]'));
+				if (searchBox) {
+					await searchBox.click();
+					await page.keyboard.down("Control");
+					await page.keyboard.press("a");
+					await page.keyboard.up("Control");
+					await page.keyboard.press("Backspace");
+					await searchBox.type(q, { delay: 20 });
+					await new Promise(r => setTimeout(r, 2_000));
+				}
+			}
+
+			const names = await page.evaluate(
+				(args: { query: string; limit: number }) => {
+					const lower = args.query.toLowerCase();
+					const els = Array.from(
+						document.querySelectorAll(
+							'#pane-side span[title], #pane-side [role="gridcell"] span, #pane-side [role="row"] span, #pane-side [role="listitem"] span',
+						),
+					).filter(el => el.getBoundingClientRect().width > 0);
+					const seen = new Set<string>();
+					const out: string[] = [];
+					const skipRe =
+						/^(chats|messages|contacts|groups|unread|favorites|archived|\d{1,2}:\d{2}\s*(am|pm)?|yesterday|today)$|\bis also in this group$/i;
+					for (const el of els) {
+						const label = (el.getAttribute("title") ?? el.textContent ?? "").replace(/\s+/g, " ").trim();
+						if (!label || label.length > 80 || skipRe.test(label)) continue;
+						if (lower && !label.toLowerCase().includes(lower)) continue;
+						const key = label.toLowerCase();
+						if (seen.has(key)) continue;
+						seen.add(key);
+						out.push(label);
+						if (out.length >= args.limit) break;
+					}
+					return out;
+				},
+				{ query: q ?? "", limit: maxCount },
+			);
+
+			return names.map(name => ({ jid: name, name, isGroup: false }));
+		} finally {
+			await browser.close().catch(() => {});
+		}
+	});
 }
 
 /**
@@ -225,6 +258,7 @@ export async function readWhatsAppWebMessages(options: {
 		);
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
+	return withWhatsAppWebLock(options.profileDir, async () => {
 	const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
 	try {
 		const pages = await browser.pages();
@@ -430,4 +464,5 @@ export async function readWhatsAppWebMessages(options: {
 	} finally {
 		await browser.close().catch(() => {});
 	}
+	});
 }
