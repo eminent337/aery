@@ -209,6 +209,18 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (!resolved) {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found. Run list_chats first.`);
 			}
+			if (context?.hasUI && context.ui) {
+				const ALLOW_ALWAYS = `✓ Always allow "${resolved.chatName}"`;
+				const DENY = "✖ Deny";
+				const choice = await context.ui.select(
+					`Enable permanent read access for WhatsApp chat "${resolved.chatName}"?`,
+					[ALLOW_ALWAYS, DENY],
+					{ signal },
+				);
+				if (choice !== ALLOW_ALWAYS) {
+					throw new ToolError(`User denied enabling read access for WhatsApp chat "${resolved.chatName}".`);
+				}
+			}
 			const allowed = allowReadableWhatsAppChat(this.#authDir, resolved.jid);
 			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
 				.text(

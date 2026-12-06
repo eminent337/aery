@@ -21,13 +21,37 @@ describe("WhatsAppTool & Web connector", () => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("allows and revokes WhatsApp Web contact names even when absent from Baileys cache", async () => {
+	it("gates allow_read behind 1-click TUI approval popup so the agent cannot self-approve chats", async () => {
 		fs.mkdirSync(authDir, { recursive: true });
 		fs.mkdirSync(webProfileDir, { recursive: true });
 		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
 
 		const tool = new WhatsAppTool(undefined, authDir);
-		const allowRes = await tool.execute("w1", { action: "allow_read", chat: "Dad❤" });
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Deny";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("w0", { action: "allow_read", chat: "Dad❤" }, undefined, undefined, denyContext)).rejects.toThrow(
+			'User denied enabling read access for WhatsApp chat "Dad❤".',
+		);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain('Enable permanent read access for WhatsApp chat "Dad❤"?');
+		expect(loadReadableWhatsAppChats(authDir)).not.toContain("Dad❤");
+
+		const approveContext = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => options[0],
+			},
+		} as any;
+		const allowRes = await tool.execute("w1", { action: "allow_read", chat: "Dad❤" }, undefined, undefined, approveContext);
 		expect((allowRes.details as { jid: string }).jid).toBe("Dad❤");
 		expect(loadReadableWhatsAppChats(authDir)).toContain("Dad❤");
 
