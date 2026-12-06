@@ -137,6 +137,7 @@ async function launchLinkedInChromium(options: { profileDir: string; headless: b
 		executablePath,
 		headless: options.headless,
 		userDataDir: options.profileDir,
+		protocolTimeout: 60_000,
 		ignoreDefaultArgs: ["--enable-automation"],
 		defaultViewport: options.headless ? { width: 1280, height: 860 } : null,
 		args: [
@@ -266,16 +267,30 @@ async function withLinkedInPage<T>(profileDir: string, fn: (page: Page) => Promi
 				ProjectorBridge.getInstance().unregisterPage("linkedin");
 			});
 		}
-		const result = await fn(sess.page);
 		const currentSess = sess;
-		currentSess.idleTimer = setTimeout(() => {
-			if (warmLinkedInSessions.get(profileDir) === currentSess) {
-				warmLinkedInSessions.delete(profileDir);
-				void currentSess.browser.close().catch(() => {});
+		try {
+			return await fn(currentSess.page);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (/ProtocolError|timed out|Target closed|Session closed|Execution context was destroyed/i.test(msg)) {
+				if (warmLinkedInSessions.get(profileDir) === currentSess) {
+					warmLinkedInSessions.delete(profileDir);
+					await currentSess.browser.close().catch(() => {});
+				}
 			}
-		}, LINKEDIN_WARM_IDLE_MS);
-		currentSess.idleTimer.unref?.();
-		return result;
+			throw err;
+		} finally {
+			if (warmLinkedInSessions.get(profileDir) === currentSess) {
+				if (currentSess.idleTimer) clearTimeout(currentSess.idleTimer);
+				currentSess.idleTimer = setTimeout(() => {
+					if (warmLinkedInSessions.get(profileDir) === currentSess) {
+						warmLinkedInSessions.delete(profileDir);
+						void currentSess.browser.close().catch(() => {});
+					}
+				}, LINKEDIN_WARM_IDLE_MS);
+				currentSess.idleTimer.unref?.();
+			}
+		}
 	} finally {
 		releaseLock();
 	}
@@ -823,15 +838,21 @@ async function setExperienceDates(
 	// If an end date is requested, uncheck "I currently work here" first so End Month/Year mount.
 	if (cfg.endYear || cfg.endMonth) {
 		const unchecked = await page.evaluate(() => {
-			const direct = document.querySelector(
-				'input[type="checkbox"][id*="current" i], input[type="checkbox"][name*="current" i]',
+			const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]')).filter(
+				(el): el is HTMLInputElement => el instanceof HTMLInputElement,
 			);
-			let cb: HTMLInputElement | null = direct instanceof HTMLInputElement ? direct : null;
+			let cb: HTMLInputElement | null =
+				checkboxes.find(el => {
+					const aria = (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim();
+					return /currently\s+work(ing)?/i.test(aria);
+				}) ??
+				checkboxes.find(el => /current/i.test(el.id) || /current/i.test(el.name)) ??
+				null;
 			if (!cb) {
 				const labels = Array.from(document.querySelectorAll("label"));
 				for (const lbl of labels) {
 					const txt = (lbl.textContent ?? "").replace(/\s+/g, " ").trim();
-					if (/currently\s+work(ing)?\s+here/i.test(txt)) {
+					if (/currently\s+work(ing)?/i.test(txt)) {
 						const byFor = lbl.htmlFor ? document.getElementById(lbl.htmlFor) : null;
 						const candidate =
 							byFor ??
@@ -852,7 +873,7 @@ async function setExperienceDates(
 			return false;
 		});
 		if (unchecked) {
-			await new Promise(r => setTimeout(r, 500));
+			await new Promise(r => setTimeout(r, 600));
 		}
 	}
 
@@ -1067,6 +1088,25 @@ async function setExperienceDates(
 	}
 }
 
+async function waitForExperienceModalClose(page: Page, timeoutMs = 12_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const closed = await page
+			.evaluate(() => {
+				if (!/\/edit\/forms\//i.test(location.pathname)) return true;
+				const btns = Array.from(document.querySelectorAll("button"));
+				const hasSave = btns.some(b => /^save$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
+				return !hasSave;
+			})
+			.catch(() => true);
+		if (closed) {
+			await new Promise(r => setTimeout(r, 800));
+			return;
+		}
+		await new Promise(r => setTimeout(r, 250));
+	}
+}
+
 export async function addLinkedInExperience(options: {
 	profileDir: string;
 	title: string;
@@ -1145,7 +1185,7 @@ export async function addLinkedInExperience(options: {
 		if (!saved) {
 			throw new Error("Could not find 'Save' button on LinkedIn Add Experience form.");
 		}
-		await new Promise(r => setTimeout(r, 2_000));
+		await waitForExperienceModalClose(page);
 		return { added: true, title: options.title.trim(), company: options.company.trim() };
 	});
 }
@@ -1161,7 +1201,12 @@ export async function listLinkedInExperience(options: {
 }): Promise<LinkedInExperienceSummary[]> {
 	return withLinkedInPage(options.profileDir, async page => {
 		const base = await resolveLinkedInProfileBase(page, options.profileDir);
-		await page.goto(`${base}details/experience/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const targetUrl = `${base}details/experience/`;
+		if (page.url().split("?")[0].replace(/\/?$/, "/") === targetUrl) {
+			await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 });
+		} else {
+			await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
 		await page.waitForSelector('main a[href*="/edit/forms/"]', { timeout: 15_000 }).catch(() => {});
 		await new Promise(r => setTimeout(r, 800));
 		await assertLinkedInReady(page);
@@ -1275,9 +1320,53 @@ export async function editLinkedInExperience(options: {
 		await new Promise(r => setTimeout(r, 300));
 		const saved = await clickModalSaveButton(page);
 		if (!saved) throw new Error(`Could not find 'Save' button on ${editUrl}.`);
-		await new Promise(r => setTimeout(r, 1_800));
+		await waitForExperienceModalClose(page);
 		return { updated: true, editUrl };
 	});
+}
+
+async function clickDeleteConfirmButton(page: Page, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const done = await page
+			.evaluate(() => {
+				if (!/\/edit\/forms\//i.test(location.pathname)) return true;
+				const isVisible = (el: Element): el is HTMLElement =>
+					el instanceof HTMLElement && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+				const alertBtns = Array.from(document.querySelectorAll('[role="alertdialog"] button')).filter(isVisible);
+				const alertConfirm = alertBtns.find(b => /^delete$/i.test((b.textContent ?? "").trim()));
+				if (alertConfirm) {
+					alertConfirm.scrollIntoView({ block: "center" });
+					alertConfirm.click();
+					return true;
+				}
+				const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(isVisible);
+				if (dialogs.length >= 2) {
+					const topDialog = dialogs[dialogs.length - 1];
+					const topConfirm = Array.from(topDialog.querySelectorAll("button"))
+						.filter(isVisible)
+						.find(b => /^delete$/i.test((b.textContent ?? "").trim()));
+					if (topConfirm) {
+						topConfirm.scrollIntoView({ block: "center" });
+						topConfirm.click();
+						return true;
+					}
+				}
+				const allDelBtns = Array.from(document.querySelectorAll("button"))
+					.filter(isVisible)
+					.filter(b => /^(delete experience|delete skill|delete)$/i.test((b.textContent ?? "").trim()));
+				if (allDelBtns.length >= 2) {
+					const confirmBtn = allDelBtns[allDelBtns.length - 1];
+					confirmBtn.scrollIntoView({ block: "center" });
+					confirmBtn.click();
+					return true;
+				}
+				return false;
+			})
+			.catch(() => true);
+		if (done) return;
+		await new Promise(r => setTimeout(r, 200));
+	}
 }
 
 export async function deleteLinkedInExperience(options: {
@@ -1309,13 +1398,8 @@ export async function deleteLinkedInExperience(options: {
 		if (!clickedDelete) {
 			throw new Error(`Could not find 'Delete experience' button on ${editUrl}.`);
 		}
-		await new Promise(r => setTimeout(r, 700));
-		await page.evaluate(() => {
-			const btns = Array.from(document.querySelectorAll('div[role="dialog"] button, button'));
-			const confirmBtn = btns.find(b => /^delete$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
-			if (confirmBtn instanceof HTMLElement) confirmBtn.click();
-		});
-		await new Promise(r => setTimeout(r, 1_800));
+		await clickDeleteConfirmButton(page);
+		await waitForExperienceModalClose(page);
 		return { deleted: true, editUrl };
 	});
 }
@@ -1331,7 +1415,12 @@ export async function listLinkedInSkills(options: {
 }): Promise<LinkedInSkillSummary[]> {
 	return withLinkedInPage(options.profileDir, async page => {
 		const base = await resolveLinkedInProfileBase(page, options.profileDir);
-		await page.goto(`${base}details/skills/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const targetUrl = `${base}details/skills/`;
+		if (page.url().split("?")[0].replace(/\/?$/, "/") === targetUrl) {
+			await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 });
+		} else {
+			await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
 		await page.waitForSelector('main a[href*="/details/skills/edit/forms/"]', { timeout: 15_000 }).catch(() => {});
 		await new Promise(r => setTimeout(r, 800));
 		await assertLinkedInReady(page);
@@ -1383,13 +1472,8 @@ export async function deleteLinkedInSkill(options: {
 		if (!clickedDelete) {
 			throw new Error(`Could not find 'Delete skill' button on ${editUrl}.`);
 		}
-		await new Promise(r => setTimeout(r, 700));
-		await page.evaluate(() => {
-			const btns = Array.from(document.querySelectorAll('div[role="dialog"] button, button'));
-			const confirmBtn = btns.find(b => /^delete$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
-			if (confirmBtn instanceof HTMLElement) confirmBtn.click();
-		});
-		await new Promise(r => setTimeout(r, 1_800));
+		await clickDeleteConfirmButton(page);
+		await waitForExperienceModalClose(page);
 		return { deleted: true, editUrl };
 	});
 }
