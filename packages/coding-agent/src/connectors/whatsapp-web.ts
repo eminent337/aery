@@ -115,6 +115,43 @@ async function isWhatsAppWebChatListReady(page: Page): Promise<boolean> {
 }
 
 /**
+ * After `#pane-side` mounts from IndexedDB cache, WhatsApp Web still needs
+ * several seconds to finish its WebSocket catch-up sync (rows show "Loading…").
+ * Wait until "Loading…" previews clear or stabilize (up to `timeoutMs`).
+ */
+async function waitForWhatsAppWebSync(page: Page, timeoutMs = 20_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let initialLoading: number | null = null;
+	let prevLoading = -1;
+	let stableDrops = 0;
+	while (Date.now() < deadline) {
+		const loadingCount = await page
+			.evaluate(() => {
+				const rows = Array.from(
+					document.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]'),
+				).slice(0, 6);
+				return rows.filter(r => /Loading/i.test((r as HTMLElement).innerText)).length;
+			})
+			.catch(() => 0);
+		if (initialLoading === null) initialLoading = loadingCount;
+		if (loadingCount === 0) {
+			await new Promise(r => setTimeout(r, 1_200));
+			return;
+		}
+		if (loadingCount < initialLoading) {
+			if (loadingCount === prevLoading) {
+				stableDrops++;
+				if (stableDrops >= 2) return;
+			} else {
+				stableDrops = 0;
+			}
+		}
+		prevLoading = loadingCount;
+		await new Promise(r => setTimeout(r, 1_000));
+	}
+}
+
+/**
  * Open a visible Chromium window to `https://web.whatsapp.com` so the user can
  * scan the QR code once. Saves `.linked` marker when the chat list loads.
  */
@@ -187,7 +224,7 @@ export async function listWhatsAppWebChats(options: {
 			if (!ready) {
 				throw new Error("Timed out loading WhatsApp Web chat list.");
 			}
-			await new Promise(r => setTimeout(r, 1_000));
+			await waitForWhatsAppWebSync(page);
 
 			const q = options.query?.trim();
 			if (q) {
@@ -284,7 +321,7 @@ export async function readWhatsAppWebMessages(options: {
 		if (!ready) {
 			throw new Error("Timed out loading WhatsApp Web chat list.");
 		}
-		await new Promise(r => setTimeout(r, 1_000));
+		await waitForWhatsAppWebSync(page);
 
 		// Focus search box and type the requested chat/group name
 		const searchBox =
