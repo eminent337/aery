@@ -1232,7 +1232,7 @@ export async function listWhatsAppChats(options: {
 			const adapter = new BaileysWhatsAppAdapter({ authDir: options.authDir, moduleLoader: options.moduleLoader });
 			try {
 				await new Promise<void>((resolve, reject) => {
-					const timer = setTimeout(() => reject(new Error("Timed out syncing WhatsApp chats.")), 15_000);
+					const timer = setTimeout(() => reject(new Error("Timed out syncing WhatsApp chats.")), 25_000);
 					void adapter
 						.connect({
 							onQr: () => {
@@ -1256,6 +1256,8 @@ export async function listWhatsAppChats(options: {
 				// Wait briefly for initial history/contacts sync frames
 				await new Promise(r => setTimeout(r, 3_000));
 				chats = loadWhatsAppChatCache(options.authDir);
+			} catch (err) {
+				if (chats.length === 0) throw err;
 			} finally {
 				await adapter.disconnect().catch(() => {});
 			}

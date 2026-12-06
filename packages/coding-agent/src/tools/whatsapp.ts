@@ -35,6 +35,7 @@ import {
 import {
 	getWhatsAppWebProfileDir,
 	isWhatsAppWebLinked,
+	listWhatsAppWebChats,
 	readWhatsAppWebMessages,
 	runWhatsAppWebLogin,
 } from "../connectors/whatsapp-web";
@@ -155,18 +156,38 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 		}
 
 		if (params.action === "list_chats") {
-			const chats = await listWhatsAppChats({
-				authDir: this.#authDir,
-				query: params.query,
-				limit: params.limit,
-				refresh: params.refresh,
-			});
+			let chats: Array<{ jid: string; name: string; isGroup: boolean; unreadCount?: number }> = [];
+			try {
+				chats = await listWhatsAppChats({
+					authDir: this.#authDir,
+					query: params.query,
+					limit: params.limit,
+					refresh: params.refresh,
+				});
+			} catch (err) {
+				if (!webLinked) throw err;
+			}
+			if (webLinked && (chats.length === 0 || params.refresh)) {
+				const webChats = await listWhatsAppWebChats({
+					profileDir: webProfileDir,
+					query: params.query,
+					limit: params.limit,
+				}).catch(() => []);
+				const existingNames = new Set(chats.map(c => c.name.toLowerCase()));
+				for (const wc of webChats) {
+					if (!existingNames.has(wc.name.toLowerCase())) {
+						existingNames.add(wc.name.toLowerCase());
+						chats.push(wc);
+					}
+				}
+			}
 			if (chats.length === 0) {
 				return toolResult<Record<string, unknown>>({ count: 0 })
 					.text("No WhatsApp chats found matching that query.")
 					.done();
 			}
 			const formatted = chats
+				.slice(0, Math.min(Math.max(params.limit ?? 25, 1), 100))
 				.map(
 					c =>
 						`- ${c.name} [${c.jid}]${c.isGroup ? " (group)" : ""}${c.unreadCount ? ` (${c.unreadCount} unread)` : ""}`,
@@ -182,7 +203,9 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (!targetChat) {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'allow_read'.");
 			}
-			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const resolved =
+				resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
+				(webLinked ? { jid: targetChat, chatName: targetChat } : null);
 			if (!resolved) {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found. Run list_chats first.`);
 			}
@@ -199,7 +222,9 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (!targetChat) {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'revoke_read'.");
 			}
-			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const resolved =
+				resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
+				(webLinked ? { jid: targetChat, chatName: targetChat } : null);
 			if (!resolved) {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found.`);
 			}
