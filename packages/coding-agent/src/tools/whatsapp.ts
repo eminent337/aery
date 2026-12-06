@@ -84,8 +84,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly loadMode = "essential";
 	readonly summary = "Check WhatsApp status, list chats/groups, read approved chats, and send messages or files";
 	readonly description =
-		"Interact with the user's linked WhatsApp account (status, list_chats, read_messages, allow_read, revoke_read, send_self, send, send_file). " +
-		"Privacy: Aery never caches messages from chats unless the user explicitly approves them with allow_read (and revoke_read purges them). External sends require TrustGate confirmation.";
+		"Interact with the user's linked WhatsApp account (status, list_chats, read_messages, allow_read, revoke_read, send_self, send, send_file, edit_message, delete_message). " +
+		"To read a chat, call action='read_messages' directly - it automatically shows the user a 1-click Allow / Allow for this session popup and returns the messages in one step (do NOT call allow_read beforehand). External sends require TrustGate confirmation.";
 	readonly parameters = whatsappSchema;
 	readonly strict = true;
 
@@ -227,7 +227,9 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 						chatName: resolved.chatName,
 						scope: "session",
 					})
-						.text(`Read access enabled for ${resolved.chatName} (${resolved.jid}) for this session only.`)
+						.text(
+							`Read access enabled for ${resolved.chatName} (${resolved.jid}) for this session only. Next, call whatsapp(action="read_messages", chat="${resolved.chatName}") to read the messages.`,
+						)
 						.done();
 				}
 				if (choice !== ALLOW_ALWAYS) {
