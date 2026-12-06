@@ -14,16 +14,42 @@ import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 
-const warmLinkedInSessions = new Map<string, { browser: Browser; page: Page }>();
+const warmLinkedInSessions = new Map<
+	string,
+	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout> }
+>();
 const linkedinProfileLocks = new Map<string, Promise<void>>();
 const cachedLinkedInProfileBase = new Map<string, string>();
+const LINKEDIN_WARM_IDLE_MS = 120_000;
 let linkedinCleanupRegistered = false;
 
 export async function closeAllWarmLinkedIn(): Promise<void> {
 	for (const [key, sess] of warmLinkedInSessions) {
+		if (sess.idleTimer) clearTimeout(sess.idleTimer);
 		warmLinkedInSessions.delete(key);
 		await sess.browser.close().catch(() => {});
 	}
+}
+
+export function clearStaleLinkedInLock(profileDir: string): number | null {
+	const lockPath = path.join(profileDir, "SingletonLock");
+	try {
+		const target = fs.readlinkSync(lockPath);
+		const pidStr = target.split("-").pop();
+		const pid = pidStr ? Number(pidStr) : NaN;
+		if (Number.isInteger(pid) && pid > 0) {
+			try {
+				process.kill(pid, 0);
+				return pid;
+			} catch {
+				fs.rmSync(lockPath, { force: true });
+				return null;
+			}
+		}
+	} catch {
+		// No SingletonLock
+	}
+	return null;
 }
 
 function ensureLinkedInCleanupHook(): void {
@@ -83,6 +109,7 @@ export function clearLinkedInAuth(profileDir: string): boolean {
 	cachedLinkedInProfileBase.delete(profileDir);
 	const warm = warmLinkedInSessions.get(profileDir);
 	if (warm) {
+		if (warm.idleTimer) clearTimeout(warm.idleTimer);
 		warmLinkedInSessions.delete(profileDir);
 		void warm.browser.close().catch(() => {});
 	}
@@ -93,6 +120,17 @@ export function clearLinkedInAuth(profileDir: string): boolean {
 
 async function launchLinkedInChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+	const lockDeadline = Date.now() + 1_500;
+	let activePid = clearStaleLinkedInLock(options.profileDir);
+	while (activePid !== null && Date.now() < lockDeadline) {
+		await new Promise(r => setTimeout(r, 150));
+		activePid = clearStaleLinkedInLock(options.profileDir);
+	}
+	if (activePid !== null) {
+		throw new Error(
+			`LinkedIn browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}). Close the other Aery session or wait for it to finish.`,
+		);
+	}
 	const puppeteer = await loadPuppeteer();
 	const executablePath = await ensureChromiumExecutable();
 	return puppeteer.launch({
@@ -147,6 +185,7 @@ export async function runLinkedInLogin(options: {
 	const timeoutMs = options.timeoutMs ?? 240_000;
 	const warm = warmLinkedInSessions.get(options.profileDir);
 	if (warm) {
+		if (warm.idleTimer) clearTimeout(warm.idleTimer);
 		warmLinkedInSessions.delete(options.profileDir);
 		await warm.browser.close().catch(() => {});
 	}
@@ -204,6 +243,10 @@ async function withLinkedInPage<T>(profileDir: string, fn: (page: Page) => Promi
 
 	try {
 		let sess = warmLinkedInSessions.get(profileDir);
+		if (sess?.idleTimer) {
+			clearTimeout(sess.idleTimer);
+			sess.idleTimer = undefined;
+		}
 		if (!sess || !sess.browser.connected || sess.page.isClosed()) {
 			if (sess) {
 				warmLinkedInSessions.delete(profileDir);
@@ -217,12 +260,22 @@ async function withLinkedInPage<T>(profileDir: string, fn: (page: Page) => Promi
 			ProjectorBridge.getInstance().registerPage("linkedin", "LinkedIn", page);
 			browser.on("disconnected", () => {
 				if (warmLinkedInSessions.get(profileDir) === sess) {
+					if (sess?.idleTimer) clearTimeout(sess.idleTimer);
 					warmLinkedInSessions.delete(profileDir);
 				}
 				ProjectorBridge.getInstance().unregisterPage("linkedin");
 			});
 		}
-		return await fn(sess.page);
+		const result = await fn(sess.page);
+		const currentSess = sess;
+		currentSess.idleTimer = setTimeout(() => {
+			if (warmLinkedInSessions.get(profileDir) === currentSess) {
+				warmLinkedInSessions.delete(profileDir);
+				void currentSess.browser.close().catch(() => {});
+			}
+		}, LINKEDIN_WARM_IDLE_MS);
+		currentSess.idleTimer.unref?.();
+		return result;
 	} finally {
 		releaseLock();
 	}
@@ -720,6 +773,300 @@ export async function addLinkedInSkill(options: {
 	});
 }
 
+const LINKEDIN_MONTH_NAMES = [
+	"January",
+	"February",
+	"March",
+	"April",
+	"May",
+	"June",
+	"July",
+	"August",
+	"September",
+	"October",
+	"November",
+	"December",
+] as const;
+
+export function buildDateCandidateValues(kind: "month" | "year", value: number): string[] {
+	if (kind === "month") {
+		const monthName = LINKEDIN_MONTH_NAMES[value - 1];
+		if (!monthName) {
+			throw new Error(`Invalid LinkedIn month value: ${value}. Expected 1-12.`);
+		}
+		return [String(value), monthName, monthName.slice(0, 3)];
+	}
+	return [String(value)];
+}
+
+async function setExperienceDates(
+	page: Page,
+	cfg: { startMonth?: number; startYear?: number; endMonth?: number; endYear?: number },
+): Promise<void> {
+	if (!cfg.startMonth && !cfg.startYear && !cfg.endMonth && !cfg.endYear) return;
+
+	// Wait up to 15s for the experience modal's date controls to hydrate.
+	const hydrateDeadline = Date.now() + 15_000;
+	while (Date.now() < hydrateDeadline) {
+		const ready = await page.evaluate(() => {
+			if (document.querySelector("select")) return true;
+			const labels = Array.from(document.querySelectorAll("label, button, legend, span"));
+			return labels.some(el => {
+				const txt = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+				return /^(start month|start year|end month|end year)\*?$/i.test(txt) || /currently\s+work/i.test(txt);
+			});
+		});
+		if (ready) break;
+		await new Promise(r => setTimeout(r, 250));
+	}
+
+	// If an end date is requested, uncheck "I currently work here" first so End Month/Year mount.
+	if (cfg.endYear || cfg.endMonth) {
+		const unchecked = await page.evaluate(() => {
+			const direct = document.querySelector(
+				'input[type="checkbox"][id*="current" i], input[type="checkbox"][name*="current" i]',
+			);
+			let cb: HTMLInputElement | null = direct instanceof HTMLInputElement ? direct : null;
+			if (!cb) {
+				const labels = Array.from(document.querySelectorAll("label"));
+				for (const lbl of labels) {
+					const txt = (lbl.textContent ?? "").replace(/\s+/g, " ").trim();
+					if (/currently\s+work(ing)?\s+here/i.test(txt)) {
+						const byFor = lbl.htmlFor ? document.getElementById(lbl.htmlFor) : null;
+						const candidate =
+							byFor ??
+							lbl.querySelector('input[type="checkbox"]') ??
+							lbl.parentElement?.querySelector('input[type="checkbox"]');
+						if (candidate instanceof HTMLInputElement) {
+							cb = candidate;
+							break;
+						}
+					}
+				}
+			}
+			if (cb && cb.checked) {
+				cb.scrollIntoView({ block: "center" });
+				cb.click();
+				return true;
+			}
+			return false;
+		});
+		if (unchecked) {
+			await new Promise(r => setTimeout(r, 500));
+		}
+	}
+
+	type DateFieldSpec = {
+		fieldName: string;
+		kind: "month" | "year";
+		occurrence: 0 | 1;
+		selectors: string[];
+		labels: string[];
+		candidates: string[];
+	};
+
+	const specs: DateFieldSpec[] = [];
+	if (cfg.startMonth !== undefined) {
+		specs.push({
+			fieldName: "start_month",
+			kind: "month",
+			occurrence: 0,
+			selectors: ['select[id*="start" i][name*="month" i]', 'select[name*="startDate.month" i]'],
+			labels: ["start month"],
+			candidates: buildDateCandidateValues("month", cfg.startMonth),
+		});
+	}
+	if (cfg.startYear !== undefined) {
+		specs.push({
+			fieldName: "start_year",
+			kind: "year",
+			occurrence: 0,
+			selectors: ['select[id*="start" i][name*="year" i]', 'select[name*="startDate.year" i]'],
+			labels: ["start year"],
+			candidates: buildDateCandidateValues("year", cfg.startYear),
+		});
+	}
+	if (cfg.endMonth !== undefined) {
+		specs.push({
+			fieldName: "end_month",
+			kind: "month",
+			occurrence: 1,
+			selectors: ['select[id*="end" i][name*="month" i]', 'select[name*="endDate.month" i]'],
+			labels: ["end month"],
+			candidates: buildDateCandidateValues("month", cfg.endMonth),
+		});
+	}
+	if (cfg.endYear !== undefined) {
+		specs.push({
+			fieldName: "end_year",
+			kind: "year",
+			occurrence: 1,
+			selectors: ['select[id*="end" i][name*="year" i]', 'select[name*="endDate.year" i]'],
+			labels: ["end year"],
+			candidates: buildDateCandidateValues("year", cfg.endYear),
+		});
+	}
+
+	const failed: string[] = [];
+	for (const spec of specs) {
+		const outcome = await page.evaluate((s: DateFieldSpec): "applied" | "opened_combobox" | "not_found" => {
+			const norm = (str: string) => str.replace(/[*:\s]+/g, " ").trim().toLowerCase();
+			const isVisible = (el: Element | null): el is HTMLElement => {
+				if (!(el instanceof HTMLElement)) return false;
+				const r = el.getBoundingClientRect();
+				return r.width > 0 && r.height > 0;
+			};
+			const lowerCandidates = s.candidates.map(c => norm(c));
+
+			const applyNativeSelect = (sel: HTMLSelectElement): boolean => {
+				const opts = Array.from(sel.options);
+				const match = opts.find(opt => {
+					const val = norm(opt.value);
+					const txt = norm(opt.textContent ?? "");
+					return lowerCandidates.includes(val) || lowerCandidates.includes(txt);
+				});
+				if (!match) return false;
+				sel.scrollIntoView({ block: "center" });
+				const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+				if (setter) {
+					setter.call(sel, match.value);
+				} else {
+					sel.value = match.value;
+				}
+				sel.dispatchEvent(new Event("input", { bubbles: true }));
+				sel.dispatchEvent(new Event("change", { bubbles: true }));
+				return sel.value === match.value;
+			};
+
+			const openCombobox = (el: HTMLElement): "opened_combobox" => {
+				el.scrollIntoView({ block: "center" });
+				el.click();
+				return "opened_combobox";
+			};
+
+			// 1. Direct CSS selectors
+			for (const css of s.selectors) {
+				const el = document.querySelector(css);
+				if (el instanceof HTMLSelectElement && isVisible(el)) {
+					if (applyNativeSelect(el)) return "applied";
+				}
+			}
+
+			// 2. aria-label on select or combobox button
+			const ariaControls = Array.from(
+				document.querySelectorAll('select, button[role="combobox"], [role="combobox"], button[aria-haspopup="listbox"]'),
+			).filter(isVisible);
+			for (const ctrl of ariaControls) {
+				const aria = norm(ctrl.getAttribute("aria-label") ?? "");
+				if (aria && s.labels.some(l => aria === l || aria.includes(l))) {
+					if (ctrl instanceof HTMLSelectElement) {
+						if (applyNativeSelect(ctrl)) return "applied";
+					} else {
+						return openCombobox(ctrl);
+					}
+				}
+			}
+
+			// 3. Label text lookup (handles randomized React IDs like _r_5_)
+			const labelEls = Array.from(document.querySelectorAll("label, legend, span, p, div"));
+			for (const lbl of labelEls) {
+				if (!isVisible(lbl)) continue;
+				const txt = norm(lbl.textContent ?? "");
+				if (!txt || txt.length > 40) continue;
+				if (!s.labels.some(l => txt === l)) continue;
+
+				if (lbl instanceof HTMLLabelElement && lbl.htmlFor) {
+					const target = document.getElementById(lbl.htmlFor);
+					if (target instanceof HTMLSelectElement && isVisible(target)) {
+						if (applyNativeSelect(target)) return "applied";
+					} else if (target && isVisible(target)) {
+						return openCombobox(target);
+					}
+				}
+
+				let parent: HTMLElement | null = lbl.parentElement;
+				for (let depth = 0; depth < 3 && parent; depth++) {
+					const controls = Array.from(
+						parent.querySelectorAll('select, button[role="combobox"], [role="combobox"], button[aria-haspopup="listbox"]'),
+					).filter(isVisible);
+					if (controls.length === 1) {
+						const ctrl = controls[0];
+						if (ctrl instanceof HTMLSelectElement) {
+							if (applyNativeSelect(ctrl)) return "applied";
+						} else {
+							return openCombobox(ctrl);
+						}
+					}
+					parent = parent.parentElement;
+				}
+
+				const following = ariaControls.find(
+					ctrl => Boolean(lbl.compareDocumentPosition(ctrl) & Node.DOCUMENT_POSITION_FOLLOWING),
+				);
+				if (following) {
+					if (following instanceof HTMLSelectElement) {
+						if (applyNativeSelect(following)) return "applied";
+					} else {
+						return openCombobox(following);
+					}
+				}
+			}
+
+			// 4. Option-signature fallback on visible <select> elements
+			const visibleSelects = Array.from(document.querySelectorAll("select")).filter(
+				(el): el is HTMLSelectElement => el instanceof HTMLSelectElement && isVisible(el),
+			);
+			const matchingSelects = visibleSelects.filter(sel => {
+				const texts = Array.from(sel.options).map(o => norm(o.textContent ?? ""));
+				if (s.kind === "month") {
+					return texts.includes("january") && texts.includes("december");
+				}
+				const yearCount = texts.filter(t => /^(19|20)\d{2}$/.test(t)).length;
+				return yearCount >= 5;
+			});
+			const indexed = matchingSelects[s.occurrence];
+			if (indexed && applyNativeSelect(indexed)) {
+				return "applied";
+			}
+
+			return "not_found";
+		}, spec);
+
+		if (outcome === "applied") {
+			await new Promise(r => setTimeout(r, 150));
+			continue;
+		}
+		if (outcome === "opened_combobox") {
+			await new Promise(r => setTimeout(r, 350));
+			const selected = await page.evaluate((candidates: string[]) => {
+				const norm = (str: string) => str.replace(/[*:\s]+/g, " ").trim().toLowerCase();
+				const lowerCandidates = candidates.map(c => norm(c));
+				const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] li'));
+				const match = opts.find(el => {
+					if (!(el instanceof HTMLElement)) return false;
+					const r = el.getBoundingClientRect();
+					if (r.width <= 0 || r.height <= 0) return false;
+					const txt = norm(el.textContent ?? "");
+					return lowerCandidates.includes(txt);
+				});
+				if (match instanceof HTMLElement) {
+					match.scrollIntoView({ block: "center" });
+					match.click();
+					return true;
+				}
+				return false;
+			}, spec.candidates);
+			await new Promise(r => setTimeout(r, 250));
+			if (selected) continue;
+		}
+		failed.push(spec.fieldName);
+	}
+
+	if (failed.length > 0) {
+		throw new Error(`Could not set LinkedIn experience date field(s): ${failed.join(", ")}.`);
+	}
+}
+
 export async function addLinkedInExperience(options: {
 	profileDir: string;
 	title: string;
@@ -765,37 +1112,12 @@ export async function addLinkedInExperience(options: {
 			await fillModalField(page, ['input[id*="location" i]', 'input[name*="location" i]'], options.location.trim(), ["Location"]);
 		}
 
-		await page.evaluate(
-			(cfg: { startMonth: number; startYear: number; endMonth?: number; endYear?: number }) => {
-				const setSelect = (sels: string[], val: string) => {
-					for (const sel of sels) {
-						const el = document.querySelector(sel);
-						if (el instanceof HTMLSelectElement) {
-							el.value = val;
-							el.dispatchEvent(new Event("change", { bubbles: true }));
-							return true;
-						}
-					}
-					return false;
-				};
-				setSelect(['select[id*="start" i][name*="month" i]', 'select[name*="startDate.month" i]'], String(cfg.startMonth));
-				setSelect(['select[id*="start" i][name*="year" i]', 'select[name*="startDate.year" i]'], String(cfg.startYear));
-				if (cfg.endYear) {
-					const cb = document.querySelector('input[type="checkbox"][id*="current" i], input[type="checkbox"][name*="current" i]');
-					if (cb instanceof HTMLInputElement && cb.checked) cb.click();
-					if (cfg.endMonth) {
-						setSelect(['select[id*="end" i][name*="month" i]', 'select[name*="endDate.month" i]'], String(cfg.endMonth));
-					}
-					setSelect(['select[id*="end" i][name*="year" i]', 'select[name*="endDate.year" i]'], String(cfg.endYear));
-				}
-			},
-			{
-				startMonth: options.startMonth ?? 1,
-				startYear: options.startYear,
-				endMonth: options.endMonth,
-				endYear: options.endYear,
-			},
-		);
+		await setExperienceDates(page, {
+			startMonth: options.startMonth ?? 1,
+			startYear: options.startYear,
+			endMonth: options.endMonth,
+			endYear: options.endYear,
+		});
 
 		if (options.description?.trim()) {
 			const tipOk = await fillTipTapOrTextbox(
@@ -921,30 +1243,12 @@ export async function editLinkedInExperience(options: {
 		}
 
 		if (options.startYear || options.startMonth || options.endYear || options.endMonth) {
-			await page.evaluate(
-				(cfg: { startMonth?: number; startYear?: number; endMonth?: number; endYear?: number }) => {
-					const setSelect = (sels: string[], val: string) => {
-						for (const sel of sels) {
-							const el = document.querySelector(sel);
-							if (el instanceof HTMLSelectElement) {
-								el.value = val;
-								el.dispatchEvent(new Event("change", { bubbles: true }));
-								return true;
-							}
-						}
-						return false;
-					};
-					if (cfg.startMonth) setSelect(['select[id*="start" i][name*="month" i]', 'select[name*="startDate.month" i]'], String(cfg.startMonth));
-					if (cfg.startYear) setSelect(['select[id*="start" i][name*="year" i]', 'select[name*="startDate.year" i]'], String(cfg.startYear));
-					if (cfg.endYear) {
-						const cb = document.querySelector('input[type="checkbox"][id*="current" i], input[type="checkbox"][name*="current" i]');
-						if (cb instanceof HTMLInputElement && cb.checked) cb.click();
-						if (cfg.endMonth) setSelect(['select[id*="end" i][name*="month" i]', 'select[name*="endDate.month" i]'], String(cfg.endMonth));
-						setSelect(['select[id*="end" i][name*="year" i]', 'select[name*="endDate.year" i]'], String(cfg.endYear));
-					}
-				},
-				{ startMonth: options.startMonth, startYear: options.startYear, endMonth: options.endMonth, endYear: options.endYear },
-			);
+			await setExperienceDates(page, {
+				startMonth: options.startMonth,
+				startYear: options.startYear,
+				endMonth: options.endMonth,
+				endYear: options.endYear,
+			});
 		}
 
 		if (options.description?.trim()) {

@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearLinkedInAuth, getLinkedInAuthStatus } from "@aryee337/aery/connectors/linkedin-browser";
+import {
+	buildDateCandidateValues,
+	clearLinkedInAuth,
+	clearStaleLinkedInLock,
+	getLinkedInAuthStatus,
+} from "@aryee337/aery/connectors/linkedin-browser";
 import { LinkedInTool } from "@aryee337/aery/tools/linkedin";
 
 describe("LinkedInTool & connector auth", () => {
@@ -234,5 +239,28 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts).toHaveLength(2);
 		expect(prompts[0]).toContain('Delete LinkedIn skill "21"?');
 		expect(prompts[1]).toContain("Delete LinkedIn post?");
+	});
+
+	it("clears stale SingletonLock symlinks and reports live Chromium PIDs", () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		const lockPath = path.join(profileDir, "SingletonLock");
+
+		// Dead PID symlink should be removed and return null.
+		fs.symlinkSync("localhost-99999999", lockPath);
+		expect(clearStaleLinkedInLock(profileDir)).toBeNull();
+		expect(fs.existsSync(lockPath)).toBe(false);
+
+		// Live PID symlink (current process) should be preserved and return its PID.
+		fs.symlinkSync(`localhost-${process.pid}`, lockPath);
+		expect(clearStaleLinkedInLock(profileDir)).toBe(process.pid);
+		expect(fs.lstatSync(lockPath).isSymbolicLink()).toBe(true);
+	});
+
+	it("builds month and year candidate values for LinkedIn date controls", () => {
+		expect(buildDateCandidateValues("month", 1)).toEqual(["1", "January", "Jan"]);
+		expect(buildDateCandidateValues("month", 12)).toEqual(["12", "December", "Dec"]);
+		expect(buildDateCandidateValues("year", 2025)).toEqual(["2025"]);
+		expect(() => buildDateCandidateValues("month", 0)).toThrow(/Invalid LinkedIn month/);
+		expect(() => buildDateCandidateValues("month", 13)).toThrow(/Invalid LinkedIn month/);
 	});
 });
