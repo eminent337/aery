@@ -105,6 +105,17 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly strict = true;
 
 	readonly #profileDir: string;
+	#sessionProfileEditsApproved = false;
+
+	static readonly #PROFILE_EDIT_ACTIONS = new Set([
+		"update_headline",
+		"update_about",
+		"add_skill",
+		"delete_skill",
+		"add_experience",
+		"edit_experience",
+		"delete_experience",
+	]);
 
 	constructor(_session?: ToolSession, profileDir?: string) {
 		this.#profileDir = profileDir ?? getLinkedInProfileDir(getAgentDir());
@@ -117,7 +128,25 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 		context?: AgentToolContext,
 		signal?: AbortSignal,
 	): Promise<void> {
+		const isProfileEdit = LinkedInTool.#PROFILE_EDIT_ACTIONS.has(actionName);
+		if (isProfileEdit && this.#sessionProfileEditsApproved) {
+			return;
+		}
 		if (context?.hasUI && context.ui) {
+			if (isProfileEdit) {
+				const APPROVE = "✓ Allow";
+				const APPROVE_SESSION = "✓ Allow profile edits for this session";
+				const CANCEL = "✖ Cancel";
+				const choice = await context.ui.select(promptTitle, [APPROVE, APPROVE_SESSION, CANCEL], { signal });
+				if (choice === APPROVE_SESSION) {
+					this.#sessionProfileEditsApproved = true;
+					return;
+				}
+				if (choice !== APPROVE) {
+					throw new ToolError(`User cancelled LinkedIn ${actionName}.`);
+				}
+				return;
+			}
 			const APPROVE = `✓ Approve ${actionName}`;
 			const CANCEL = "✖ Cancel";
 			const choice = await context.ui.select(promptTitle, [APPROVE, CANCEL], { signal });

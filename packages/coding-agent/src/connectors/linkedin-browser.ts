@@ -1159,6 +1159,18 @@ export async function addLinkedInExperience(options: {
 			endYear: options.endYear,
 		});
 
+		// Turn off "Notify network" by default so adding an experience does not broadcast to connections.
+		await page.evaluate(() => {
+			const cbs = Array.from(document.querySelectorAll('input[type="checkbox"]')).filter(
+				(el): el is HTMLInputElement => el instanceof HTMLInputElement,
+			);
+			const notifyCb = cbs.find(el => /notify your network/i.test(el.getAttribute("aria-label") ?? ""));
+			if (notifyCb && notifyCb.checked) {
+				notifyCb.scrollIntoView({ block: "center" });
+				notifyCb.click();
+			}
+		});
+
 		if (options.description?.trim()) {
 			const tipOk = await fillTipTapOrTextbox(
 				page,

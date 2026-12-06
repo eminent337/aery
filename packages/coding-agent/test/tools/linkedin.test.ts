@@ -263,4 +263,31 @@ describe("LinkedInTool & connector auth", () => {
 		expect(() => buildDateCandidateValues("month", 0)).toThrow(/Invalid LinkedIn month/);
 		expect(() => buildDateCandidateValues("month", 13)).toThrow(/Invalid LinkedIn month/);
 	});
+
+	it("offers Allow / Allow profile edits for this session on profile edits but keeps per-action approval on posts", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+
+		const seenOptions: string[][] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => {
+					seenOptions.push(options);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(
+			tool.execute("s-edit", { action: "edit_experience", experience_id: "123", title: "Lead" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn edit_experience.");
+		await expect(
+			tool.execute("s-post", { action: "create_post", text: "Hello" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+
+		expect(seenOptions[0]).toEqual(["✓ Allow", "✓ Allow profile edits for this session", "✖ Cancel"]);
+		expect(seenOptions[1]).toEqual(["✓ Approve create_post", "✖ Cancel"]);
+	});
 });
