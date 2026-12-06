@@ -16,18 +16,24 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aer
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
+	addLinkedInCertification,
+	addLinkedInEducation,
 	addLinkedInExperience,
+	addLinkedInProject,
+	addLinkedInPublication,
 	addLinkedInSkill,
 	clearLinkedInAuth,
 	commentLinkedInPost,
 	createLinkedInPost,
 	deleteLinkedInExperience,
 	deleteLinkedInPost,
+	deleteLinkedInSectionItem,
 	deleteLinkedInSkill,
 	editLinkedInExperience,
 	getLinkedInAuthStatus,
 	getLinkedInProfileDir,
 	listLinkedInExperience,
+	listLinkedInSection,
 	listLinkedInSkills,
 	reactLinkedInPost,
 	readLinkedInFeed,
@@ -71,7 +77,27 @@ const linkedinSchema = z.object({
 		"list_experience",
 		"edit_experience",
 		"delete_experience",
+		"add_education",
+		"add_publication",
+		"add_project",
+		"add_certification",
+		"list_section",
+		"delete_section_item",
 	] as const),
+	section: z
+		.enum(["education", "publications", "projects", "certifications"] as const)
+		.optional()
+		.describe("Profile section for action='list_section' or 'delete_section_item'"),
+	item_id: z.string().optional().describe("Item ID or editUrl from list_section for action='delete_section_item'"),
+	school: z.string().optional().describe("School/University name for action='add_education'"),
+	degree: z.string().optional().describe("Degree (e.g. 'Bachelor of Science') for action='add_education'"),
+	field_of_study: z.string().optional().describe("Field of study (e.g. 'Geomatic Engineering') for action='add_education'"),
+	grade: z.string().optional().describe("Grade / GPA / Honours (e.g. '81.69% CWA, First Class Honours') for action='add_education'"),
+	activities: z.string().optional().describe("Activities and societies for action='add_education'"),
+	publisher: z.string().optional().describe("Publisher / journal / repository (e.g. 'Zenodo') for action='add_publication'"),
+	publication_date: z.string().optional().describe("Publication date in mm/dd/yyyy format for action='add_publication'"),
+	url: z.string().optional().describe("Publication URL or Credential URL for add_publication / add_certification"),
+	credential_id: z.string().optional().describe("Credential ID for action='add_certification'"),
 	experience_id: z.string().optional().describe("Experience ID or editUrl from list_experience for edit_experience / delete_experience"),
 	skill_id: z.string().optional().describe("Skill ID or editUrl from list_skills for action='delete_skill'"),
 	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' or 'send_connection'"),
@@ -99,7 +125,7 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly loadMode = "essential";
 	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post/comment/react/connect/edit with approval";
 	readonly description =
-		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, add_experience, list_experience, edit_experience, delete_experience). " +
+		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, delete_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, list_skills, delete_skill, add_experience, list_experience, edit_experience, delete_experience, add_education, add_publication, add_project, add_certification, list_section, delete_section_item). " +
 		"External writes require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
@@ -115,6 +141,11 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 		"add_experience",
 		"edit_experience",
 		"delete_experience",
+		"add_education",
+		"add_publication",
+		"add_project",
+		"add_certification",
+		"delete_section_item",
 	]);
 
 	constructor(_session?: ToolSession, profileDir?: string) {
@@ -592,6 +623,154 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ sent: true, profileUrl: res.profileUrl })
 				.text(`Sent LinkedIn connection request to ${res.profileUrl}.`)
+				.done();
+		}
+
+		if (params.action === "add_education") {
+			if (!params.school?.trim()) {
+				throw new ToolError("Action 'add_education' requires 'school'.");
+			}
+			await this.#confirmExternalWrite(
+				"add_education",
+				`Add LinkedIn Education: "${params.school.trim()}"${params.degree?.trim() ? ` (${params.degree.trim()})` : ""}?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInEducation({
+				profileDir: this.#profileDir,
+				school: params.school,
+				degree: params.degree,
+				fieldOfStudy: params.field_of_study,
+				startMonth: params.start_month,
+				startYear: params.start_year,
+				endMonth: params.end_month,
+				endYear: params.end_year,
+				grade: params.grade,
+				activities: params.activities,
+				description: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, school: res.school })
+				.text(`Added LinkedIn Education at "${res.school}".`)
+				.done();
+		}
+
+		if (params.action === "add_publication") {
+			if (!params.title?.trim()) {
+				throw new ToolError("Action 'add_publication' requires 'title'.");
+			}
+			const pubDate =
+				params.publication_date?.trim() ||
+				(params.start_year ? `${String(params.start_month ?? 1).padStart(2, "0")}/01/${params.start_year}` : undefined);
+			await this.#confirmExternalWrite(
+				"add_publication",
+				`Add LinkedIn Publication: "${params.title.trim()}"${params.publisher?.trim() ? ` (${params.publisher.trim()})` : ""}?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInPublication({
+				profileDir: this.#profileDir,
+				title: params.title,
+				publisher: params.publisher,
+				publicationDate: pubDate,
+				url: params.url,
+				description: params.text,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, title: res.title })
+				.text(`Added LinkedIn Publication "${res.title}".`)
+				.done();
+		}
+
+		if (params.action === "add_project") {
+			const projectName = params.title?.trim();
+			if (!projectName) {
+				throw new ToolError("Action 'add_project' requires 'title' (project name).");
+			}
+			await this.#confirmExternalWrite(
+				"add_project",
+				`Add LinkedIn Project: "${projectName}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInProject({
+				profileDir: this.#profileDir,
+				name: projectName,
+				description: params.text,
+				startMonth: params.start_month,
+				startYear: params.start_year,
+				endMonth: params.end_month,
+				endYear: params.end_year,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, name: res.name })
+				.text(`Added LinkedIn Project "${res.name}".`)
+				.done();
+		}
+
+		if (params.action === "add_certification") {
+			const certName = params.title?.trim();
+			const org = params.company?.trim() || params.publisher?.trim();
+			if (!certName || !org) {
+				throw new ToolError("Action 'add_certification' requires 'title' (certification name) and 'company' (issuing organization).");
+			}
+			await this.#confirmExternalWrite(
+				"add_certification",
+				`Add LinkedIn Certification: "${certName}" by "${org}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await addLinkedInCertification({
+				profileDir: this.#profileDir,
+				name: certName,
+				organization: org,
+				issueMonth: params.start_month,
+				issueYear: params.start_year,
+				expirationMonth: params.end_month,
+				expirationYear: params.end_year,
+				credentialId: params.credential_id,
+				credentialUrl: params.url,
+			});
+			return toolResult<Record<string, unknown>>({ added: true, name: res.name, organization: res.organization })
+				.text(`Added LinkedIn Certification "${res.name}" by "${res.organization}".`)
+				.done();
+		}
+
+		if (params.action === "list_section") {
+			if (!params.section) {
+				throw new ToolError("Action 'list_section' requires 'section' ('education', 'publications', 'projects', or 'certifications').");
+			}
+			const items = await listLinkedInSection({ profileDir: this.#profileDir, section: params.section });
+			if (items.length === 0) {
+				return toolResult<Record<string, unknown>>({ count: 0, section: params.section, items: [] })
+					.text(`No LinkedIn ${params.section} entries found.`)
+					.done();
+			}
+			const formatted = items.map((it, i) => `${i + 1}. [id=${it.id}] ${it.summary}\n   ${it.editUrl}`).join("\n");
+			return toolResult<Record<string, unknown>>({ count: items.length, section: params.section, items })
+				.text(wrapUntrustedData(`linkedin:${params.section}`, formatted))
+				.done();
+		}
+
+		if (params.action === "delete_section_item") {
+			if (!params.section || !params.item_id?.trim()) {
+				throw new ToolError("Action 'delete_section_item' requires 'section' and 'item_id' (from list_section).");
+			}
+			await this.#confirmExternalWrite(
+				"delete_section_item",
+				`Delete LinkedIn ${params.section} entry "${params.item_id.trim()}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await deleteLinkedInSectionItem({
+				profileDir: this.#profileDir,
+				section: params.section,
+				itemIdOrUrl: params.item_id,
+			});
+			return toolResult<Record<string, unknown>>({ deleted: true, section: params.section, editUrl: res.editUrl })
+				.text(`Deleted LinkedIn ${params.section} entry (${res.editUrl}).`)
 				.done();
 		}
 

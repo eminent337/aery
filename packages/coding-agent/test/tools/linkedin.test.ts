@@ -290,4 +290,52 @@ describe("LinkedInTool & connector auth", () => {
 		expect(seenOptions[0]).toEqual(["✓ Allow", "✓ Allow profile edits for this session", "✖ Cancel"]);
 		expect(seenOptions[1]).toEqual(["✓ Approve create_post", "✖ Cancel"]);
 	});
+
+	it("validates and gates add_education, add_publication, add_project, add_certification, and delete_section_item", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("sec0", { action: "add_education" })).rejects.toThrow(/requires 'school'/);
+		await expect(tool.execute("sec1", { action: "add_publication" })).rejects.toThrow(/requires 'title'/);
+		await expect(tool.execute("sec2", { action: "add_project" })).rejects.toThrow(/requires 'title'/);
+		await expect(tool.execute("sec3", { action: "add_certification", title: "AWS" })).rejects.toThrow(/requires 'title'.*'company'/);
+		await expect(tool.execute("sec4", { action: "list_section" })).rejects.toThrow(/requires 'section'/);
+		await expect(tool.execute("sec5", { action: "delete_section_item", section: "projects" })).rejects.toThrow(
+			/requires 'section' and 'item_id'/,
+		);
+
+		await expect(
+			tool.execute("sec6", { action: "add_education", school: "UMaT", degree: "BSc" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn add_education.");
+		await expect(
+			tool.execute("sec7", { action: "add_publication", title: "GeoAI Preprint", publisher: "Zenodo" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn add_publication.");
+		await expect(
+			tool.execute("sec8", { action: "add_project", title: "aery_qgis" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn add_project.");
+		await expect(
+			tool.execute("sec9", { action: "add_certification", title: "ArcGIS Pro", company: "Esri" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn add_certification.");
+		await expect(
+			tool.execute("sec10", { action: "delete_section_item", section: "projects", item_id: "99" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn delete_section_item.");
+
+		expect(prompts).toHaveLength(5);
+		expect(prompts[0]).toContain('Add LinkedIn Education: "UMaT" (BSc)?');
+		expect(prompts[1]).toContain('Add LinkedIn Publication: "GeoAI Preprint" (Zenodo)?');
+		expect(prompts[2]).toContain('Add LinkedIn Project: "aery_qgis"?');
+		expect(prompts[3]).toContain('Add LinkedIn Certification: "ArcGIS Pro" by "Esri"?');
+		expect(prompts[4]).toContain('Delete LinkedIn projects entry "99"?');
+	});
 });

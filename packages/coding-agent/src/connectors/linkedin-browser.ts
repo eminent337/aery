@@ -820,11 +820,20 @@ async function setExperienceDates(
 ): Promise<void> {
 	if (!cfg.startMonth && !cfg.startYear && !cfg.endMonth && !cfg.endYear) return;
 
-	// Wait up to 15s for the experience modal's date controls to hydrate.
+	// Wait up to 15s for the modal's date <select> controls (not the footer language select) to hydrate.
 	const hydrateDeadline = Date.now() + 15_000;
 	while (Date.now() < hydrateDeadline) {
 		const ready = await page.evaluate(() => {
-			if (document.querySelector("select")) return true;
+			const selects = Array.from(document.querySelectorAll("select"));
+			if (
+				selects.some(
+					s =>
+						s.getBoundingClientRect().width > 0 &&
+						Array.from(s.options).some(o => /^january$/i.test((o.textContent ?? "").trim())),
+				)
+			) {
+				return true;
+			}
 			const labels = Array.from(document.querySelectorAll("label, button, legend, span"));
 			return labels.some(el => {
 				const txt = (el.textContent ?? "").replace(/\s+/g, " ").trim();
@@ -1043,7 +1052,7 @@ async function setExperienceDates(
 					return texts.includes("january") && texts.includes("december");
 				}
 				const yearCount = texts.filter(t => /^(19|20)\d{2}$/.test(t)).length;
-				return yearCount >= 5;
+				return yearCount >= 5 || (yearCount >= 1 && texts[0] === "year");
 			});
 			const indexed = matchingSelects[s.occurrence];
 			if (indexed && applyNativeSelect(indexed)) {
@@ -1366,7 +1375,11 @@ async function clickDeleteConfirmButton(page: Page, timeoutMs = 5_000): Promise<
 				}
 				const allDelBtns = Array.from(document.querySelectorAll("button"))
 					.filter(isVisible)
-					.filter(b => /^(delete experience|delete skill|delete)$/i.test((b.textContent ?? "").trim()));
+					.filter(b =>
+						/^delete(\s+(experience|skill|education|publication|project|certification|license(\s+or\s+certification)?))?$/i.test(
+							(b.textContent ?? "").trim(),
+						),
+					);
 				if (allDelBtns.length >= 2) {
 					const confirmBtn = allDelBtns[allDelBtns.length - 1];
 					confirmBtn.scrollIntoView({ block: "center" });
@@ -1747,5 +1760,305 @@ export async function sendLinkedInConnection(options: {
 		}
 		await new Promise(r => setTimeout(r, 1_500));
 		return { sent: true, profileUrl: options.profileUrl.trim() };
+	});
+}
+
+export type LinkedInProfileSection = "education" | "publications" | "projects" | "certifications";
+
+export interface LinkedInSectionItemSummary {
+	id: string;
+	editUrl: string;
+	summary: string;
+}
+
+export async function addLinkedInEducation(options: {
+	profileDir: string;
+	school: string;
+	degree?: string;
+	fieldOfStudy?: string;
+	startMonth?: number;
+	startYear?: number;
+	endMonth?: number;
+	endYear?: number;
+	grade?: string;
+	activities?: string;
+	description?: string;
+}): Promise<{ added: boolean; school: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}edit/forms/education/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const schoolOk = await waitAndFillModalField(
+			page,
+			['input[placeholder*="Boston University" i]', 'input[aria-label*="School" i]'],
+			options.school.trim(),
+			["School"],
+		);
+		await assertLinkedInReady(page);
+		if (!schoolOk) throw new Error("Could not find School input on LinkedIn Add Education form.");
+		await new Promise(r => setTimeout(r, 900));
+		await page.evaluate(() => {
+			const opt = document.querySelector('[role="option"], .basic-typeahead__selectable');
+			if (opt instanceof HTMLElement && opt.getBoundingClientRect().width > 0) opt.click();
+		});
+		await new Promise(r => setTimeout(r, 400));
+
+		if (options.degree?.trim()) {
+			await fillModalField(page, ['input[aria-label="Degree"]', 'input[placeholder*="Bachelor" i]'], options.degree.trim(), ["Degree"]);
+		}
+		if (options.fieldOfStudy?.trim()) {
+			await fillModalField(
+				page,
+				['input[aria-label="Field of study"]', 'input[placeholder*="Business" i]'],
+				options.fieldOfStudy.trim(),
+				["Field of study"],
+			);
+		}
+		if (options.startMonth || options.startYear || options.endMonth || options.endYear) {
+			await setExperienceDates(page, {
+				startMonth: options.startMonth,
+				startYear: options.startYear,
+				endMonth: options.endMonth,
+				endYear: options.endYear,
+			});
+		}
+		if (options.grade?.trim()) {
+			await fillModalField(page, ['input[aria-label*="Grade" i]'], options.grade.trim(), ["Grade"]);
+		}
+		if (options.activities?.trim()) {
+			await fillModalField(page, ['textarea[aria-label*="Activities" i]'], options.activities.trim(), [
+				"Activities and societies",
+			]);
+		}
+		if (options.description?.trim()) {
+			await fillModalField(page, ['textarea[aria-label*="Description" i]'], options.description.trim(), ["Description"]);
+		}
+
+		await new Promise(r => setTimeout(r, 300));
+		const saved = await clickModalSaveButton(page);
+		if (!saved) throw new Error("Could not find 'Save' button on LinkedIn Add Education form.");
+		await waitForExperienceModalClose(page);
+		return { added: true, school: options.school.trim() };
+	});
+}
+
+export async function addLinkedInPublication(options: {
+	profileDir: string;
+	title: string;
+	publisher?: string;
+	publicationDate?: string;
+	url?: string;
+	description?: string;
+}): Promise<{ added: boolean; title: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}edit/forms/publication/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const titleOk = await waitAndFillModalField(
+			page,
+			['input[placeholder*="Giving and receiving feedback" i]'],
+			options.title.trim(),
+			["Title"],
+		);
+		await assertLinkedInReady(page);
+		if (!titleOk) throw new Error("Could not find Title input on LinkedIn Add Publication form.");
+
+		if (options.publisher?.trim()) {
+			await fillModalField(
+				page,
+				['input[placeholder*="Harvard Business Review" i]'],
+				options.publisher.trim(),
+				["Publication/Publisher", "Publisher"],
+			);
+		}
+		if (options.publicationDate?.trim()) {
+			await fillModalField(page, ['input[placeholder="mm/dd/yyyy"]'], options.publicationDate.trim(), ["Publication date"]);
+		}
+		if (options.url?.trim()) {
+			await fillModalField(page, [], options.url.trim(), ["Publication URL"]);
+		}
+		if (options.description?.trim()) {
+			await fillModalField(page, ["textarea"], options.description.trim(), ["Description"]);
+		}
+
+		await new Promise(r => setTimeout(r, 300));
+		const saved = await clickModalSaveButton(page);
+		if (!saved) throw new Error("Could not find 'Save' button on LinkedIn Add Publication form.");
+		await waitForExperienceModalClose(page);
+		return { added: true, title: options.title.trim() };
+	});
+}
+
+export async function addLinkedInProject(options: {
+	profileDir: string;
+	name: string;
+	description?: string;
+	startMonth?: number;
+	startYear?: number;
+	endMonth?: number;
+	endYear?: number;
+}): Promise<{ added: boolean; name: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}edit/forms/project/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const nameOk = await waitAndFillModalField(page, [], options.name.trim(), ["Project name"]);
+		await assertLinkedInReady(page);
+		if (!nameOk) throw new Error("Could not find Project name input on LinkedIn Add Project form.");
+
+		if (options.description?.trim()) {
+			await fillModalField(page, ['textarea[aria-label*="Description" i]', "textarea"], options.description.trim(), [
+				"Description",
+			]);
+		}
+		if (options.startMonth || options.startYear || options.endMonth || options.endYear) {
+			await setExperienceDates(page, {
+				startMonth: options.startMonth,
+				startYear: options.startYear,
+				endMonth: options.endMonth,
+				endYear: options.endYear,
+			});
+		}
+
+		await new Promise(r => setTimeout(r, 300));
+		const saved = await clickModalSaveButton(page);
+		if (!saved) throw new Error("Could not find 'Save' button on LinkedIn Add Project form.");
+		await waitForExperienceModalClose(page);
+		return { added: true, name: options.name.trim() };
+	});
+}
+
+export async function addLinkedInCertification(options: {
+	profileDir: string;
+	name: string;
+	organization: string;
+	issueMonth?: number;
+	issueYear?: number;
+	expirationMonth?: number;
+	expirationYear?: number;
+	credentialId?: string;
+	credentialUrl?: string;
+}): Promise<{ added: boolean; name: string; organization: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}edit/forms/certification/new/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const nameOk = await waitAndFillModalField(
+			page,
+			['input[aria-label="Name*"]', 'input[placeholder*="Microsoft certified" i]'],
+			options.name.trim(),
+			["Name"],
+		);
+		await assertLinkedInReady(page);
+		if (!nameOk) throw new Error("Could not find Name input on LinkedIn Add Certification form.");
+
+		const orgOk = await waitAndFillModalField(
+			page,
+			['input[aria-label*="Issuing organization" i]', 'input[placeholder*="Ex: Microsoft" i]'],
+			options.organization.trim(),
+			["Issuing organization"],
+			6_000,
+		);
+		if (!orgOk) throw new Error("Could not find Issuing organization input on LinkedIn Add Certification form.");
+		await new Promise(r => setTimeout(r, 900));
+		await page.evaluate(() => {
+			const opt = document.querySelector('[role="option"], .basic-typeahead__selectable');
+			if (opt instanceof HTMLElement && opt.getBoundingClientRect().width > 0) opt.click();
+		});
+		await new Promise(r => setTimeout(r, 400));
+
+		if (options.issueMonth || options.issueYear || options.expirationMonth || options.expirationYear) {
+			await setExperienceDates(page, {
+				startMonth: options.issueMonth,
+				startYear: options.issueYear,
+				endMonth: options.expirationMonth,
+				endYear: options.expirationYear,
+			});
+		}
+		if (options.credentialId?.trim()) {
+			await fillModalField(page, [], options.credentialId.trim(), ["Credential ID"]);
+		}
+		if (options.credentialUrl?.trim()) {
+			await fillModalField(page, [], options.credentialUrl.trim(), ["Credential URL"]);
+		}
+
+		await new Promise(r => setTimeout(r, 300));
+		const saved = await clickModalSaveButton(page);
+		if (!saved) throw new Error("Could not find 'Save' button on LinkedIn Add Certification form.");
+		await waitForExperienceModalClose(page);
+		return { added: true, name: options.name.trim(), organization: options.organization.trim() };
+	});
+}
+
+export async function listLinkedInSection(options: {
+	profileDir: string;
+	section: LinkedInProfileSection;
+}): Promise<LinkedInSectionItemSummary[]> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		const targetUrl = `${base}details/${options.section}/`;
+		if (page.url().split("?")[0].replace(/\/?$/, "/") === targetUrl) {
+			await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 });
+		} else {
+			await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
+		await page.waitForSelector('main a[href*="/edit/forms/"]', { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 800));
+		await assertLinkedInReady(page);
+		return page.evaluate(() => {
+			const links = Array.from(document.querySelectorAll('main a[href*="/edit/forms/"]')) as HTMLAnchorElement[];
+			const seen = new Set<string>();
+			const out: LinkedInSectionItemSummary[] = [];
+			for (const a of links) {
+				const href = a.href.split("?")[0];
+				if (!href || seen.has(href) || /\/new\/?$/.test(href)) continue;
+				seen.add(href);
+				const idMatch = href.match(/\/edit\/forms\/([^/]+)\/?$/);
+				const id = idMatch?.[1] ?? href;
+				const row = a.closest("li") ?? a.parentElement?.parentElement;
+				const aria = (a.getAttribute("aria-label") ?? "").trim();
+				const summary = ((row as HTMLElement | null)?.innerText ?? aria).replace(/\s+/g, " ").trim().slice(0, 220);
+				out.push({ id, editUrl: href, summary: summary || aria || id });
+			}
+			return out;
+		});
+	});
+}
+
+export async function deleteLinkedInSectionItem(options: {
+	profileDir: string;
+	section: LinkedInProfileSection;
+	itemIdOrUrl: string;
+}): Promise<{ deleted: boolean; editUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		const raw = options.itemIdOrUrl.trim();
+		const editUrl = /^https?:\/\//i.test(raw)
+			? raw
+			: `${base}details/${options.section}/edit/forms/${encodeURIComponent(raw)}/`;
+		await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const deadline = Date.now() + 15_000;
+		let clickedDelete = false;
+		while (Date.now() < deadline && !clickedDelete) {
+			clickedDelete = await page.evaluate(() => {
+				const btns = Array.from(document.querySelectorAll("button"));
+				const delBtn = btns.find(
+					b =>
+						/^delete(\s+(education|publication|project|certification|license(\s+or\s+certification)?))?$/i.test(
+							(b.textContent ?? "").trim(),
+						) && b.getBoundingClientRect().width > 0,
+				);
+				if (delBtn instanceof HTMLElement) {
+					delBtn.scrollIntoView({ block: "center" });
+					delBtn.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedDelete) await new Promise(r => setTimeout(r, 250));
+		}
+		await assertLinkedInReady(page);
+		if (!clickedDelete) {
+			throw new Error(`Could not find Delete button on ${editUrl}.`);
+		}
+		await clickDeleteConfirmButton(page);
+		await waitForExperienceModalClose(page);
+		return { deleted: true, editUrl };
 	});
 }
