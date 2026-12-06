@@ -91,6 +91,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 
 	readonly #authDir: string;
 	readonly #cwd: string;
+	readonly #sessionApprovedChats = new Set<string>();
 
 	constructor(session?: ToolSession, authDir?: string) {
 		this.#cwd = session?.cwd ?? process.cwd();
@@ -210,13 +211,25 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found. Run list_chats first.`);
 			}
 			if (context?.hasUI && context.ui) {
+				const ALLOW_SESSION = `✓ Allow for this session`;
 				const ALLOW_ALWAYS = `✓ Always allow "${resolved.chatName}"`;
 				const DENY = "✖ Deny";
 				const choice = await context.ui.select(
-					`Enable permanent read access for WhatsApp chat "${resolved.chatName}"?`,
-					[ALLOW_ALWAYS, DENY],
+					`Allow Aery to read WhatsApp chat "${resolved.chatName}"?`,
+					[ALLOW_SESSION, ALLOW_ALWAYS, DENY],
 					{ signal },
 				);
+				if (choice === ALLOW_SESSION) {
+					this.#sessionApprovedChats.add(resolved.jid.toLowerCase());
+					this.#sessionApprovedChats.add(resolved.chatName.toLowerCase());
+					return toolResult<Record<string, unknown>>({
+						jid: resolved.jid,
+						chatName: resolved.chatName,
+						scope: "session",
+					})
+						.text(`Read access enabled for ${resolved.chatName} (${resolved.jid}) for this session only.`)
+						.done();
+				}
 				if (choice !== ALLOW_ALWAYS) {
 					throw new ToolError(`User denied enabling read access for WhatsApp chat "${resolved.chatName}".`);
 				}
@@ -241,6 +254,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found.`);
 			}
 			const allowed = revokeReadableWhatsAppChat(this.#authDir, resolved.jid);
+			this.#sessionApprovedChats.delete(resolved.jid.toLowerCase());
+			this.#sessionApprovedChats.delete(resolved.chatName.toLowerCase());
 			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
 				.text(`Read access revoked and cached messages purged for ${resolved.chatName} (${resolved.jid}).`)
 				.done();
@@ -256,20 +271,25 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			const chatKey = resolved?.jid ?? targetChat;
 			const readable = new Set(loadReadableWhatsAppChats(this.#authDir));
 			const isSelf = Boolean(selfJid && resolved?.jid === selfJid);
-			const alreadyApproved = isSelf || (resolved ? readable.has(resolved.jid) : readable.has(chatKey));
+			const sessionAllowed =
+				this.#sessionApprovedChats.has(chatKey.toLowerCase()) ||
+				this.#sessionApprovedChats.has(chatLabel.toLowerCase());
+			const alreadyApproved =
+				isSelf || sessionAllowed || (resolved ? readable.has(resolved.jid) : readable.has(chatKey));
 
 			if (!alreadyApproved) {
 				if (context?.hasUI && context.ui) {
-					const ALLOW_ONCE = "✓ Allow once (this request only)";
-					const ALLOW_ALWAYS = `✓ Always allow "${chatLabel}"`;
+					const ALLOW_ONCE = "✓ Allow";
+					const ALLOW_SESSION = "✓ Allow for this session";
 					const DENY = "✖ Deny";
 					const choice = await context.ui.select(
 						`Allow Aery to read WhatsApp chat "${chatLabel}"?`,
-						[ALLOW_ONCE, ALLOW_ALWAYS, DENY],
+						[ALLOW_ONCE, ALLOW_SESSION, DENY],
 						{ signal },
 					);
-					if (choice === ALLOW_ALWAYS) {
-						allowReadableWhatsAppChat(this.#authDir, chatKey);
+					if (choice === ALLOW_SESSION) {
+						this.#sessionApprovedChats.add(chatKey.toLowerCase());
+						this.#sessionApprovedChats.add(chatLabel.toLowerCase());
 					} else if (choice !== ALLOW_ONCE) {
 						throw new ToolError(`User denied reading WhatsApp chat "${chatLabel}".`);
 					}

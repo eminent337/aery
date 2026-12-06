@@ -21,7 +21,7 @@ describe("WhatsAppTool & Web connector", () => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("gates allow_read behind 1-click TUI approval popup so the agent cannot self-approve chats", async () => {
+	it("gates allow_read behind TUI approval with session-only option and never self-approves", async () => {
 		fs.mkdirSync(authDir, { recursive: true });
 		fs.mkdirSync(webProfileDir, { recursive: true });
 		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
@@ -42,21 +42,57 @@ describe("WhatsAppTool & Web connector", () => {
 			'User denied enabling read access for WhatsApp chat "Dad❤".',
 		);
 		expect(prompts).toHaveLength(1);
-		expect(prompts[0]).toContain('Enable permanent read access for WhatsApp chat "Dad❤"?');
+		expect(prompts[0]).toContain('Allow Aery to read WhatsApp chat "Dad❤"?');
 		expect(loadReadableWhatsAppChats(authDir)).not.toContain("Dad❤");
 
-		const approveContext = {
+		// Selecting "Allow for this session" approves in-memory without writing to disk.
+		const sessionContext = {
 			hasUI: true,
 			ui: {
 				select: async (_title: string, options: string[]) => options[0],
 			},
 		} as any;
-		const allowRes = await tool.execute("w1", { action: "allow_read", chat: "Dad❤" }, undefined, undefined, approveContext);
+		const sessionRes = await tool.execute("w1", { action: "allow_read", chat: "Dad❤" }, undefined, undefined, sessionContext);
+		expect((sessionRes.details as { scope?: string }).scope).toBe("session");
+		expect(loadReadableWhatsAppChats(authDir)).not.toContain("Dad❤");
+
+		// Selecting "Always allow" persists to disk, and revoke_read removes it.
+		const alwaysContext = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => options[1],
+			},
+		} as any;
+		const allowRes = await tool.execute("w2", { action: "allow_read", chat: "Dad❤" }, undefined, undefined, alwaysContext);
 		expect((allowRes.details as { jid: string }).jid).toBe("Dad❤");
 		expect(loadReadableWhatsAppChats(authDir)).toContain("Dad❤");
 
-		const revokeRes = await tool.execute("w2", { action: "revoke_read", chat: "Dad❤" });
+		const revokeRes = await tool.execute("w3", { action: "revoke_read", chat: "Dad❤" });
 		expect((revokeRes.details as { jid: string }).jid).toBe("Dad❤");
+		expect(loadReadableWhatsAppChats(authDir)).not.toContain("Dad❤");
+	});
+
+	it("prompts with Allow / Allow for this session / Deny on read_messages", async () => {
+		fs.mkdirSync(authDir, { recursive: true });
+		fs.mkdirSync(webProfileDir, { recursive: true });
+		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
+
+		const tool = new WhatsAppTool(undefined, authDir);
+		let seenOptions: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => {
+					seenOptions = options;
+					return "✖ Deny";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("w4", { action: "read_messages", chat: "Dad❤" }, undefined, undefined, denyContext)).rejects.toThrow(
+			'User denied reading WhatsApp chat "Dad❤".',
+		);
+		expect(seenOptions).toEqual(["✓ Allow", "✓ Allow for this session", "✖ Deny"]);
 		expect(loadReadableWhatsAppChats(authDir)).not.toContain("Dad❤");
 	});
 
