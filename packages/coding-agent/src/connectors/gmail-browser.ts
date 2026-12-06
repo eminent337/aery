@@ -653,6 +653,55 @@ export class GmailBrowserClient {
 		});
 	}
 
+	async editDraft(options: {
+		messageId: string;
+		to?: string;
+		subject?: string;
+		body?: string;
+	}): Promise<{ id: string; updated: boolean }> {
+		const cleanId = options.messageId.trim();
+		const url = `https://mail.google.com/mail/u/0/#drafts/${encodeURIComponent(cleanId)}`;
+		return this.#withGmailPage(url, async page => {
+			await page.waitForSelector('div[aria-label="Message Body"]', { timeout: 15_000 });
+			await new Promise(r => setTimeout(r, 600));
+			if (options.to !== undefined) {
+				const toInput = await page.$('input[aria-label="To recipients"], input[peoplekit-id]');
+				if (toInput) {
+					await toInput.click({ clickCount: 3 });
+					await page.keyboard.press("Backspace");
+					await page.evaluate((text: string) => {
+						document.execCommand("insertText", false, text);
+					}, options.to);
+					await page.keyboard.press("Enter");
+				}
+			}
+			if (options.subject !== undefined) {
+				const subjInput = await page.$('input[name="subjectbox"]');
+				if (subjInput) {
+					await subjInput.click({ clickCount: 3 });
+					await page.keyboard.press("Backspace");
+					await page.evaluate((text: string) => {
+						document.execCommand("insertText", false, text);
+					}, options.subject);
+				}
+			}
+			if (options.body !== undefined) {
+				const bodyBox = await page.$('div[aria-label="Message Body"]');
+				if (!bodyBox) throw new Error(`Could not find draft Message Body for ${cleanId}.`);
+				await bodyBox.click();
+				await page.keyboard.down("Control");
+				await page.keyboard.press("a");
+				await page.keyboard.up("Control");
+				await page.keyboard.press("Backspace");
+				await page.evaluate((text: string) => {
+					document.execCommand("insertText", false, text);
+				}, options.body);
+			}
+			await new Promise(r => setTimeout(r, 1_800));
+			return { id: cleanId, updated: true };
+		});
+	}
+
 	async cancelScheduled(messageId: string): Promise<{ id: string; convertedToDraft: boolean }> {
 		const cleanId = messageId.trim();
 		const url = `https://mail.google.com/mail/u/0/#scheduled/${encodeURIComponent(cleanId)}`;

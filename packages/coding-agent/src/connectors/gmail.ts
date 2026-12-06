@@ -628,6 +628,42 @@ export class GmailClient {
 		}
 	}
 
+	async editDraft(options: {
+		messageId: string;
+		to?: string;
+		subject?: string;
+		body?: string;
+	}): Promise<{ id: string; updated: boolean }> {
+		const cleanId = options.messageId.trim();
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.editDraft(options);
+		const list = await this.#request<{ drafts?: Array<{ id: string; message?: { id?: string; threadId?: string } }> }>(
+			"/drafts?maxResults=100",
+		);
+		const match = (list.drafts ?? []).find(
+			d => d.id === cleanId || d.message?.id === cleanId || d.message?.threadId === cleanId,
+		);
+		const draftId = match?.id ?? cleanId;
+		const existingMsgId = match?.message?.id ?? cleanId;
+		const current = await this.readMessage(existingMsgId);
+		const raw = encodeMimeMessage({
+			to: options.to ?? current.to,
+			subject: options.subject ?? current.subject,
+			body: options.body ?? current.body,
+			threadId: current.threadId,
+		});
+		await this.#request<{ id: string }>(`/drafts/${encodeURIComponent(draftId)}`, {
+			method: "PUT",
+			body: JSON.stringify({
+				message: {
+					raw,
+					...(current.threadId ? { threadId: current.threadId } : {}),
+				},
+			}),
+		});
+		return { id: cleanId, updated: true };
+	}
+
 	async sendMessage(input: GmailComposeInput): Promise<{ id: string; threadId: string }> {
 		const imap = this.#getImapClient();
 		if (imap) return imap.sendMessage(input);

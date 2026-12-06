@@ -22,10 +22,13 @@ import {
 	commentLinkedInPost,
 	createLinkedInPost,
 	deleteLinkedInExperience,
+	deleteLinkedInPost,
+	deleteLinkedInSkill,
 	editLinkedInExperience,
 	getLinkedInAuthStatus,
 	getLinkedInProfileDir,
 	listLinkedInExperience,
+	listLinkedInSkills,
 	reactLinkedInPost,
 	readLinkedInFeed,
 	readLinkedInMessages,
@@ -54,6 +57,7 @@ const linkedinSchema = z.object({
 		"read_messages",
 		"send_message",
 		"create_post",
+		"delete_post",
 		"read_feed",
 		"react_post",
 		"comment_post",
@@ -61,14 +65,17 @@ const linkedinSchema = z.object({
 		"update_headline",
 		"update_about",
 		"add_skill",
+		"list_skills",
+		"delete_skill",
 		"add_experience",
 		"list_experience",
 		"edit_experience",
 		"delete_experience",
 	] as const),
 	experience_id: z.string().optional().describe("Experience ID or editUrl from list_experience for edit_experience / delete_experience"),
+	skill_id: z.string().optional().describe("Skill ID or editUrl from list_skills for action='delete_skill'"),
 	profile_url: z.string().optional().describe("LinkedIn profile URL for action='read_profile' or 'send_connection'"),
-	post_url: z.string().optional().describe("LinkedIn post URL for action='react_post' or 'comment_post'"),
+	post_url: z.string().optional().describe("LinkedIn post URL for action='react_post', 'comment_post', or 'delete_post'"),
 	query: z.string().optional().describe("Job search keywords for action='search_jobs'"),
 	location: z.string().optional().describe("Optional location filter for action='search_jobs' or 'add_experience'"),
 	recipient: z.string().optional().describe("Recipient name or profile URL for action='send_message'"),
@@ -423,6 +430,59 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ deleted: true, editUrl: res.editUrl })
 				.text(`Deleted LinkedIn Experience (${res.editUrl}).`)
+				.done();
+		}
+
+		if (params.action === "list_skills") {
+			const items = await listLinkedInSkills({ profileDir: this.#profileDir });
+			if (items.length === 0) {
+				return toolResult<Record<string, unknown>>({ count: 0 })
+					.text("No LinkedIn skills found.")
+					.done();
+			}
+			const formatted = items.map(s => `- [${s.id}] ${s.name} (${s.editUrl})`).join("\n");
+			return toolResult<Record<string, unknown>>({ count: items.length })
+				.text(wrapUntrustedData("linkedin:skills", formatted))
+				.done();
+		}
+
+		if (params.action === "delete_skill") {
+			if (!params.skill_id?.trim()) {
+				throw new ToolError("Action 'delete_skill' requires 'skill_id' (from list_skills).");
+			}
+			await this.#confirmExternalWrite(
+				"delete_skill",
+				`Delete LinkedIn skill "${params.skill_id.trim()}"?`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await deleteLinkedInSkill({
+				profileDir: this.#profileDir,
+				skillIdOrUrl: params.skill_id,
+			});
+			return toolResult<Record<string, unknown>>({ deleted: true, editUrl: res.editUrl })
+				.text(`Deleted LinkedIn skill (${res.editUrl}).`)
+				.done();
+		}
+
+		if (params.action === "delete_post") {
+			if (!params.post_url?.trim()) {
+				throw new ToolError("Action 'delete_post' requires 'post_url'.");
+			}
+			await this.#confirmExternalWrite(
+				"delete_post",
+				`Delete LinkedIn post?\n${params.post_url.trim()}`,
+				params.confirm_token,
+				context,
+				signal,
+			);
+			const res = await deleteLinkedInPost({
+				profileDir: this.#profileDir,
+				postUrl: params.post_url,
+			});
+			return toolResult<Record<string, unknown>>({ deleted: true, postUrl: res.postUrl })
+				.text(`Deleted LinkedIn post (${res.postUrl}).`)
 				.done();
 		}
 

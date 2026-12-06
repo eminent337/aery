@@ -1026,4 +1026,24 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(deleted).toEqual({ id: "m-draft-1", deleted: true });
 		expect(calls.some(c => c.url.endsWith("/drafts/d-real-1") && c.method === "DELETE")).toBe(true);
 	});
+
+	test("GmailTool exposes edit_draft and WhatsAppTool validates & gates edit_message / delete_message", async () => {
+		const gmail = new GmailTool({ cwd: process.cwd() } as ToolSession);
+		expect(gmail.parameters.shape.action.options).toContain("edit_draft");
+		await expect(gmail.execute("g-ed-1", { action: "edit_draft" })).rejects.toThrow(/requires 'message_id'/);
+		await expect(gmail.execute("g-ed-2", { action: "edit_draft", message_id: "m1" })).rejects.toThrow(
+			/requires at least one of 'to', 'subject', or 'body'/,
+		);
+
+		const waDir = makeTempDir("aery-wa-edit-del-");
+		fs.writeFileSync(path.join(waDir, "creds.json"), JSON.stringify({ me: { id: "233550000001:1@s.whatsapp.net" } }));
+		const wa = new WhatsAppTool(undefined, waDir);
+		expect(wa.parameters.shape.action.options).toContain("edit_message");
+		expect(wa.parameters.shape.action.options).toContain("delete_message");
+		await expect(wa.execute("w-ed-1", { action: "edit_message" })).rejects.toThrow(/requires 'message_id'/);
+		await expect(wa.execute("w-ed-2", { action: "edit_message", message_id: "msg1" })).rejects.toThrow(/requires 'text'/);
+		await expect(
+			wa.execute("w-ed-3", { action: "delete_message", to: "+233559999999", message_id: "msg1" }),
+		).rejects.toThrow(/blocked by TrustGate/);
+	});
 });

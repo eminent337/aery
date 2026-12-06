@@ -14,6 +14,8 @@ import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
 	allowReadableWhatsAppChat,
+	deleteWhatsAppMessage,
+	editWhatsAppMessage,
 	getSelfWhatsAppJid,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
@@ -56,13 +58,16 @@ const whatsappSchema = z.object({
 		"send_self",
 		"send",
 		"send_file",
+		"edit_message",
+		"delete_message",
 	] as const),
 	chat: z
 		.string()
 		.optional()
 		.describe("Chat/group name (e.g. 'MM20 Alumni'), phone number, or JID for read_messages, allow_read, or revoke_read"),
-	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file"),
-	text: z.string().optional().describe("Message text for send/send_self, or optional caption for send_file"),
+	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file, edit_message, or delete_message"),
+	message_id: z.string().optional().describe("Sent message ID for action='edit_message' or 'delete_message'"),
+	text: z.string().optional().describe("Message text for send/send_self/edit_message, or optional caption for send_file"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
 	query: z.string().optional().describe("Optional name/phone filter for action='list_chats'"),
 	limit: z.number().int().min(1).max(100).optional().describe("Max chats/messages to return (default 25/20)"),
@@ -285,7 +290,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				.map(m => {
 					const ts = new Date(m.timestamp).toISOString().replace("T", " ").slice(0, 16);
 					const who = m.fromMe ? "You" : m.sender;
-					return `[${ts}] ${who}: ${m.text}`;
+					const idTag = m.id ? ` [id=${m.id}]` : "";
+					return `[${ts}]${idTag} ${who}: ${m.text}`;
 				})
 				.join("\n");
 			return toolResult<Record<string, unknown>>({
@@ -350,6 +356,59 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				.done();
 		}
 
+		if (params.action === "edit_message" || params.action === "delete_message") {
+			if (!params.message_id?.trim()) {
+				throw new ToolError(`Action '${params.action}' requires 'message_id'.`);
+			}
+			const targetJid = params.to?.trim() ? normalizeWhatsAppJid(params.to) : selfJid;
+			if (!targetJid) {
+				throw new ToolError(`Action '${params.action}' requires 'to' (phone number or JID).`);
+			}
+			if (params.action === "edit_message" && !params.text?.trim()) {
+				throw new ToolError("Action 'edit_message' requires 'text' with the updated message.");
+			}
+			const isSelf = Boolean(selfJid && targetJid === selfJid);
+			if (!isSelf) {
+				const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+				const gate = new TrustGate({ rules });
+				const decision = gate.evaluate(
+					{ action: "whatsapp:send", args: { to: targetJid }, confirmToken: params.confirm_token },
+					"confirm",
+				);
+				if (decision.status !== "allowed") {
+					if (context?.hasUI && context.ui) {
+						const label = params.action === "edit_message" ? "edit WhatsApp message in" : "delete WhatsApp message in";
+						const ALLOW = `✓ ${label} ${targetJid}`;
+						const choice = await context.ui.select(`Allow Aery to ${label} ${targetJid}?`, [ALLOW, "✖ Cancel"], { signal });
+						if (choice !== ALLOW) {
+							throw new ToolError(`User cancelled WhatsApp ${params.action} for ${targetJid}.`);
+						}
+					} else {
+						throw new ToolError(`WhatsApp ${params.action} for ${targetJid} blocked by TrustGate (${decision.reason}).`);
+					}
+				}
+			}
+			if (params.action === "edit_message") {
+				const res = await editWhatsAppMessage({
+					authDir: this.#authDir,
+					to: targetJid,
+					messageId: params.message_id,
+					text: params.text!.trim(),
+				});
+				return toolResult<Record<string, unknown>>({ edited: true, jid: res.jid, messageId: res.messageId })
+					.text(`Edited WhatsApp message ${res.messageId} in ${res.jid}.`)
+					.done();
+			}
+			const res = await deleteWhatsAppMessage({
+				authDir: this.#authDir,
+				to: targetJid,
+				messageId: params.message_id,
+			});
+			return toolResult<Record<string, unknown>>({ deleted: true, jid: res.jid, messageId: res.messageId })
+				.text(`Deleted WhatsApp message ${res.messageId} in ${res.jid}.`)
+				.done();
+		}
+
 		const messageText = params.text?.trim();
 		if (!messageText) {
 			throw new ToolError("Missing required 'text' parameter.");
@@ -364,8 +423,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				to: selfJid,
 				text: messageText,
 			});
-			return toolResult<Record<string, unknown>>({ sent: true, jid: sent.jid })
-				.text(`Sent WhatsApp message to yourself (${sent.jid}).`)
+			return toolResult<Record<string, unknown>>({ sent: true, jid: sent.jid, messageId: sent.messageId })
+				.text(`Sent WhatsApp message${sent.messageId ? ` [id=${sent.messageId}]` : ""} to yourself (${sent.jid}).`)
 				.done();
 		}
 
@@ -410,8 +469,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			to: targetJid,
 			text: messageText,
 		});
-		return toolResult<Record<string, unknown>>({ sent: true, jid: sent.jid })
-			.text(`Sent WhatsApp message to ${sent.jid}.`)
+		return toolResult<Record<string, unknown>>({ sent: true, jid: sent.jid, messageId: sent.messageId })
+			.text(`Sent WhatsApp message${sent.messageId ? ` [id=${sent.messageId}]` : ""} to ${sent.jid}.`)
 			.done();
 	}
 }

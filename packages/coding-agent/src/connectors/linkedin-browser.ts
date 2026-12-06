@@ -1016,6 +1016,129 @@ export async function deleteLinkedInExperience(options: {
 	});
 }
 
+export interface LinkedInSkillSummary {
+	id: string;
+	editUrl: string;
+	name: string;
+}
+
+export async function listLinkedInSkills(options: {
+	profileDir: string;
+}): Promise<LinkedInSkillSummary[]> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		await page.goto(`${base}details/skills/`, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await page.waitForSelector('main a[href*="/details/skills/edit/forms/"]', { timeout: 15_000 }).catch(() => {});
+		await new Promise(r => setTimeout(r, 800));
+		await assertLinkedInReady(page);
+		return page.evaluate(() => {
+			const links = Array.from(document.querySelectorAll('main a[href*="/details/skills/edit/forms/"]')) as HTMLAnchorElement[];
+			const seen = new Set<string>();
+			const out: LinkedInSkillSummary[] = [];
+			for (const a of links) {
+				const href = a.href.split("?")[0];
+				if (!href || seen.has(href)) continue;
+				seen.add(href);
+				const idMatch = href.match(/\/edit\/forms\/([^/]+)\/?$/);
+				const id = idMatch?.[1] ?? href;
+				const aria = (a.getAttribute("aria-label") ?? "").replace(/^Edit\s+/i, "").replace(/\s+skill$/i, "").trim();
+				out.push({ id, editUrl: href, name: aria || id });
+			}
+			return out;
+		});
+	});
+}
+
+export async function deleteLinkedInSkill(options: {
+	profileDir: string;
+	skillIdOrUrl: string;
+}): Promise<{ deleted: boolean; editUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		const base = await resolveLinkedInProfileBase(page, options.profileDir);
+		const raw = options.skillIdOrUrl.trim();
+		const editUrl = /^https?:\/\//i.test(raw) ? raw : `${base}details/skills/edit/forms/${encodeURIComponent(raw)}/`;
+		await page.goto(editUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		const deadline = Date.now() + 15_000;
+		let clickedDelete = false;
+		while (Date.now() < deadline && !clickedDelete) {
+			clickedDelete = await page.evaluate(() => {
+				const btns = Array.from(document.querySelectorAll("button"));
+				const delBtn = btns.find(
+					b => /^(delete skill|delete)$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0,
+				);
+				if (delBtn instanceof HTMLElement) {
+					delBtn.scrollIntoView({ block: "center" });
+					delBtn.click();
+					return true;
+				}
+				return false;
+			});
+			if (!clickedDelete) await new Promise(r => setTimeout(r, 250));
+		}
+		await assertLinkedInReady(page);
+		if (!clickedDelete) {
+			throw new Error(`Could not find 'Delete skill' button on ${editUrl}.`);
+		}
+		await new Promise(r => setTimeout(r, 700));
+		await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll('div[role="dialog"] button, button'));
+			const confirmBtn = btns.find(b => /^delete$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
+			if (confirmBtn instanceof HTMLElement) confirmBtn.click();
+		});
+		await new Promise(r => setTimeout(r, 1_800));
+		return { deleted: true, editUrl };
+	});
+}
+
+export async function deleteLinkedInPost(options: {
+	profileDir: string;
+	postUrl: string;
+}): Promise<{ deleted: boolean; postUrl: string }> {
+	return withLinkedInPage(options.profileDir, async page => {
+		await page.goto(options.postUrl.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		await page
+			.waitForSelector('[data-view-name="feed-control-menu"], button[aria-label*="Open control menu" i]', { timeout: 15_000 })
+			.catch(() => {});
+		await assertLinkedInReady(page);
+		const openedMenu = await page.evaluate(() => {
+			const btn = document.querySelector(
+				'[data-view-name="feed-control-menu"] button, [data-view-name="feed-control-menu"], button[aria-label*="Open control menu" i], button[aria-label*="More actions" i]',
+			);
+			if (btn instanceof HTMLElement && btn.getBoundingClientRect().width > 0) {
+				btn.click();
+				return true;
+			}
+			return false;
+		});
+		if (!openedMenu) {
+			throw new Error(`Could not find post menu button on ${options.postUrl}`);
+		}
+		await new Promise(r => setTimeout(r, 700));
+		const clickedDelete = await page.evaluate(() => {
+			const items = Array.from(document.querySelectorAll('[role="menuitem"], li, button, div[role="button"], span'));
+			const del = items.find(
+				el => /^delete( post)?$/i.test((el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
+			);
+			if (del instanceof HTMLElement) {
+				del.click();
+				return true;
+			}
+			return false;
+		});
+		if (!clickedDelete) {
+			throw new Error(`Could not find 'Delete post' option in menu on ${options.postUrl}`);
+		}
+		await new Promise(r => setTimeout(r, 700));
+		await page.evaluate(() => {
+			const btns = Array.from(document.querySelectorAll('div[role="dialog"] button, button'));
+			const confirmBtn = btns.find(b => /^delete$/i.test((b.textContent ?? "").trim()) && b.getBoundingClientRect().width > 0);
+			if (confirmBtn instanceof HTMLElement) confirmBtn.click();
+		});
+		await new Promise(r => setTimeout(r, 1_800));
+		return { deleted: true, postUrl: options.postUrl.trim() };
+	});
+}
+
 export interface LinkedInFeedPost {
 	author: string;
 	text: string;

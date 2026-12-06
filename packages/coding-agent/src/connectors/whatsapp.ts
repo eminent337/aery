@@ -694,22 +694,24 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	readonly #sentMessageIds = new Set<string>();
 	readonly #processedMessageIds = new Set<string>();
 
-	async sendMessage(jid: string, text: string): Promise<void> {
-		await this.sendRawContent(jid, { text });
+	async sendMessage(jid: string, text: string): Promise<string> {
+		return this.sendRawContent(jid, { text });
 	}
 
-	async sendRawContent(jid: string, content: Record<string, unknown>): Promise<void> {
+	async sendRawContent(jid: string, content: Record<string, unknown>): Promise<string> {
 		if (!this.#sock?.sendMessage) {
 			throw new Error("WhatsApp socket is not connected.");
 		}
 		const sent = (await this.#sock.sendMessage(jid, content)) as { key?: { id?: string } } | undefined;
-		if (sent?.key?.id) {
-			this.#sentMessageIds.add(sent.key.id);
+		const id = sent?.key?.id ?? "";
+		if (id) {
+			this.#sentMessageIds.add(id);
 			if (this.#sentMessageIds.size > 200) {
 				const first = this.#sentMessageIds.values().next().value;
 				if (first) this.#sentMessageIds.delete(first);
 			}
 		}
+		return id;
 	}
 
 	async fetchGroups(): Promise<WhatsAppChatSummary[]> {
@@ -955,16 +957,12 @@ export async function startLiveWhatsAppListener(options: {
  * Send a WhatsApp message using the active live listener socket if running, or
  * a clean one-shot connection if idle.
  */
-export async function sendWhatsAppMessage(options: {
-	authDir: string;
-	to: string;
-	text: string;
-	moduleLoader?: () => Promise<unknown>;
-}): Promise<{ jid: string }> {
-	const jid = normalizeWhatsAppJid(options.to);
+async function withWhatsAppAdapter<T>(
+	options: { authDir: string; moduleLoader?: () => Promise<unknown> },
+	fn: (adapter: BaileysWhatsAppAdapter) => Promise<T>,
+): Promise<T> {
 	if (activeLiveWhatsAppRunning && activeLiveWhatsAppAdapter?.isConnected()) {
-		await activeLiveWhatsAppAdapter.sendMessage(jid, options.text);
-		return { jid };
+		return fn(activeLiveWhatsAppAdapter);
 	}
 	if (!getWhatsAppAuthStatus(options.authDir).linked) {
 		throw new Error("WhatsApp is not linked. Pair in /settings -> Connect -> WhatsApp first.");
@@ -992,13 +990,58 @@ export async function sendWhatsAppMessage(options: {
 					reject(err);
 				});
 		});
-		await adapter.sendMessage(jid, options.text);
+		const out = await fn(adapter);
 		// Brief flush window so WhatsApp servers acknowledge the frame before closing.
 		await new Promise(r => setTimeout(r, 1_500));
-		return { jid };
+		return out;
 	} finally {
 		await adapter.disconnect().catch(() => {});
 	}
+}
+
+export async function sendWhatsAppMessage(options: {
+	authDir: string;
+	to: string;
+	text: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; messageId: string }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const messageId = await withWhatsAppAdapter(options, adapter => adapter.sendMessage(jid, options.text));
+	return { jid, messageId };
+}
+
+export async function editWhatsAppMessage(options: {
+	authDir: string;
+	to: string;
+	messageId: string;
+	text: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; messageId: string; edited: boolean }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const cleanId = options.messageId.trim();
+	await withWhatsAppAdapter(options, adapter =>
+		adapter.sendRawContent(jid, {
+			text: options.text,
+			edit: { remoteJid: jid, fromMe: true, id: cleanId },
+		}),
+	);
+	return { jid, messageId: cleanId, edited: true };
+}
+
+export async function deleteWhatsAppMessage(options: {
+	authDir: string;
+	to: string;
+	messageId: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; messageId: string; deleted: boolean }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const cleanId = options.messageId.trim();
+	await withWhatsAppAdapter(options, adapter =>
+		adapter.sendRawContent(jid, {
+			delete: { remoteJid: jid, fromMe: true, id: cleanId },
+		}),
+	);
+	return { jid, messageId: cleanId, deleted: true };
 }
 
 export function getWhatsAppAuthStatus(authDir: string): { linked: boolean; authDir: string } {

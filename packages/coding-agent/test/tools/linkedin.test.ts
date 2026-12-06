@@ -205,4 +205,34 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts[0]).toContain('Save edits to LinkedIn Experience "12345"?');
 		expect(prompts[1]).toContain('Delete LinkedIn Experience "12345"?');
 	});
+
+	it("validates and gates delete_skill and delete_post behind 1-click approval", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool(undefined, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		await expect(tool.execute("k0", { action: "delete_skill" })).rejects.toThrow(/requires 'skill_id'/);
+		await expect(tool.execute("k1", { action: "delete_post" })).rejects.toThrow(/requires 'post_url'/);
+
+		await expect(
+			tool.execute("k2", { action: "delete_skill", skill_id: "21" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn delete_skill.");
+		await expect(
+			tool.execute("k3", { action: "delete_post", post_url: "https://linkedin.com/feed/update/1" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn delete_post.");
+
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]).toContain('Delete LinkedIn skill "21"?');
+		expect(prompts[1]).toContain("Delete LinkedIn post?");
+	});
 });
