@@ -302,7 +302,9 @@ For these, call the tool first to preview, then present the confirmation to the 
 - `ai_resume_session` — Resume a different session
 - `ai_marketplace` — Browse marketplace extensions
 - `ai_autonomous` — Manage autonomous mode
-- `ai_cron_manage` — Add or remove cron jobs
+- `ai_cron_manage` — Create, list, enable, disable, or remove recurring cron automations
+- `ai_swarm_watch` — Monitor active subagents/workers, detect stalled workers, and write swarm `view.json` overview
+- `render_widget` — Generate and serve interactive HTML/CSS/JS widgets (charts, diagrams, dashboards) on WebHub (`/widgets/<id>.html`)
 - `ai_mcp_manage` — Manage MCP servers
 - `ai_plugin_manage` — Enable or disable plugins
 - `ai_refine` — Run refinement or rollback
