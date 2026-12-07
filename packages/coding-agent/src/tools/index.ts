@@ -88,6 +88,7 @@ import { GraphTool } from "./graph";
 import { GrindTool } from "./grind";
 import { HandoffTool } from "./handoff";
 import { InspectImageTool } from "./inspect-image";
+import { RenderWidgetTool } from "./render-widget";
 import { InvokeSubagentTool } from "./invoke-subagent";
 import { IrcTool } from "./irc";
 import { JobTool } from "./job";
@@ -181,6 +182,7 @@ import {
 	ShakeContextTool,
 	ShowGoalTool,
 	ShowModelTool,
+	SwarmWatchTool,
 	ShowSessionTool,
 	ShowToolsTool,
 	ShowUsageTool,
@@ -843,6 +845,8 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	ai_export_dump: s => new ExportDumpTool(s),
 	ai_copy: s => new CopyTool(s),
 	ai_schedule_manage: s => new ScheduleManageTool(s),
+	ai_swarm_watch: () => new SwarmWatchTool(),
+	render_widget: s => new RenderWidgetTool(s),
 	ai_browser: s => new BrowserModeTool(s),
 	ai_ssh: s => new SSHManageTool(s),
 	ai_connect: s => new ConnectTool(s),

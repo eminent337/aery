@@ -30,4 +30,10 @@ describe("CLI Flags Parity with Google Antigravity (agy)", () => {
 		expect(parsed.hub).toBe(true);
 		expect(parsed.remoteControl).toBe(true);
 	});
+
+	it("parses --settings inline JSON or file path", () => {
+		const inline = '{"defaultThinkingLevel":"high","compaction":{"idleEnabled":false}}';
+		const parsed = parseArgs(["--settings", inline]);
+		expect(parsed.settings).toBe(inline);
+	});
 });

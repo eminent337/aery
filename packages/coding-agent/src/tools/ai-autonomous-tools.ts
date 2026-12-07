@@ -16,10 +16,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aery-core";
-import { getProjectDir } from "@aryee337/aery-utils";
+import { getAgentDir, getProjectDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import { getGlobalCronScheduler } from "../cron/scheduler";
 import { PluginManager } from "../extensibility/plugins/manager";
+import { buildSwarmView, writeSwarmViewFile } from "../hub/swarm-narrator";
+import { AgentRegistry } from "../registry/agent-registry";
 import { globalScheduler } from "../task/schedule/scheduler";
 import type { ToolSession } from "./index";
 import { resolveToCwd } from "./path-utils";
@@ -980,20 +982,22 @@ export class LoopModeTool implements AgentTool<typeof loopSchema> {
 }
 
 const cronManageSchema = confirmSchema.extend({
-	action: z.enum(["add", "remove"]),
-	schedule: z.string().optional(),
-	sessionId: z.string().optional(),
-	jobId: z.string().optional(),
+	action: z.enum(["add", "remove", "enable", "disable", "list"]),
+	schedule: z.string().optional().describe("5-field cron expression (e.g. '0 9 * * *')"),
+	cron: z.string().optional().describe("Alias for schedule"),
+	sessionId: z.string().optional().describe("Target session ID (defaults to current session)"),
+	jobId: z.string().optional().describe("Cron job ID for remove/enable/disable"),
+	prompt: z.string().optional().describe("Optional task description/prompt for this automation"),
 });
 export class CronManageTool implements AgentTool<typeof cronManageSchema> {
 	readonly name = "ai_cron_manage";
 	readonly approval = "read" as const;
 	readonly label = "Manage Cron";
-	readonly description = "Add or remove cron jobs.";
+	readonly description = "Create, list, enable, disable, or remove recurring cron automations.";
 	readonly parameters = cronManageSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Manage cron jobs (requires confirmation)";
+	readonly summary = "Manage recurring cron automations (requires confirmation on writes)";
 	static createIf(session: ToolSession): CronManageTool | null {
 		return new CronManageTool(session);
 	}
@@ -1005,26 +1009,50 @@ export class CronManageTool implements AgentTool<typeof cronManageSchema> {
 		_onUpdate?: unknown,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult> {
-		if (!params.confirmed) {
+		if (params.action !== "list" && !params.confirmed) {
 			const gate = await confirmGate(context, params, `Cron: ${params.action}?`);
 			if (gate) return gate;
 		}
 		try {
 			const store = getGlobalCronScheduler().store;
 			switch (params.action) {
+				case "list": {
+					const jobs = await store.list();
+					if (jobs.length === 0) return successResult("No cron jobs scheduled.");
+					return successResult(
+						jobs
+							.map(
+								j =>
+									`- [${j.id}] "${j.schedule}" enabled=${j.enabled} session=${j.sessionId}${j.prompt ? ` prompt="${j.prompt.slice(0, 80)}"` : ""}`,
+							)
+							.join("\n"),
+					);
+				}
 				case "add": {
-					if (!params.schedule || !params.sessionId) {
-						return successResult("Cron add requires `schedule` (cron expression) and `sessionId`.");
+					const expr = (params.schedule ?? params.cron)?.trim();
+					const targetSession = params.sessionId?.trim() || this.session.getSessionId?.() || "default";
+					if (!expr) {
+						return successResult("Cron add requires `schedule` (5-field cron expression, e.g. '0 9 * * *').");
 					}
 					const job = await store.create({
-						schedule: params.schedule,
-						sessionId: params.sessionId,
+						schedule: expr,
+						sessionId: targetSession,
 						deliveryMode: "follow_up",
 						enabled: true,
-					});
+						...(params.prompt?.trim() ? { prompt: params.prompt.trim() } : {}),
+					} as Parameters<typeof store.create>[0]);
 					return successResult(
-						`Scheduled cron job ${job.id}: "${params.schedule}" -> session ${params.sessionId}`,
+						`Scheduled cron job ${job.id}: "${expr}" -> session ${targetSession}${params.prompt ? ` (${params.prompt.trim().slice(0, 80)})` : ""}`,
 					);
+				}
+				case "enable":
+				case "disable": {
+					if (!params.jobId) return successResult(`Cron ${params.action} requires \`jobId\`.`);
+					const enabled = params.action === "enable";
+					const updated = await store.update(params.jobId, { enabled });
+					return updated
+						? successResult(`Cron job ${params.jobId} ${enabled ? "enabled" : "disabled"}.`)
+						: successResult(`Cron job ${params.jobId} not found.`);
 				}
 				case "remove": {
 					if (!params.jobId) return successResult("Cron remove requires `jobId`.");
@@ -2164,5 +2192,59 @@ export class ExecuteSlashTool implements AgentTool<typeof executeSlashSchema> {
 		return res.ok
 			? successResult(res.output ?? `Command '${fullCmd}' executed successfully.`)
 			: successResult(res.error ?? `Execution of '${fullCmd}' failed.`);
+	}
+}
+
+const swarmWatchSchema = z.object({
+	stall_threshold_ms: z.number().int().min(5_000).optional().describe("Idle threshold in ms before marking a running subagent stalled (default 90000)"),
+	write_view: z.boolean().optional().describe("Write structured view.json under ~/.aery/agent/swarm_view/view.json (default true)"),
+});
+
+export class SwarmWatchTool implements AgentTool<typeof swarmWatchSchema> {
+	readonly name = "ai_swarm_watch";
+	readonly approval = "read" as const;
+	readonly label = "Swarm Narrator & Monitor";
+	readonly description =
+		"Inspect all active subagent workers, detect stalled workers, and generate a structured swarm overview (view.json).";
+	readonly parameters = swarmWatchSchema;
+	readonly strict = true;
+	readonly loadMode = "essential";
+	readonly summary = "Monitor swarm/subagent progress and detect stalled workers";
+	static createIf(_session: ToolSession): SwarmWatchTool {
+		return new SwarmWatchTool();
+	}
+	async execute(_id: string, params: z.infer<typeof swarmWatchSchema>): Promise<AgentToolResult> {
+		const view = buildSwarmView(AgentRegistry.global().list(), {
+			stallThresholdMs: params.stall_threshold_ms,
+		});
+		let viewPath: string | undefined;
+		if (params.write_view !== false) {
+			viewPath = writeSwarmViewFile(getAgentDir(), view);
+		}
+		const lines = [
+			`Swarm Overview: ${view.headline}`,
+			...(view.attention.length > 0
+				? [
+						"",
+						"Attention Needed:",
+						...view.attention.map(a => `- [${a.severity.toUpperCase()}] ${a.title} - ${a.why}`),
+					]
+				: []),
+			...(view.workers.length > 0
+				? [
+						"",
+						"Workers:",
+						...view.workers.map(
+							w =>
+								`- ${w.displayName || w.id} (${w.kind}, ${w.status}${w.stalled ? ", STALLED" : ""}${w.currentTool ? `, tool=${w.currentTool}` : ""})`,
+						),
+					]
+				: []),
+			...(viewPath ? ["", `Overview JSON: ${viewPath}`] : []),
+		];
+		return {
+			content: [{ type: "text", text: lines.join("\n") }],
+			details: { view, ...(viewPath ? { viewPath } : {}) },
+		};
 	}
 }

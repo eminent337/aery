@@ -5,15 +5,25 @@
  * sidecar daemon monitoring, and speculative worktree battle inspection.
  */
 
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
+import { getAgentDir } from "@aryee337/aery-utils";
 import type { Server, ServerWebSocket } from "bun";
 import { AgentRegistry } from "../registry/agent-registry";
 import { SidecarManager } from "../sidecars/sidecar-manager";
 import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
+import { buildSwarmView } from "./swarm-narrator";
 import type { HubConfig, HubEventMessage } from "./types";
 
 export class WebHubServer {
+	private static activeBaseUrl: string | undefined;
+
+	public static getActiveBaseUrl(): string | undefined {
+		return WebHubServer.activeBaseUrl;
+	}
+
 	private server?: Server<unknown>;
 	private clients = new Set<ServerWebSocket<unknown>>();
 	private projectorViewers = new Map<ServerWebSocket<unknown>, string>();
@@ -81,6 +91,11 @@ export class WebHubServer {
 					return Response.json(agents);
 				}
 
+				if (url.pathname === "/api/swarm") {
+					const view = buildSwarmView(AgentRegistry.global().list());
+					return Response.json(view);
+				}
+
 				if (url.pathname === "/api/sidecars") {
 					const sidecars = sidecarManager.list();
 					return Response.json(sidecars);
@@ -128,6 +143,34 @@ export class WebHubServer {
 					return new Response(renderProjectorHtml(), {
 						headers: { "Content-Type": "text/html; charset=utf-8" },
 					});
+				}
+
+				if (url.pathname === "/widgets" || url.pathname === "/widgets/") {
+					const widgetsDir = path.join(getAgentDir(), "widgets");
+					const files = fs.existsSync(widgetsDir)
+						? fs.readdirSync(widgetsDir).filter(f => f.endsWith(".html"))
+						: [];
+					const items = files
+						.map(f => `<li><a href="/widgets/${encodeURIComponent(f)}">${f}</a></li>`)
+						.join("");
+					return new Response(
+						`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Aery Widgets</title></head><body style="font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:24px"><h1>Aery Generative UI Widgets</h1>${items ? `<ul>${items}</ul>` : "<p>No widgets rendered yet.</p>"}</body></html>`,
+						{ headers: { "Content-Type": "text/html; charset=utf-8" } },
+					);
+				}
+
+				if (url.pathname.startsWith("/widgets/")) {
+					const rawName = decodeURIComponent(url.pathname.slice("/widgets/".length));
+					const safeName = path.basename(rawName);
+					if (safeName && safeName.endsWith(".html") && safeName === rawName) {
+						const widgetPath = path.join(getAgentDir(), "widgets", safeName);
+						if (fs.existsSync(widgetPath)) {
+							return new Response(fs.readFileSync(widgetPath, "utf8"), {
+								headers: { "Content-Type": "text/html; charset=utf-8" },
+							});
+						}
+					}
+					return new Response("Widget Not Found", { status: 404 });
 				}
 
 				// Dashboard HTML
@@ -211,9 +254,11 @@ export class WebHubServer {
 		}
 
 		const actualPort = this.server.port ?? this.config.port;
+		const url = `http://${this.config.host}:${actualPort}`;
+		WebHubServer.activeBaseUrl = url;
 		return {
 			port: actualPort,
-			url: `http://${this.config.host}:${actualPort}`,
+			url,
 		};
 	}
 

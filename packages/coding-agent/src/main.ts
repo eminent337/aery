@@ -894,6 +894,30 @@ export async function runRootCommand(
 
 	let cwd = getProjectDir();
 	const settingsInstance = deps.settings ?? (await logger.time("settings:init", Settings.init, { cwd }));
+	if (parsedArgs.settings) {
+		try {
+			const raw = parsedArgs.settings.trim();
+			const jsonText = raw.startsWith("{") ? raw : fs.readFileSync(path.resolve(cwd, raw), "utf8");
+			const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const flatten = (obj: Record<string, unknown>, prefix = "") => {
+					for (const [k, v] of Object.entries(obj)) {
+						const keyPath = prefix ? `${prefix}.${k}` : k;
+						if (v && typeof v === "object" && !Array.isArray(v)) {
+							flatten(v as Record<string, unknown>, keyPath);
+						} else {
+							settingsInstance.override(keyPath as any, v as any);
+						}
+					}
+				};
+				flatten(parsed);
+			}
+		} catch (err) {
+			logger.warn("Failed to apply --settings override", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
 	if (parsedArgs.approvalMode) {
 		// Runtime override (not persisted): every settings.get("tools.approvalMode") downstream
 		// sees this value. The wrapper still honours --auto-approve / --yolo on top of it.

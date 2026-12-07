@@ -61,6 +61,7 @@ export interface Args {
 	disallowedTools?: string[];
 	bare?: boolean;
 	bg?: boolean;
+	settings?: string;
 	messages: string[];
 	fileArgs: string[];
 	/** Unknown flags (potentially extension flags) - map of flag name to value */
@@ -263,6 +264,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.hub = true;
 		} else if (arg === "--remote-control") {
 			result.remoteControl = true;
+		} else if (arg === "--settings" && i + 1 < args.length) {
+			result.settings = args[++i];
 		} else if (arg === "--approval-mode" && i + 1 < args.length) {
 			const mode = args[++i];
 			if (mode === "always-ask" || mode === "write" || mode === "yolo" || mode === "proceed-in-sandbox") {
