@@ -305,6 +305,7 @@ For these, call the tool first to preview, then present the confirmation to the 
 - `ai_cron_manage` — Create, list, enable, disable, or remove recurring cron automations
 - `ai_swarm_watch` — Monitor active subagents/workers, detect stalled workers, and write swarm `view.json` overview
 - `render_widget` — Generate and serve interactive HTML/CSS/JS widgets (charts, diagrams, dashboards) on WebHub (`/widgets/<id>.html`)
+- `colab` — Run Python notebooks on Google Colab cloud GPUs/TPUs (`t4`, `l4`, `a100`, `tpu`) with live Browsercast streaming, or author local `.ipynb` notebooks
 - `ai_mcp_manage` — Manage MCP servers
 - `ai_plugin_manage` — Enable or disable plugins
 - `ai_refine` — Run refinement or rollback

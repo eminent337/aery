@@ -58,6 +58,7 @@ import { OwnerMemoryTool } from "./owner-memory";
 import { PersonalAppsTool } from "./personal-apps";
 import { GmailTool } from "./gmail";
 import { LinkedInTool } from "./linkedin";
+import { ColabTool } from "./colab";
 import { RunWorkflowTool } from "./run-workflow";
 import { WhatsAppTool } from "./whatsapp";
 import { ProactivityWatchTool } from "./proactivity-watch";
@@ -847,6 +848,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	ai_schedule_manage: s => new ScheduleManageTool(s),
 	ai_swarm_watch: () => new SwarmWatchTool(),
 	render_widget: s => new RenderWidgetTool(s),
+	colab: s => new ColabTool(s),
 	ai_browser: s => new BrowserModeTool(s),
 	ai_ssh: s => new SSHManageTool(s),
 	ai_connect: s => new ConnectTool(s),
