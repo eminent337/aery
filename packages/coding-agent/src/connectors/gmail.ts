@@ -687,6 +687,33 @@ export class GmailClient {
 		throw new Error("Native Gmail Schedule Send requires Browser Sign-In mode (/settings -> Connect -> Gmail).");
 	}
 
+	async listScheduled(maxResults = 15): Promise<GmailMessageSummary[]> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.listScheduled(maxResults);
+		return this.searchMessages({ query: "in:scheduled", maxResults });
+	}
+
+	async cancelScheduled(messageId: string): Promise<{ id: string; convertedToDraft: boolean }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.cancelScheduled(messageId);
+		throw new Error("Action 'cancel_scheduled' requires a connected Gmail Browser session (/settings -> Connect -> Gmail).");
+	}
+
+	async editScheduled(options: {
+		messageId: string;
+		to?: string;
+		cc?: string;
+		bcc?: string;
+		subject?: string;
+		body?: string;
+		attachments?: string[];
+		sendAt?: string;
+	}): Promise<{ id: string; scheduledFor?: string; mode: "scheduled" | "draft" }> {
+		const browser = this.#getBrowserClient();
+		if (browser) return browser.editScheduled(options);
+		throw new Error("Action 'edit_scheduled' requires a connected Gmail Browser session (/settings -> Connect -> Gmail).");
+	}
+
 	async replyMessage(options: {
 		messageId: string;
 		body: string;

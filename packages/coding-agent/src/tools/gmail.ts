@@ -347,10 +347,7 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 			}
 
 			case "list_scheduled": {
-				const messages =
-					client instanceof GmailBrowserClient
-						? await client.listScheduled(params.max_results ?? 15)
-						: await client.searchMessages({ query: "in:scheduled", maxResults: params.max_results ?? 15 });
+				const messages = await client.listScheduled(params.max_results ?? 15);
 				if (messages.length === 0) {
 					return toolResult<GmailToolDetails>({ action: "list_scheduled", count: 0 })
 						.text("No scheduled Gmail messages found.")
@@ -368,9 +365,6 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				if (!params.message_id?.trim()) {
 					throw new ToolError("Action 'cancel_scheduled' requires 'message_id' (from list_scheduled).");
 				}
-				if (!(client instanceof GmailBrowserClient)) {
-					throw new ToolError("Action 'cancel_scheduled' requires a connected Gmail Browser session.");
-				}
 				const res = await client.cancelScheduled(params.message_id);
 				return toolResult<GmailToolDetails>({ action: "cancel_scheduled", messageId: res.id })
 					.text(`Cancelled scheduled send for ${res.id} and converted it back to an editable draft.`)
@@ -380,9 +374,6 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 			case "edit_scheduled": {
 				if (!params.message_id?.trim()) {
 					throw new ToolError("Action 'edit_scheduled' requires 'message_id' (from list_scheduled).");
-				}
-				if (!(client instanceof GmailBrowserClient)) {
-					throw new ToolError("Action 'edit_scheduled' requires a connected Gmail Browser session.");
 				}
 				const res = await client.editScheduled({
 					messageId: params.message_id,
