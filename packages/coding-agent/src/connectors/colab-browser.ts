@@ -269,15 +269,34 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 	}
 }
 
+async function dismissColabDialogsIfPresent(page: Page): Promise<void> {
+	await page
+		.evaluate(() => {
+			const doc = document as any;
+			const buttons = Array.from(
+				doc.querySelectorAll("button, md-text-button, md-filled-button, mwc-button, paper-button") as Iterable<any>,
+			);
+			for (const btn of buttons) {
+				const txt = String(btn.textContent ?? btn.getAttribute?.("aria-label") ?? "").trim();
+				if (/^(agree|run anyway|ok|got it)$/i.test(txt) && btn.getBoundingClientRect().width > 0) {
+					if (typeof btn.click === "function") btn.click();
+				}
+			}
+		})
+		.catch(() => {});
+}
+
 async function waitForColabNotebookLoaded(page: Page, timeoutMs = 25_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		await assertColabReady(page);
+		await dismissColabDialogsIfPresent(page);
 		const ready = await page
 			.evaluate(() => Boolean((document as any).querySelector(".cell, colab-cell, #toolbar-add-code, .monaco-editor")))
 			.catch(() => false);
 		if (ready) {
 			await new Promise(r => setTimeout(r, 800));
+			await dismissColabDialogsIfPresent(page);
 			return;
 		}
 		await new Promise(r => setTimeout(r, 400));
@@ -299,6 +318,41 @@ export async function openColabNotebook(options: {
 	});
 }
 
+async function findCenterMatching(
+	page: Page,
+	selector: string,
+	patternSource: string,
+): Promise<{ x: number; y: number } | null> {
+	return page.evaluate(
+		(sel: string, pat: string) => {
+			const re = new RegExp(pat, "i");
+			let best: { x: number; y: number; area: number } | null = null;
+			const visit = (root: any): void => {
+				if (!root?.querySelectorAll) return;
+				const nodes = Array.from(root.querySelectorAll(sel) as Iterable<any>);
+				for (const el of nodes) {
+					const txt = String(el.innerText ?? el.textContent ?? el.getAttribute?.("aria-label") ?? "").trim();
+					const rect = el.getBoundingClientRect?.();
+					if (rect && rect.width > 0 && rect.height > 0 && re.test(txt)) {
+						const area = rect.width * rect.height;
+						if (!best || area < best.area) {
+							best = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, area };
+						}
+					}
+				}
+				const all = Array.from(root.querySelectorAll("*") as Iterable<any>);
+				for (const el of all) {
+					if (el.shadowRoot) visit(el.shadowRoot);
+				}
+			};
+			visit(document);
+			return best ? { x: (best as any).x, y: (best as any).y } : null;
+		},
+		selector,
+		patternSource,
+	);
+}
+
 export async function setColabRuntime(options: {
 	profileDir: string;
 	accelerator: ColabAccelerator;
@@ -312,45 +366,28 @@ export async function setColabRuntime(options: {
 		}
 		await waitForColabNotebookLoaded(page);
 
-		// Open Runtime -> Change runtime type
-		const openedMenu = await page.evaluate(() => {
-			const doc = document as any;
-			const menu = Array.from(doc.querySelectorAll("div, button, span") as Iterable<any>).find(
-				(el: any) => /^Runtime$/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
-			);
-			if (menu && typeof menu.click === "function") {
-				menu.click();
-				return true;
-			}
-			return false;
-		});
-		if (!openedMenu) {
+		// Open Runtime -> Change runtime type using real mouse clicks
+		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+		if (!runtimePos) {
 			return {
 				accelerator: options.accelerator,
 				applied: false,
 				message: "Could not locate 'Runtime' menu in Colab toolbar.",
 			};
 		}
-		await new Promise(r => setTimeout(r, 450));
-		const clickedChange = await page.evaluate(() => {
-			const doc = document as any;
-			const item = Array.from(doc.querySelectorAll('[role="menuitem"], div, span') as Iterable<any>).find(
-				(el: any) => /change runtime type/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
-			);
-			if (item && typeof item.click === "function") {
-				item.click();
-				return true;
-			}
-			return false;
-		});
-		if (!clickedChange) {
+		await page.mouse.click(runtimePos.x, runtimePos.y);
+		await new Promise(r => setTimeout(r, 500));
+
+		const changePos = await findCenterMatching(page, '[role="menuitem"], div, span, button', "^change runtime type$");
+		if (!changePos) {
 			return {
 				accelerator: options.accelerator,
 				applied: false,
 				message: "Could not locate 'Change runtime type' menu item.",
 			};
 		}
-		await new Promise(r => setTimeout(r, 700));
+		await page.mouse.click(changePos.x, changePos.y);
+		await new Promise(r => setTimeout(r, 800));
 
 		const labelMap: Record<ColabAccelerator, RegExp> = {
 			cpu: /\bCPU\b/i,
@@ -359,35 +396,27 @@ export async function setColabRuntime(options: {
 			a100: /\bA100\s*GPU\b/i,
 			tpu: /\bTPU\b/i,
 		};
-		const pattern = labelMap[options.accelerator].source;
+		const accelPos = await findCenterMatching(
+			page,
+			'md-radio, input[type="radio"], label, [role="radio"], span, div',
+			labelMap[options.accelerator].source,
+		);
+		let selected = false;
+		if (accelPos) {
+			await page.mouse.click(accelPos.x, accelPos.y);
+			selected = true;
+		}
 
-		const selected = await page.evaluate((pat: string) => {
-			const doc = document as any;
-			const re = new RegExp(pat, "i");
-			const radios = Array.from(doc.querySelectorAll('md-radio, input[type="radio"], label, [role="radio"]') as Iterable<any>);
-			for (const el of radios) {
-				const txt = String(el.textContent ?? el.getAttribute?.("aria-label") ?? "").trim();
-				if (re.test(txt) && el.getBoundingClientRect().width > 0 && typeof el.click === "function") {
-					el.click();
-					return true;
-				}
-			}
-			return false;
-		}, pattern);
-
-		await new Promise(r => setTimeout(r, 300));
-		const saved = await page.evaluate(() => {
-			const doc = document as any;
-			const btn = Array.from(doc.querySelectorAll("button, md-text-button, md-filled-button") as Iterable<any>).find(
-				(el: any) => /^save$/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
-			);
-			if (btn && typeof btn.click === "function") {
-				btn.click();
-				return true;
-			}
-			return false;
-		});
+		await new Promise(r => setTimeout(r, 400));
+		const savePos = await findCenterMatching(page, "button, md-text-button, md-filled-button", "^save$");
+		let saved = false;
+		if (savePos) {
+			await page.mouse.click(savePos.x, savePos.y);
+			saved = true;
+		}
 		await new Promise(r => setTimeout(r, 800));
+		await dismissColabDialogsIfPresent(page);
+		await new Promise(r => setTimeout(r, 600));
 		return {
 			accelerator: options.accelerator,
 			applied: Boolean(selected && saved),
@@ -400,7 +429,7 @@ export async function setColabRuntime(options: {
 }
 
 async function scrapeColabCellOutputs(page: Page): Promise<ColabCellOutput[]> {
-	const raw = await page.evaluate(() => {
+	const raw: Array<{ cellIndex: number; text: string; images: string[] }> = await page.evaluate(() => {
 		const doc = document as any;
 		const cells = Array.from(doc.querySelectorAll(".cell, colab-cell") as Iterable<any>);
 		const out: Array<{ cellIndex: number; text: string; images: string[] }> = [];
@@ -417,6 +446,25 @@ async function scrapeColabCellOutputs(page: Page): Promise<ColabCellOutput[]> {
 		});
 		return out;
 	});
+
+	// Colab renders cell outputs inside sandboxed outputframe.html iframes.
+	let frameIdx = raw.length;
+	for (const frame of page.frames()) {
+		if (!/outputframe\.html/i.test(frame.url())) continue;
+		const frameOut = await frame
+			.evaluate(() => {
+				const doc = document as any;
+				const text = String(doc.body?.innerText ?? "").trim();
+				const imgs = Array.from(doc.querySelectorAll("img") as Iterable<any>)
+					.map((im: any) => String(im.src ?? ""))
+					.filter((src: string) => src.startsWith("data:image/"));
+				return { text: text.slice(0, 6000), images: imgs.slice(0, 4) };
+			})
+			.catch(() => ({ text: "", images: [] as string[] }));
+		if (frameOut.text || frameOut.images.length > 0) {
+			raw.push({ cellIndex: frameIdx++, text: frameOut.text, images: frameOut.images });
+		}
+	}
 
 	const outDir = path.join(os.tmpdir(), "aery-colab-outputs");
 	return raw.map(item => {
@@ -436,6 +484,26 @@ async function scrapeColabCellOutputs(page: Page): Promise<ColabCellOutput[]> {
 	});
 }
 
+async function isColabExecuting(page: Page): Promise<boolean> {
+	return page
+		.evaluate(() => {
+			const doc = document as any;
+			if (doc.querySelector(".cell.running, .cell.pending, colab-run-button[running], .running")) return true;
+			const runBtns = Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>);
+			for (const btn of runBtns) {
+				const root = btn.shadowRoot ?? btn;
+				const inner = root.querySelector?.("button, [role='button'], .cell-execution-indicator");
+				const label = String(inner?.getAttribute?.("aria-label") ?? btn.getAttribute?.("aria-label") ?? "").toLowerCase();
+				if (/interrupt|cancel|running|executing|queued/.test(label)) return true;
+				if (root.querySelector?.(".running, .pending, .executing, [running]")) return true;
+			}
+			const statusText = String(doc.querySelector("colab-connect-button")?.innerText ?? "").toLowerCase();
+			if (/connecting|allocating|initializing/.test(statusText)) return true;
+			return false;
+		})
+		.catch(() => false);
+}
+
 export async function addAndRunColabCell(options: {
 	profileDir: string;
 	code: string;
@@ -450,6 +518,8 @@ export async function addAndRunColabCell(options: {
 			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 		}
 		await waitForColabNotebookLoaded(page);
+		const priorOutputs = await scrapeColabCellOutputs(page);
+		const priorCount = priorOutputs.length;
 
 		// Click "+ Code" toolbar button to append a fresh code cell
 		await page.evaluate(() => {
@@ -461,11 +531,14 @@ export async function addAndRunColabCell(options: {
 				);
 			if (addBtn && typeof addBtn.click === "function") addBtn.click();
 		});
-		await new Promise(r => setTimeout(r, 500));
+		await new Promise(r => setTimeout(r, 600));
 
 		// Focus the last Monaco/CodeMirror editor textarea and insert code
 		const focused = await page.evaluate(() => {
 			const doc = document as any;
+			const viewLines = Array.from(doc.querySelectorAll(".monaco-editor .view-lines") as Iterable<any>);
+			const lastView = viewLines[viewLines.length - 1];
+			if (lastView && typeof lastView.click === "function") lastView.click();
 			const areas = Array.from(doc.querySelectorAll(".monaco-editor textarea, .CodeMirror textarea") as Iterable<any>);
 			const last = areas[areas.length - 1];
 			if (last && typeof last.focus === "function") {
@@ -481,21 +554,51 @@ export async function addAndRunColabCell(options: {
 		await page.keyboard.press("a");
 		await page.keyboard.up("Control");
 		await page.keyboard.press("Backspace");
-		await page.keyboard.sendCharacter(options.code);
+		const lines = options.code.replace(/\r\n/g, "\n").split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i]!.length > 0) {
+				await page.keyboard.sendCharacter(lines[i]!);
+			}
+			if (i < lines.length - 1) {
+				await page.keyboard.press("Enter");
+			}
+		}
 
 		if (options.run !== false) {
-			await page.keyboard.down("Control");
-			await page.keyboard.press("Enter");
-			await page.keyboard.up("Control");
-			const waitBudget = Math.min(Math.max(options.waitMs ?? 12_000, 1_500), 120_000);
+			const runBtnPos = await page.evaluate(() => {
+				const doc = document as any;
+				const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+				const runBtn =
+					focusedCell?.querySelector?.("colab-run-button") ??
+					Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>).pop();
+				if (!runBtn) return null;
+				runBtn.scrollIntoView?.({ block: "center" });
+				const rect = runBtn.getBoundingClientRect?.();
+				if (rect && rect.width > 0 && rect.height > 0) {
+					return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+				}
+				return null;
+			});
+			if (runBtnPos) {
+				await page.mouse.click(runBtnPos.x, runBtnPos.y);
+			} else {
+				await page.keyboard.down("Control");
+				await page.keyboard.press("Enter");
+				await page.keyboard.up("Control");
+			}
+			const waitBudget = Math.min(Math.max(options.waitMs ?? 30_000, 2_000), 120_000);
 			const deadline = Date.now() + waitBudget;
-			await new Promise(r => setTimeout(r, 1_500));
+			await new Promise(r => setTimeout(r, 2_500));
+			let sawRunning = false;
 			while (Date.now() < deadline) {
-				const running = await page
-					.evaluate(() => Boolean((document as any).querySelector(".cell.running, colab-run-button[running], .running")))
-					.catch(() => false);
-				if (!running) break;
-				await new Promise(r => setTimeout(r, 600));
+				await dismissColabDialogsIfPresent(page);
+				const running = await isColabExecuting(page);
+				if (running) sawRunning = true;
+				const currentOutputs = await scrapeColabCellOutputs(page);
+				if (!running && (currentOutputs.length > priorCount || (sawRunning && Date.now() > deadline - waitBudget + 4_000))) {
+					break;
+				}
+				await new Promise(r => setTimeout(r, 800));
 			}
 		}
 
@@ -514,18 +617,30 @@ export async function runAllColabCells(options: {
 			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
 		}
 		await waitForColabNotebookLoaded(page);
-		await page.keyboard.down("Control");
-		await page.keyboard.press("F9");
-		await page.keyboard.up("Control");
+		const clickedRunAll = await page.evaluate(() => {
+			const doc = document as any;
+			const btn = Array.from(doc.querySelectorAll("button, md-text-button, colab-toolbar-button") as Iterable<any>).find(
+				(el: any) => /^run all$/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
+			);
+			if (btn && typeof btn.click === "function") {
+				btn.click();
+				return true;
+			}
+			return false;
+		});
+		if (!clickedRunAll) {
+			await page.keyboard.down("Control");
+			await page.keyboard.press("F9");
+			await page.keyboard.up("Control");
+		}
 		const waitBudget = Math.min(Math.max(options.waitMs ?? 15_000, 2_000), 180_000);
 		const deadline = Date.now() + waitBudget;
 		await new Promise(r => setTimeout(r, 2_000));
 		while (Date.now() < deadline) {
-			const running = await page
-				.evaluate(() => Boolean((document as any).querySelector(".cell.running, colab-run-button[running], .running")))
-				.catch(() => false);
+			await dismissColabDialogsIfPresent(page);
+			const running = await isColabExecuting(page);
 			if (!running) break;
-			await new Promise(r => setTimeout(r, 700));
+			await new Promise(r => setTimeout(r, 800));
 		}
 		const outputs = await scrapeColabCellOutputs(page);
 		return { url: page.url(), outputs };
