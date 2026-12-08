@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Browser, Page } from "puppeteer-core";
+import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 import type { WhatsAppCachedMessage } from "./whatsapp";
 
@@ -165,6 +166,7 @@ export async function runWhatsAppWebLogin(options: {
 	try {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
+		ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
 		await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 		options.onOpened?.(WHATSAPP_WEB_URL);
 
@@ -204,6 +206,7 @@ export async function listWhatsAppWebChats(options: {
 		try {
 			const pages = await browser.pages();
 			const page = pages[0] ?? (await browser.newPage());
+			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
 			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 
 			const deadline = Date.now() + 35_000;
@@ -274,6 +277,7 @@ export async function listWhatsAppWebChats(options: {
 
 			return names.map(name => ({ jid: name, name, isGroup: false }));
 		} finally {
+			ProjectorBridge.getInstance().unregisterPage("whatsapp");
 			await browser.close().catch(() => {});
 		}
 	});
@@ -300,6 +304,7 @@ export async function readWhatsAppWebMessages(options: {
 	try {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
+		ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
 		await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 
 		// Wait for WhatsApp Web chat list (or detect expired session QR)
@@ -499,6 +504,7 @@ export async function readWhatsAppWebMessages(options: {
 
 		return { chatName: matchedName, messages, ...(syncingOlderMessages ? { syncingOlderMessages: true } : {}) };
 	} finally {
+		ProjectorBridge.getInstance().unregisterPage("whatsapp");
 		await browser.close().catch(() => {});
 	}
 	});

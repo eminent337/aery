@@ -1,4 +1,5 @@
 import { CameraWatchLoop } from "./camera-control";
+import { ProjectorBridge } from "../hub/projector-bridge";
 import {
 	detectOutputScale,
 	detectPlatformDriver,
@@ -735,10 +736,24 @@ function xvfbEnv(): NodeJS.ProcessEnv {
 }
 
 async function xvfbEnsureServer(): Promise<void> {
-	if (xvfbServerAlive) return;
+	if (xvfbServerAlive) {
+		const [w, h] = xvfbGeometry();
+		ProjectorBridge.getInstance().registerXvfbDisplay("xvfb:99", "Desktop App (Xvfb :99)", {
+			display: XVFB_DISPLAY,
+			width: w,
+			height: h,
+		});
+		return;
+	}
 	const probe = await runCmd("sh", ["-c", `DISPLAY=${XVFB_DISPLAY} xdotool getdisplaygeometry`]);
 	if (probe.code === 0) {
 		xvfbServerAlive = true;
+		const [w, h] = xvfbGeometry();
+		ProjectorBridge.getInstance().registerXvfbDisplay("xvfb:99", "Desktop App (Xvfb :99)", {
+			display: XVFB_DISPLAY,
+			width: w,
+			height: h,
+		});
 		return;
 	}
 	const up = await runCmd("sh", [
@@ -749,6 +764,12 @@ async function xvfbEnsureServer(): Promise<void> {
 	const check = await runCmd("sh", ["-c", `DISPLAY=${XVFB_DISPLAY} xdotool getdisplaygeometry`]);
 	if (check.code !== 0) throw new Error("Xvfb started but not responding");
 	xvfbServerAlive = true;
+	const [w, h] = xvfbGeometry();
+	ProjectorBridge.getInstance().registerXvfbDisplay("xvfb:99", "Desktop App (Xvfb :99)", {
+		display: XVFB_DISPLAY,
+		width: w,
+		height: h,
+	});
 }
 
 /**
@@ -7234,6 +7255,14 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					const before = await xvfbListWindows();
 					const after_ = await xvfbPollForWindows();
 					const fresh = xvfbNewWindows(before, after_);
+					const appLabel = params.command.trim().split(/\s+/)[0]?.split("/").pop() || "App";
+					const [xw, xh] = xvfbGeometry();
+					ProjectorBridge.getInstance().registerXvfbDisplay("xvfb:99", `Desktop: ${appLabel} (:99)`, {
+						display: XVFB_DISPLAY,
+						width: xw,
+						height: xh,
+						select: true,
+					});
 					const note = fresh.length
 						? ` New windows from this launch: ${fresh.join(" | ")}.`
 						: after_.length
@@ -7822,6 +7851,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			}
 
 			case "xvfb_close": {
+				ProjectorBridge.getInstance().unregisterXvfbDisplay("xvfb:99");
 				// Close all windows, kill the server, then WAIT for it to be
 				// actually gone. Returning while Xvfb is still dying races the
 				// next xvfbEnsureServer probe: a half-dead display answers just

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
-import { ProjectorBridge } from "../projector-bridge";
+import { extractJpegFrames, mapBrowserKeyToX11, ProjectorBridge } from "../projector-bridge";
 
 function createMockCdp() {
 	const handlers = new Map<string, Array<(payload: any) => void>>();
@@ -157,5 +157,52 @@ describe("ProjectorBridge", () => {
 		const activity = bridge.getActivity();
 		expect(activity).toHaveLength(200);
 		expect(JSON.stringify(activity)).not.toContain("leaked");
+	});
+
+	it("extracts back-to-back and split JPEG frames cleanly from MJPEG byte streams", () => {
+		const f1 = Buffer.from([0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9]);
+		const f2 = Buffer.from([0xff, 0xd8, 0x33, 0x44, 0x55, 0xff, 0xd9]);
+		const garbage = Buffer.from([0x00, 0x01, 0x02]);
+		const partialHead = Buffer.from([0xff, 0xd8, 0xaa, 0xbb]);
+		const partialTail = Buffer.from([0xcc, 0xff, 0xd9]);
+
+		const pass1 = extractJpegFrames(Buffer.concat([garbage, f1, f2, partialHead]));
+		expect(pass1.frames).toEqual([f1, f2]);
+		expect(pass1.remainder).toEqual(partialHead);
+
+		const pass2 = extractJpegFrames(Buffer.concat([pass1.remainder, partialTail]));
+		expect(pass2.frames).toEqual([Buffer.concat([partialHead, partialTail])]);
+		expect(pass2.remainder.length).toBe(0);
+	});
+
+	it("translates browser keys and modifiers into X11 xdotool chords", () => {
+		expect(mapBrowserKeyToX11("Enter")).toBe("Return");
+		expect(mapBrowserKeyToX11("Backspace")).toBe("BackSpace");
+		expect(mapBrowserKeyToX11("ArrowUp")).toBe("Up");
+		expect(mapBrowserKeyToX11(" ")).toBe("space");
+		expect(mapBrowserKeyToX11("c", ["Control"])).toBe("ctrl+c");
+		expect(mapBrowserKeyToX11("T", ["Control", "Shift"])).toBe("ctrl+shift+t");
+		expect(mapBrowserKeyToX11("F5")).toBe("F5");
+	});
+
+	it("registers and lists Xvfb desktop sources alongside browser sources", () => {
+		const bridge = ProjectorBridge.getInstance();
+		bridge.registerXvfbDisplay("xvfb:99", "Desktop: qgis (:99)", {
+			display: ":99",
+			width: 1600,
+			height: 900,
+			select: true,
+		});
+		expect(bridge.listPages()).toEqual([
+			{
+				id: "xvfb:99",
+				label: "Desktop: qgis (:99)",
+				url: "xvfb://:99 (1600x900)",
+				title: "Desktop: qgis (:99)",
+			},
+		]);
+		expect(bridge.getPagesState().selectedPageId).toBe("xvfb:99");
+		bridge.unregisterXvfbDisplay("xvfb:99");
+		expect(bridge.listPages()).toHaveLength(0);
 	});
 });

@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import * as fs from "node:fs";
 import { promisify } from "node:util";
 import type { CDPSession, Page } from "puppeteer-core";
 
@@ -31,20 +32,86 @@ export interface ProjectorFileChange {
 }
 
 export type ProjectorInputEvent =
-	| { kind: "click"; x: number; y: number }
-	| { kind: "mousedown"; x: number; y: number }
-	| { kind: "mouseup"; x: number; y: number }
+	| { kind: "click"; x: number; y: number; button?: 1 | 2 | 3 }
+	| { kind: "mousedown"; x: number; y: number; button?: 1 | 2 | 3 }
+	| { kind: "mouseup"; x: number; y: number; button?: 1 | 2 | 3 }
 	| { kind: "move"; x: number; y: number }
 	| { kind: "wheel"; deltaX: number; deltaY: number }
 	| { kind: "key"; key?: string; text?: string; modifiers?: Array<"Control" | "Alt" | "Meta" | "Shift"> };
 
 export type ProjectorListener = (type: string, payload: unknown) => void;
 
-interface RegisteredPage {
-	id: string;
-	label: string;
-	page: Page;
-	title: string;
+type RegisteredSource =
+	| { kind: "browser"; id: string; label: string; page: Page; title: string }
+	| { kind: "xvfb"; id: string; label: string; display: string; width: number; height: number; fps: number; title: string };
+
+const MAX_JPEG_REMAINDER_BYTES = 4 * 1024 * 1024;
+const X11_KEY_ALIASES: Record<string, string> = {
+	Enter: "Return",
+	Backspace: "BackSpace",
+	Escape: "Escape",
+	Tab: "Tab",
+	" ": "space",
+	ArrowUp: "Up",
+	ArrowDown: "Down",
+	ArrowLeft: "Left",
+	ArrowRight: "Right",
+	Delete: "Delete",
+	Home: "Home",
+	End: "End",
+	PageUp: "Page_Up",
+	PageDown: "Page_Down",
+	Insert: "Insert",
+	"-": "minus",
+	"=": "equal",
+	"/": "slash",
+	".": "period",
+	",": "comma",
+	";": "semicolon",
+	"'": "apostrophe",
+	"[": "bracketleft",
+	"]": "bracketright",
+	"\\": "backslash",
+	"`": "grave",
+};
+
+const X11_MODIFIER_ALIASES: Record<string, string> = {
+	Control: "ctrl",
+	Alt: "alt",
+	Meta: "super",
+	Shift: "shift",
+};
+
+/** Extract complete JPEG images (SOI FF D8 .. EOI FF D9) from an ffmpeg image2pipe chunk stream. */
+export function extractJpegFrames(buffer: Buffer): { frames: Buffer[]; remainder: Buffer } {
+	const frames: Buffer[] = [];
+	let pos = 0;
+	while (pos < buffer.length - 1) {
+		const soi = buffer.indexOf(Buffer.from([0xff, 0xd8]), pos);
+		if (soi < 0) {
+			return { frames, remainder: Buffer.alloc(0) };
+		}
+		const eoi = buffer.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
+		if (eoi < 0) {
+			const tail = buffer.subarray(soi);
+			return {
+				frames,
+				remainder: tail.length > MAX_JPEG_REMAINDER_BYTES ? Buffer.alloc(0) : Buffer.from(tail),
+			};
+		}
+		frames.push(Buffer.from(buffer.subarray(soi, eoi + 2)));
+		pos = eoi + 2;
+	}
+	return { frames, remainder: Buffer.alloc(0) };
+}
+
+/** Translate browser KeyboardEvent key + modifiers to an xdotool key chord string. */
+export function mapBrowserKeyToX11(key: string, modifiers?: Array<"Control" | "Alt" | "Meta" | "Shift">): string {
+	const mappedMods = (modifiers ?? [])
+		.map(m => X11_MODIFIER_ALIASES[m])
+		.filter((m): m is string => Boolean(m));
+	const mappedKey = X11_KEY_ALIASES[key] ?? (/^F([1-9]|1[0-2])$/.test(key) ? key : key.length === 1 ? key.toLowerCase() : key);
+	return [...mappedMods, mappedKey].join("+");
 }
 
 function sanitizeArgs(toolName: string, args: unknown): string | undefined {
@@ -81,19 +148,27 @@ export class ProjectorBridge {
 	}
 
 	static resetForTest(): void {
-		void ProjectorBridge.#instance?.#stopScreencast();
-		ProjectorBridge.#instance?.#sessionUnsubscribe?.();
+		const inst = ProjectorBridge.#instance;
+		if (inst) {
+			void inst.#stopScreencast();
+			inst.#sessionUnsubscribe?.();
+		}
 		ProjectorBridge.#instance = undefined;
 	}
 
-	#pages = new Map<string, RegisteredPage>();
+	#pages = new Map<string, RegisteredSource>();
 	#viewers = new Set<string>();
 	#listeners = new Set<ProjectorListener>();
 	#selectedPageId: string | undefined;
 	#controlEnabled = false;
+	#activeSourceId: string | undefined;
 	#activeCdp: CDPSession | undefined;
 	#activeCdpPageId: string | undefined;
 	#activeFrameHandler: ((payload: { data: string; sessionId: number }) => void) | undefined;
+	#activeXvfbProc: ChildProcess | undefined;
+	#activeXvfbPageId: string | undefined;
+	#xvfbInputQueue: Promise<void> = Promise.resolve();
+	#pendingXvfbMove: { x: number; y: number } | undefined;
 	#lastFrameByPage = new Map<string, { pageId: string; url: string; title: string; data: string; timestamp: number }>();
 	#activity: ProjectorActivityItem[] = [];
 	#changes: ProjectorFileChange[] = [];
@@ -121,7 +196,7 @@ export class ProjectorBridge {
 	}
 
 	registerPage(id: string, label: string, page: Page): void {
-		const entry: RegisteredPage = { id, label, page, title: label };
+		const entry: RegisteredSource = { kind: "browser", id, label, page, title: label };
 		this.#pages.set(id, entry);
 		if (!this.#selectedPageId) {
 			this.#selectedPageId = id;
@@ -146,10 +221,47 @@ export class ProjectorBridge {
 		}
 	}
 
+	registerXvfbDisplay(
+		id: string,
+		label: string,
+		options: { display: string; width: number; height: number; fps?: number; select?: boolean },
+	): void {
+		const existing = this.#pages.get(id);
+		const entry: RegisteredSource = {
+			kind: "xvfb",
+			id,
+			label,
+			display: options.display,
+			width: options.width,
+			height: options.height,
+			fps: options.fps ?? 12,
+			title: label,
+		};
+		this.#pages.set(id, entry);
+		const isAlreadyStreamingSame =
+			existing?.kind === "xvfb" &&
+			this.#activeSourceId === id &&
+			existing.display === entry.display &&
+			existing.width === entry.width &&
+			existing.height === entry.height &&
+			existing.fps === entry.fps;
+		if (!this.#selectedPageId || options.select) {
+			this.#selectedPageId = id;
+		}
+		this.#emit("projector_pages", this.getPagesState());
+		if (this.#viewers.size > 0 && this.#selectedPageId === id && !isAlreadyStreamingSame) {
+			void this.#ensureScreencast();
+		}
+	}
+
+	unregisterXvfbDisplay(id: string): void {
+		this.unregisterPage(id);
+	}
+
 	unregisterPage(id: string): void {
 		if (!this.#pages.delete(id)) return;
 		this.#lastFrameByPage.delete(id);
-		if (this.#activeCdpPageId === id) {
+		if (this.#activeSourceId === id || this.#activeCdpPageId === id || this.#activeXvfbPageId === id) {
 			void this.#stopScreencast();
 		}
 		if (this.#selectedPageId === id) {
@@ -163,6 +275,14 @@ export class ProjectorBridge {
 
 	listPages(): ProjectorPageSummary[] {
 		return Array.from(this.#pages.values()).map(entry => {
+			if (entry.kind === "xvfb") {
+				return {
+					id: entry.id,
+					label: entry.label,
+					url: `xvfb://${entry.display} (${entry.width}x${entry.height})`,
+					title: entry.title,
+				};
+			}
 			let url = "";
 			try {
 				url = entry.page.url();
@@ -199,6 +319,26 @@ export class ProjectorBridge {
 	async addViewer(viewerId: string): Promise<void> {
 		const hadViewers = this.#viewers.size > 0;
 		this.#viewers.add(viewerId);
+		if (this.#pages.size === 0 && fs.existsSync("/tmp/.X99-lock")) {
+			let width = 1600;
+			let height = 900;
+			try {
+				const { stdout } = await execFileAsync("xdotool", ["getdisplaygeometry"], {
+					env: { ...process.env, DISPLAY: ":99", WAYLAND_DISPLAY: "" },
+					timeout: 1_500,
+				});
+				const m = /(\d+)\s+(\d+)/.exec(stdout);
+				if (m) {
+					width = Number(m[1]) || 1600;
+					height = Number(m[2]) || 900;
+				}
+			} catch {}
+			this.registerXvfbDisplay("xvfb:99", "Desktop App (Xvfb :99)", {
+				display: ":99",
+				width,
+				height,
+			});
+		}
 		if (!hadViewers) {
 			await this.#ensureScreencast();
 		}
@@ -230,15 +370,26 @@ export class ProjectorBridge {
 		if (!this.#controlEnabled || !this.#selectedPageId) return;
 		const target = this.#pages.get(this.#selectedPageId);
 		if (!target) return;
+		if (target.kind === "xvfb") {
+			this.#enqueueXvfbInput(target, event);
+			return;
+		}
+		const buttonOpt =
+			"button" in event && event.button
+				? { button: (event.button === 3 ? "right" : event.button === 2 ? "middle" : "left") as "left" | "right" | "middle" }
+				: undefined;
 		try {
 			if (event.kind === "click") {
-				await target.page.mouse.click(event.x, event.y);
+				if (buttonOpt) await target.page.mouse.click(event.x, event.y, buttonOpt);
+				else await target.page.mouse.click(event.x, event.y);
 			} else if (event.kind === "mousedown") {
 				await target.page.mouse.move(event.x, event.y);
-				await target.page.mouse.down();
+				if (buttonOpt) await target.page.mouse.down(buttonOpt);
+				else await target.page.mouse.down();
 			} else if (event.kind === "mouseup") {
 				await target.page.mouse.move(event.x, event.y);
-				await target.page.mouse.up();
+				if (buttonOpt) await target.page.mouse.up(buttonOpt);
+				else await target.page.mouse.up();
 			} else if (event.kind === "move") {
 				await target.page.mouse.move(event.x, event.y);
 			} else if (event.kind === "wheel") {
@@ -257,6 +408,61 @@ export class ProjectorBridge {
 				}
 			}
 		} catch {}
+	}
+
+	#enqueueXvfbInput(
+		source: Extract<RegisteredSource, { kind: "xvfb" }>,
+		event: ProjectorInputEvent,
+	): void {
+		const env = { ...process.env, DISPLAY: source.display, WAYLAND_DISPLAY: "" };
+		if (event.kind === "move") {
+			const hadPending = Boolean(this.#pendingXvfbMove);
+			this.#pendingXvfbMove = { x: event.x, y: event.y };
+			if (hadPending) return;
+			this.#xvfbInputQueue = this.#xvfbInputQueue
+				.then(async () => {
+					const pt = this.#pendingXvfbMove;
+					this.#pendingXvfbMove = undefined;
+					if (!pt) return;
+					await execFileAsync("xdotool", ["mousemove", String(Math.round(pt.x)), String(Math.round(pt.y))], {
+						env,
+						timeout: 2_500,
+					}).catch(() => {});
+				})
+				.catch(() => {});
+			return;
+		}
+
+		let args: string[] | null = null;
+		if (event.kind === "click") {
+			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "click", String(event.button ?? 1)];
+		} else if (event.kind === "mousedown") {
+			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "mousedown", String(event.button ?? 1)];
+		} else if (event.kind === "mouseup") {
+			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "mouseup", String(event.button ?? 1)];
+		} else if (event.kind === "wheel") {
+			const useVert = Math.abs(event.deltaY) >= Math.abs(event.deltaX);
+			const primaryDelta = useVert ? event.deltaY : event.deltaX;
+			if (primaryDelta === 0) return;
+			const btn = useVert ? (primaryDelta < 0 ? "4" : "5") : primaryDelta < 0 ? "6" : "7";
+			const repeat = Math.min(5, Math.max(1, Math.round(Math.abs(primaryDelta) / 40)));
+			args = ["click", "--repeat", String(repeat), btn];
+		} else if (event.kind === "key") {
+			const mods = (event.modifiers ?? []).filter(m => ["Control", "Alt", "Meta", "Shift"].includes(m));
+			if (event.text && mods.length === 0) {
+				args = ["type", "--clearmodifiers", "--delay", "12", "--", event.text];
+			} else if (event.key) {
+				args = ["key", "--clearmodifiers", mapBrowserKeyToX11(event.key, mods)];
+			}
+		}
+
+		if (!args) return;
+		const cmdArgs = args;
+		this.#xvfbInputQueue = this.#xvfbInputQueue
+			.then(async () => {
+				await execFileAsync("xdotool", cmdArgs, { env, timeout: 2_500 }).catch(() => {});
+			})
+			.catch(() => {});
 	}
 
 	bindSession(session: { subscribe?: (cb: (event: any) => void) => () => void } | undefined): void {
@@ -355,12 +561,18 @@ export class ProjectorBridge {
 
 	async #ensureScreencast(): Promise<void> {
 		if (this.#viewers.size === 0 || !this.#selectedPageId) return;
-		if (this.#activeCdp && this.#activeCdpPageId === this.#selectedPageId) return;
+		if (this.#activeSourceId === this.#selectedPageId && (this.#activeCdp || this.#activeXvfbProc)) return;
 		await this.#stopScreencast();
 
 		const targetId = this.#selectedPageId;
 		const entry = this.#pages.get(targetId);
 		if (!entry) return;
+
+		if (entry.kind === "xvfb") {
+			this.#startXvfbScreencast(targetId, entry);
+			return;
+		}
+
 		try {
 			if (entry.page.isClosed()) {
 				this.unregisterPage(targetId);
@@ -392,6 +604,7 @@ export class ProjectorBridge {
 				maxHeight: 1080,
 				everyNthFrame: 1,
 			});
+			this.#activeSourceId = targetId;
 			this.#activeCdp = cdp;
 			this.#activeCdpPageId = targetId;
 			this.#activeFrameHandler = onFrame;
@@ -423,7 +636,83 @@ export class ProjectorBridge {
 		}
 	}
 
+	#startXvfbScreencast(
+		targetId: string,
+		entry: Extract<RegisteredSource, { kind: "xvfb" }>,
+	): void {
+		const url = `xvfb://${entry.display} (${entry.width}x${entry.height})`;
+		const proc = spawn(
+			"ffmpeg",
+			[
+				"-loglevel",
+				"error",
+				"-f",
+				"x11grab",
+				"-framerate",
+				String(entry.fps),
+				"-video_size",
+				`${entry.width}x${entry.height}`,
+				"-i",
+				`${entry.display}.0+0,0`,
+				"-c:v",
+				"mjpeg",
+				"-q:v",
+				"6",
+				"-f",
+				"image2pipe",
+				"pipe:1",
+			],
+			{ stdio: ["ignore", "pipe", "ignore"] },
+		);
+		this.#activeSourceId = targetId;
+		this.#activeXvfbProc = proc;
+		this.#activeXvfbPageId = targetId;
+
+		let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+		proc.stdout?.on("data", (chunk: Buffer) => {
+			if (this.#activeXvfbProc !== proc) return;
+			const combined = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+			const { frames, remainder } = extractJpegFrames(combined);
+			pending = remainder;
+			if (frames.length === 0) return;
+			const latest = frames[frames.length - 1]!;
+			const frame = {
+				pageId: targetId,
+				url,
+				title: entry.title,
+				data: latest.toString("base64"),
+				timestamp: Date.now(),
+			};
+			this.#lastFrameByPage.set(targetId, frame);
+			this.#emit("projector_frame", frame);
+		});
+		proc.on("error", () => {
+			if (this.#activeXvfbProc === proc) {
+				this.#activeXvfbProc = undefined;
+				this.#activeXvfbPageId = undefined;
+				if (this.#activeSourceId === targetId) this.#activeSourceId = undefined;
+			}
+		});
+		proc.on("exit", () => {
+			if (this.#activeXvfbProc === proc) {
+				this.#activeXvfbProc = undefined;
+				this.#activeXvfbPageId = undefined;
+				if (this.#activeSourceId === targetId) this.#activeSourceId = undefined;
+			}
+		});
+	}
+
 	async #stopScreencast(): Promise<void> {
+		this.#activeSourceId = undefined;
+		const xvfbProc = this.#activeXvfbProc;
+		this.#activeXvfbProc = undefined;
+		this.#activeXvfbPageId = undefined;
+		if (xvfbProc) {
+			try {
+				xvfbProc.kill("SIGTERM");
+			} catch {}
+		}
+
 		const cdp = this.#activeCdp;
 		const handler = this.#activeFrameHandler;
 		this.#activeCdp = undefined;

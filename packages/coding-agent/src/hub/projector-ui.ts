@@ -237,8 +237,8 @@ export function renderProjectorHtml(): string {
 </header>
 <main id="layout">
   <section id="stage" class="stage">
-    <img id="screen" tabindex="0" draggable="false" alt="Agent Browser Viewport" />
-    <div id="empty-screen">Waiting for Aery to open a browser page (Gmail or Browser tool).<br />Activity and workspace file changes still update live on the right.</div>
+    <img id="screen" tabindex="0" draggable="false" alt="Agent Viewport" />
+    <div id="empty-screen">Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
   <aside id="sidebar">
     <div class="tabs">
@@ -429,18 +429,24 @@ export function renderProjectorHtml(): string {
 
   let lastMoveAt = 0;
   let lastWheelAt = 0;
+  function mouseButtonOf(e) {
+    return e.button === 2 ? 3 : e.button === 1 ? 2 : 1;
+  }
+  screen.addEventListener('contextmenu', e => {
+    if (controlEnabled) e.preventDefault();
+  });
   screen.addEventListener('mousedown', e => {
     if (!controlEnabled) return;
     const pt = mapCoords(e);
     if (!pt) return;
-    send({ type: 'input_event', event: { kind: 'mousedown', x: pt.x, y: pt.y } });
+    send({ type: 'input_event', event: { kind: 'mousedown', x: pt.x, y: pt.y, button: mouseButtonOf(e) } });
     screen.focus();
   });
   screen.addEventListener('mouseup', e => {
     if (!controlEnabled) return;
     const pt = mapCoords(e);
     if (!pt) return;
-    send({ type: 'input_event', event: { kind: 'mouseup', x: pt.x, y: pt.y } });
+    send({ type: 'input_event', event: { kind: 'mouseup', x: pt.x, y: pt.y, button: mouseButtonOf(e) } });
   });
   screen.addEventListener('mousemove', e => {
     if (!controlEnabled) return;
