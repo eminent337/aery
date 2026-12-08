@@ -84,11 +84,6 @@ export function renderProjectorHtml(): string {
     overflow: hidden;
     padding: 0;
   }
-  .stage:fullscreen {
-    width: 100vw;
-    height: 100vh;
-    background: #020617;
-  }
   #screen {
     width: 100%;
     height: 100%;
@@ -237,7 +232,6 @@ export function renderProjectorHtml(): string {
   <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
-  <button id="fullscreen-btn" title="Toggle fullscreen browser viewport">Fullscreen</button>
   <span id="conn-badge" style="font-size:0.75rem;color:var(--muted);">Connecting...</span>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
 </header>
@@ -276,21 +270,10 @@ export function renderProjectorHtml(): string {
   const layoutEl = document.getElementById('layout');
   const stageEl = document.getElementById('stage');
   const sidebarEl = document.getElementById('sidebar');
-  const fullscreenBtn = document.getElementById('fullscreen-btn');
   const collapseBtn = document.getElementById('collapse-btn');
   const collapseStrip = document.getElementById('collapse-strip');
   let controlEnabled = false;
   let sidebarCollapsed = false;
-
-  fullscreenBtn.addEventListener('click', async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await stageEl.requestFullscreen();
-    } catch {}
-  });
-  document.addEventListener('fullscreenchange', () => {
-    fullscreenBtn.textContent = document.fullscreenElement ? 'Exit Fullscreen' : 'Fullscreen';
-  });
 
   function toggleSidebar() {
     sidebarCollapsed = !sidebarCollapsed;
