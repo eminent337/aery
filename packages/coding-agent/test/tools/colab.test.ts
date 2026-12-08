@@ -65,7 +65,7 @@ describe("ColabTool & connector", () => {
 		expect(nb.cells[1].cell_type).toBe("code");
 	});
 
-	it("validates required params on set_runtime, run_cell, and create_local_notebook", async () => {
+	it("validates required params on set_runtime, run_cell, power-pack actions, and keep_alive", async () => {
 		fs.mkdirSync(profileDir, { recursive: true });
 		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
 		const tool = new ColabTool({ cwd: tmpDir } as any, profileDir);
@@ -73,5 +73,18 @@ describe("ColabTool & connector", () => {
 		await expect(tool.execute("v1", { action: "set_runtime" })).rejects.toThrow(/requires 'accelerator'/);
 		await expect(tool.execute("v2", { action: "run_cell" })).rejects.toThrow(/requires 'code'/);
 		await expect(tool.execute("v3", { action: "create_local_notebook" })).rejects.toThrow(/requires 'file_path'/);
+		await expect(tool.execute("v4", { action: "run_shell" })).rejects.toThrow(/requires 'command'/);
+		await expect(tool.execute("v5", { action: "edit_cell", code: "x = 1" })).rejects.toThrow(/requires 'cell_index'/);
+		await expect(tool.execute("v6", { action: "delete_cell" })).rejects.toThrow(/requires 'cell_index'/);
+		await expect(tool.execute("v7", { action: "upload_file" })).rejects.toThrow(/requires 'local_path'/);
+		await expect(tool.execute("v8", { action: "download_file", remote_path: "/content/a.txt" })).rejects.toThrow(
+			/requires both 'remote_path' and 'local_path'/,
+		);
+		await expect(tool.execute("v9", { action: "upload_notebook" })).rejects.toThrow(/requires 'local_path'/);
+		await expect(tool.execute("v10", { action: "download_notebook" })).rejects.toThrow(/requires 'local_path'/);
+
+		const ka = await tool.execute("v11", { action: "keep_alive", enabled: true });
+		expect((ka.details as { keepAlive: boolean; activeSession: boolean }).keepAlive).toBe(true);
+		expect((ka.details as { keepAlive: boolean; activeSession: boolean }).activeSession).toBe(false);
 	});
 });

@@ -32,12 +32,29 @@ export interface ColabCellOutput {
 	imagePaths: string[];
 }
 
+export interface ColabCellSummary {
+	index: number;
+	type: "code" | "markdown";
+	preview: string;
+	hasOutput: boolean;
+}
+
+export interface ColabRuntimeStats {
+	url: string;
+	connected: boolean;
+	executing: boolean;
+	keepAlive: boolean;
+	statusText: string;
+	cellCount: number;
+}
+
 const warmColabSessions = new Map<
 	string,
-	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout> }
+	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout>; keepAlive?: boolean }
 >();
 const colabProfileLocks = new Map<string, Promise<void>>();
 const COLAB_WARM_IDLE_MS = 180_000;
+const COLAB_KEEPALIVE_PING_MS = 60_000;
 let colabCleanupRegistered = false;
 
 export async function closeAllWarmColab(): Promise<void> {
@@ -253,20 +270,38 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 			}
 			throw err;
 		} finally {
-			if (warmColabSessions.get(profileDir) === currentSess) {
-				if (currentSess.idleTimer) clearTimeout(currentSess.idleTimer);
-				currentSess.idleTimer = setTimeout(() => {
-					if (warmColabSessions.get(profileDir) === currentSess) {
-						warmColabSessions.delete(profileDir);
-						void currentSess.browser.close().catch(() => {});
-					}
-				}, COLAB_WARM_IDLE_MS);
-				currentSess.idleTimer.unref?.();
-			}
+			scheduleColabIdleClose(profileDir, currentSess);
 		}
 	} finally {
 		releaseLock();
 	}
+}
+
+function scheduleColabIdleClose(
+	profileDir: string,
+	sess: { browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout>; keepAlive?: boolean },
+): void {
+	if (warmColabSessions.get(profileDir) !== sess) return;
+	if (sess.idleTimer) clearTimeout(sess.idleTimer);
+	const delay = sess.keepAlive ? COLAB_KEEPALIVE_PING_MS : COLAB_WARM_IDLE_MS;
+	sess.idleTimer = setTimeout(() => {
+		void (async () => {
+			if (warmColabSessions.get(profileDir) !== sess) return;
+			if (!sess.browser.connected || sess.page.isClosed()) {
+				warmColabSessions.delete(profileDir);
+				return;
+			}
+			const stillBusy = sess.keepAlive || (await isColabExecuting(sess.page).catch(() => false));
+			if (stillBusy) {
+				await sess.page.mouse.move(10 + Math.floor(Math.random() * 20), 10).catch(() => {});
+				scheduleColabIdleClose(profileDir, sess);
+				return;
+			}
+			warmColabSessions.delete(profileDir);
+			await sess.browser.close().catch(() => {});
+		})();
+	}, delay);
+	sess.idleTimer.unref?.();
 }
 
 async function dismissColabDialogsIfPresent(page: Page): Promise<void> {
@@ -356,8 +391,9 @@ async function findCenterMatching(
 export async function setColabRuntime(options: {
 	profileDir: string;
 	accelerator: ColabAccelerator;
+	highRam?: boolean;
 	url?: string;
-}): Promise<{ accelerator: ColabAccelerator; applied: boolean; message: string }> {
+}): Promise<{ accelerator: ColabAccelerator; highRam?: boolean; applied: boolean; message: string }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
 			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -407,6 +443,45 @@ export async function setColabRuntime(options: {
 			selected = true;
 		}
 
+		let highRamNote = "";
+		if (typeof options.highRam === "boolean") {
+			await new Promise(r => setTimeout(r, 250));
+			const toggleInfo = await page.evaluate(() => {
+				const findSwitch = (root: any): { x: number; y: number; checked: boolean } | null => {
+					if (!root?.querySelectorAll) return null;
+					const switches = Array.from(
+						root.querySelectorAll('md-switch, mwc-switch, [role="switch"], input[type="checkbox"]') as Iterable<any>,
+					);
+					for (const sw of switches) {
+						const ctx = String(
+							sw.getAttribute?.("aria-label") ?? sw.parentElement?.innerText ?? sw.closest?.("div, label")?.innerText ?? "",
+						);
+						const r = sw.getBoundingClientRect?.();
+						if (r && r.width > 0 && r.height > 0 && /high[- ]?ram/i.test(ctx)) {
+							const checked = Boolean(sw.selected ?? sw.checked ?? sw.getAttribute?.("aria-checked") === "true");
+							return { x: r.x + r.width / 2, y: r.y + r.height / 2, checked };
+						}
+					}
+					for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+						if (el.shadowRoot) {
+							const hit = findSwitch(el.shadowRoot);
+							if (hit) return hit;
+						}
+					}
+					return null;
+				};
+				return findSwitch(document);
+			});
+			if (toggleInfo) {
+				if (toggleInfo.checked !== options.highRam) {
+					await page.mouse.click(toggleInfo.x, toggleInfo.y);
+				}
+				highRamNote = `, High-RAM=${options.highRam ? "ON" : "OFF"}`;
+			} else {
+				highRamNote = " (High-RAM toggle not available for this runtime)";
+			}
+		}
+
 		await new Promise(r => setTimeout(r, 400));
 		const savePos = await findCenterMatching(page, "button, md-text-button, md-filled-button", "^save$");
 		let saved = false;
@@ -419,11 +494,12 @@ export async function setColabRuntime(options: {
 		await new Promise(r => setTimeout(r, 600));
 		return {
 			accelerator: options.accelerator,
+			...(typeof options.highRam === "boolean" ? { highRam: options.highRam } : {}),
 			applied: Boolean(selected && saved),
 			message:
 				selected && saved
-					? `Switched Colab runtime accelerator to ${options.accelerator.toUpperCase()}.`
-					: `Attempted to select ${options.accelerator.toUpperCase()} (selected=${selected}, saved=${saved}).`,
+					? `Switched Colab runtime accelerator to ${options.accelerator.toUpperCase()}${highRamNote}.`
+					: `Attempted to select ${options.accelerator.toUpperCase()}${highRamNote} (selected=${selected}, saved=${saved}).`,
 		};
 	});
 }
@@ -504,12 +580,34 @@ async function isColabExecuting(page: Page): Promise<boolean> {
 		.catch(() => false);
 }
 
+async function runFocusedColabCell(page: Page): Promise<void> {
+	const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+	if (runtimePos) {
+		await page.mouse.click(runtimePos.x, runtimePos.y);
+		await new Promise(r => setTimeout(r, 350));
+		const runItem = await findCenterMatching(
+			page,
+			'[role="menuitem"], div, span, button',
+			"^run the focused cell",
+		);
+		if (runItem) {
+			await page.mouse.click(runItem.x, runItem.y);
+			return;
+		}
+		await page.keyboard.press("Escape");
+	}
+	await page.keyboard.down("Control");
+	await page.keyboard.press("Enter");
+	await page.keyboard.up("Control");
+}
+
 export async function addAndRunColabCell(options: {
 	profileDir: string;
 	code: string;
 	run?: boolean;
 	url?: string;
 	waitMs?: number;
+	expectedMarker?: string;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
@@ -533,16 +631,18 @@ export async function addAndRunColabCell(options: {
 		});
 		await new Promise(r => setTimeout(r, 600));
 
-		// Focus the last Monaco/CodeMirror editor textarea and insert code
+		// Focus the newly created focused cell's Monaco/CodeMirror editor (not a stale bottom cell)
 		const focused = await page.evaluate(() => {
 			const doc = document as any;
-			const viewLines = Array.from(doc.querySelectorAll(".monaco-editor .view-lines") as Iterable<any>);
-			const lastView = viewLines[viewLines.length - 1];
-			if (lastView && typeof lastView.click === "function") lastView.click();
-			const areas = Array.from(doc.querySelectorAll(".monaco-editor textarea, .CodeMirror textarea") as Iterable<any>);
-			const last = areas[areas.length - 1];
-			if (last && typeof last.focus === "function") {
-				last.focus();
+			const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+			const scope = focusedCell ?? doc;
+			const viewLines = Array.from(scope.querySelectorAll(".monaco-editor .view-lines") as Iterable<any>);
+			const targetView = focusedCell ? viewLines[0] : viewLines[viewLines.length - 1];
+			if (targetView && typeof targetView.click === "function") targetView.click();
+			const areas = Array.from(scope.querySelectorAll(".monaco-editor textarea, .CodeMirror textarea") as Iterable<any>);
+			const targetArea = focusedCell ? areas[0] : areas[areas.length - 1];
+			if (targetArea && typeof targetArea.focus === "function") {
+				targetArea.focus();
 				return true;
 			}
 			return false;
@@ -550,42 +650,10 @@ export async function addAndRunColabCell(options: {
 		if (!focused) {
 			throw new Error("Could not focus a Colab code cell editor.");
 		}
-		await page.keyboard.down("Control");
-		await page.keyboard.press("a");
-		await page.keyboard.up("Control");
-		await page.keyboard.press("Backspace");
-		const lines = options.code.replace(/\r\n/g, "\n").split("\n");
-		for (let i = 0; i < lines.length; i++) {
-			if (lines[i]!.length > 0) {
-				await page.keyboard.sendCharacter(lines[i]!);
-			}
-			if (i < lines.length - 1) {
-				await page.keyboard.press("Enter");
-			}
-		}
+		await typeCodeIntoFocusedEditor(page, options.code);
 
 		if (options.run !== false) {
-			const runBtnPos = await page.evaluate(() => {
-				const doc = document as any;
-				const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
-				const runBtn =
-					focusedCell?.querySelector?.("colab-run-button") ??
-					Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>).pop();
-				if (!runBtn) return null;
-				runBtn.scrollIntoView?.({ block: "center" });
-				const rect = runBtn.getBoundingClientRect?.();
-				if (rect && rect.width > 0 && rect.height > 0) {
-					return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-				}
-				return null;
-			});
-			if (runBtnPos) {
-				await page.mouse.click(runBtnPos.x, runBtnPos.y);
-			} else {
-				await page.keyboard.down("Control");
-				await page.keyboard.press("Enter");
-				await page.keyboard.up("Control");
-			}
+			await runFocusedColabCell(page);
 			const waitBudget = Math.min(Math.max(options.waitMs ?? 30_000, 2_000), 120_000);
 			const deadline = Date.now() + waitBudget;
 			await new Promise(r => setTimeout(r, 2_500));
@@ -595,7 +663,14 @@ export async function addAndRunColabCell(options: {
 				const running = await isColabExecuting(page);
 				if (running) sawRunning = true;
 				const currentOutputs = await scrapeColabCellOutputs(page);
-				if (!running && (currentOutputs.length > priorCount || (sawRunning && Date.now() > deadline - waitBudget + 4_000))) {
+				if (options.expectedMarker) {
+					if (currentOutputs.some(o => o.text.includes(options.expectedMarker!))) {
+						break;
+					}
+				} else if (
+					!running &&
+					(currentOutputs.length > priorCount || (sawRunning && Date.now() > deadline - waitBudget + 4_000))
+				) {
 					break;
 				}
 				await new Promise(r => setTimeout(r, 800));
@@ -693,4 +768,513 @@ export function createLocalColabNotebook(options: {
 	};
 	fs.writeFileSync(options.filePath, `${JSON.stringify(nb, null, 2)}\n`, "utf8");
 	return { filePath: options.filePath, cellCount: nb.cells.length };
+}
+
+export function setColabKeepAlive(profileDir: string, enabled: boolean): { keepAlive: boolean; activeSession: boolean } {
+	const sess = warmColabSessions.get(profileDir);
+	if (!sess) return { keepAlive: enabled, activeSession: false };
+	sess.keepAlive = enabled;
+	scheduleColabIdleClose(profileDir, sess);
+	return { keepAlive: enabled, activeSession: true };
+}
+
+export async function getColabRuntimeStats(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<ColabRuntimeStats> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const executing = await isColabExecuting(page);
+		const info = await page.evaluate(() => {
+			const doc = document as any;
+			const btn = doc.querySelector("colab-connect-button");
+			const statusText = String(btn?.innerText ?? btn?.shadowRoot?.innerText ?? "").replace(/\s+/g, " ").trim();
+			const cellCount = doc.querySelectorAll(".cell, colab-cell").length;
+			const connected = Boolean(statusText && !/^connect$/i.test(statusText));
+			return { statusText: statusText || "Disconnected", cellCount, connected };
+		});
+		const sess = warmColabSessions.get(options.profileDir);
+		return {
+			url: page.url(),
+			connected: info.connected,
+			executing,
+			keepAlive: Boolean(sess?.keepAlive),
+			statusText: info.statusText,
+			cellCount: info.cellCount,
+		};
+	});
+}
+
+export async function interruptColabExecution(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<{ interrupted: boolean; message: string }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+		if (runtimePos) {
+			await page.mouse.click(runtimePos.x, runtimePos.y);
+			await new Promise(r => setTimeout(r, 400));
+			const intPos = await findCenterMatching(page, '[role="menuitem"], div, span, button', "^interrupt execution");
+			if (intPos) {
+				await page.mouse.click(intPos.x, intPos.y);
+				await new Promise(r => setTimeout(r, 500));
+				return { interrupted: true, message: "Sent Interrupt execution to Colab runtime." };
+			}
+			await page.keyboard.press("Escape");
+		}
+		// Fallback shortcut: Ctrl+M then I
+		await page.keyboard.down("Control");
+		await page.keyboard.press("m");
+		await page.keyboard.up("Control");
+		await page.keyboard.press("i");
+		return { interrupted: true, message: "Sent Ctrl+M I interrupt shortcut to Colab runtime." };
+	});
+}
+
+export async function restartColabRuntime(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<{ restarted: boolean; message: string }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+		if (!runtimePos) {
+			return { restarted: false, message: "Could not locate 'Runtime' menu." };
+		}
+		await page.mouse.click(runtimePos.x, runtimePos.y);
+		await new Promise(r => setTimeout(r, 450));
+		const restartPos = await findCenterMatching(
+			page,
+			'[role="menuitem"], div, span, button',
+			"^restart session($|\\s+ctrl)",
+		);
+		if (!restartPos) {
+			await page.keyboard.press("Escape");
+			return { restarted: false, message: "Could not locate 'Restart session' menu item (runtime may not be connected)." };
+		}
+		await page.mouse.click(restartPos.x, restartPos.y);
+		await new Promise(r => setTimeout(r, 600));
+		const yesPos = await findCenterMatching(page, "button, md-text-button, md-filled-button", "^(yes|ok|restart)$");
+		if (yesPos) {
+			await page.mouse.click(yesPos.x, yesPos.y);
+		}
+		await new Promise(r => setTimeout(r, 1_500));
+		return { restarted: true, message: "Restarted Colab runtime session." };
+	});
+}
+
+export async function listColabCells(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<{ url: string; cells: ColabCellSummary[] }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const cells: ColabCellSummary[] = await page.evaluate(() => {
+			const doc = document as any;
+			const nodes = Array.from(doc.querySelectorAll(".cell, colab-cell") as Iterable<any>);
+			return nodes.map((cell: any, index: number) => {
+				const cls = String(cell.className ?? "");
+				const type: "code" | "markdown" = /\btext\b|\bmarkdown\b/i.test(cls) ? "markdown" : "code";
+				const preview = String(cell.innerText ?? "")
+					.replace(/\s+/g, " ")
+					.trim()
+					.slice(0, 160);
+				const hasOutput = Boolean(
+					cell.querySelector(".output_area, .output_wrapper, colab-output, iframe[src*='outputframe']"),
+				);
+				return { index, type, preview, hasOutput };
+			});
+		});
+		return { url: page.url(), cells };
+	});
+}
+
+async function typeCodeIntoFocusedEditor(page: Page, code: string): Promise<void> {
+	await page.keyboard.down("Control");
+	await page.keyboard.press("a");
+	await page.keyboard.up("Control");
+	await page.keyboard.press("Backspace");
+	const normalized = code.replace(/\r\n/g, "\n");
+	// Use execCommand('insertText') first so Monaco/CodeMirror inserts raw code atomically
+	// without auto-closing quotes/braces or auto-indent mangling multiline Python.
+	const inserted = await page
+		.evaluate((text: string) => {
+			const doc = document as any;
+			return Boolean(doc.execCommand?.("insertText", false, text));
+		}, normalized)
+		.catch(() => false);
+	if (!inserted) {
+		const lines = normalized.split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i]!.length > 0) {
+				await page.keyboard.sendCharacter(lines[i]!);
+			}
+			if (i < lines.length - 1) {
+				await page.keyboard.press("Enter");
+			}
+		}
+	}
+}
+
+export async function editColabCell(options: {
+	profileDir: string;
+	cellIndex: number;
+	code: string;
+	run?: boolean;
+	url?: string;
+	waitMs?: number;
+}): Promise<{ url: string; cellIndex: number; outputs: ColabCellOutput[] }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const targetPos = await page.evaluate((idx: number) => {
+			const doc = document as any;
+			const cells = Array.from(doc.querySelectorAll(".cell, colab-cell") as Iterable<any>);
+			const cell = cells[idx];
+			if (!cell) return null;
+			cell.scrollIntoView?.({ block: "center" });
+			const editor = cell.querySelector(".monaco-editor .view-lines, .CodeMirror, .monaco-editor") ?? cell;
+			const r = editor.getBoundingClientRect?.();
+			return r && r.width > 0 ? { x: r.x + Math.min(r.width / 2, 120), y: r.y + Math.min(r.height / 2, 24) } : null;
+		}, options.cellIndex);
+		if (!targetPos) {
+			throw new Error(`Cell index ${options.cellIndex} was not found in the active Colab notebook.`);
+		}
+		await page.mouse.click(targetPos.x, targetPos.y);
+		await new Promise(r => setTimeout(r, 350));
+		await typeCodeIntoFocusedEditor(page, options.code);
+
+		if (options.run !== false) {
+			await runFocusedColabCell(page);
+			const waitBudget = Math.min(Math.max(options.waitMs ?? 30_000, 2_000), 120_000);
+			const deadline = Date.now() + waitBudget;
+			await new Promise(r => setTimeout(r, 2_500));
+			while (Date.now() < deadline) {
+				await dismissColabDialogsIfPresent(page);
+				const running = await isColabExecuting(page);
+				if (!running) break;
+				await new Promise(r => setTimeout(r, 800));
+			}
+		}
+		const outputs = await scrapeColabCellOutputs(page);
+		return { url: page.url(), cellIndex: options.cellIndex, outputs };
+	});
+}
+
+export async function deleteColabCell(options: {
+	profileDir: string;
+	cellIndex: number;
+	url?: string;
+}): Promise<{ deleted: boolean; remainingCells: number }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const cellPos = await page.evaluate((idx: number) => {
+			const doc = document as any;
+			const cells = Array.from(doc.querySelectorAll(".cell, colab-cell") as Iterable<any>);
+			const cell = cells[idx];
+			if (!cell) return null;
+			cell.scrollIntoView?.({ block: "center" });
+			const r = cell.getBoundingClientRect?.();
+			return r && r.width > 0 ? { x: r.x + 80, y: r.y + 18 } : null;
+		}, options.cellIndex);
+		if (!cellPos) {
+			throw new Error(`Cell index ${options.cellIndex} was not found in the active Colab notebook.`);
+		}
+		await page.mouse.click(cellPos.x, cellPos.y);
+		await new Promise(r => setTimeout(r, 300));
+		await page.keyboard.down("Control");
+		await page.keyboard.press("m");
+		await page.keyboard.up("Control");
+		await page.keyboard.press("d");
+		await new Promise(r => setTimeout(r, 500));
+		const remainingCells = await page.evaluate(() => (document as any).querySelectorAll(".cell, colab-cell").length);
+		return { deleted: true, remainingCells };
+	});
+}
+
+export async function clearColabOutputs(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<{ cleared: boolean }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const editPos = await findCenterMatching(page, "div, button, span", "^Edit$");
+		if (editPos) {
+			await page.mouse.click(editPos.x, editPos.y);
+			await new Promise(r => setTimeout(r, 450));
+			const clearPos = await findCenterMatching(page, '[role="menuitem"], div, span, button', "^clear all outputs$");
+			if (clearPos) {
+				await page.mouse.click(clearPos.x, clearPos.y);
+				await new Promise(r => setTimeout(r, 500));
+				return { cleared: true };
+			}
+			await page.keyboard.press("Escape");
+		}
+		return { cleared: false };
+	});
+}
+
+export async function runColabShell(options: {
+	profileDir: string;
+	command: string;
+	url?: string;
+	waitMs?: number;
+}): Promise<{ url: string; exitCode: number; stdout: string; stderr: string }> {
+	const token = `SH_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+	const cmdB64 = Buffer.from(options.command, "utf8").toString("base64");
+	const pyCode = [
+		"import base64, json, subprocess",
+		`__cmd = base64.b64decode(${JSON.stringify(cmdB64)}).decode("utf-8")`,
+		`__p = subprocess.run(__cmd, shell=True, capture_output=True, text=True)`,
+		`print(${JSON.stringify(`__AERY_${token}_START__`)} + json.dumps({"rc": __p.returncode, "out": __p.stdout[-8000:], "err": __p.stderr[-4000:]}) + ${JSON.stringify(`__AERY_${token}_END__`)})`,
+	].join("\n");
+
+	const startTag = `__AERY_${token}_START__`;
+	const endTag = `__AERY_${token}_END__`;
+	const res = await addAndRunColabCell({
+		profileDir: options.profileDir,
+		code: pyCode,
+		run: true,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: options.waitMs ?? 45_000,
+		expectedMarker: endTag,
+	});
+	for (let i = res.outputs.length - 1; i >= 0; i--) {
+		const txt = res.outputs[i]!.text;
+		const s = txt.indexOf(startTag);
+		const e = txt.indexOf(endTag);
+		if (s !== -1 && e !== -1 && e > s) {
+			try {
+				const parsed = JSON.parse(txt.slice(s + startTag.length, e)) as {
+					rc: number;
+					out: string;
+					err: string;
+				};
+				return { url: res.url, exitCode: parsed.rc, stdout: parsed.out, stderr: parsed.err };
+			} catch {}
+		}
+	}
+	const fallback = res.outputs[res.outputs.length - 1]?.text ?? "";
+	return { url: res.url, exitCode: -1, stdout: fallback, stderr: "" };
+}
+
+async function waitForDownloadedFile(dir: string, timeoutMs = 45_000): Promise<string> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const entries = fs.readdirSync(dir).filter(f => !f.endsWith(".crdownload") && !f.startsWith("."));
+		if (entries.length > 0) {
+			const full = path.join(dir, entries[0]!);
+			const stat = fs.statSync(full);
+			if (stat.size > 0) {
+				await new Promise(r => setTimeout(r, 400));
+				return full;
+			}
+		}
+		await new Promise(r => setTimeout(r, 400));
+	}
+	throw new Error(`Timed out waiting for Colab file download after ${Math.round(timeoutMs / 1000)}s.`);
+}
+
+export async function uploadColabFile(options: {
+	profileDir: string;
+	localPath: string;
+	remotePath?: string;
+	url?: string;
+}): Promise<{ remotePath: string; bytes: number; method: "base64" | "file_chooser" }> {
+	if (!fs.existsSync(options.localPath)) {
+		throw new Error(`Local file not found: ${options.localPath}`);
+	}
+	const stat = fs.statSync(options.localPath);
+	const remotePath = options.remotePath?.trim() || `/content/${path.basename(options.localPath)}`;
+
+	// Direct base64 transfer for files <= 512 KB (verified on-VM via runColabShell).
+	if (stat.size <= 512 * 1024) {
+		const b64 = fs.readFileSync(options.localPath).toString("base64");
+		const pyOneLiner = `python3 -c ${JSON.stringify(
+			`import base64, os; p=${JSON.stringify(remotePath)}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); open(p,'wb').write(base64.b64decode(${JSON.stringify(b64)})); print(os.path.getsize(p))`,
+		)}`;
+		const res = await runColabShell({
+			profileDir: options.profileDir,
+			command: pyOneLiner,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: 55_000,
+		});
+		if (res.exitCode !== 0) {
+			throw new Error(`Colab upload failed (exit=${res.exitCode}): ${res.stderr || res.stdout}`);
+		}
+		return { remotePath, bytes: stat.size, method: "base64" };
+	}
+
+	// Larger files: use Colab's Files sidebar native upload via Puppeteer file chooser.
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitForColabNotebookLoaded(page);
+		}
+		const folderPos = await findCenterMatching(page, "button, md-icon-button, colab-left-pane-button", "^files$|folder");
+		if (folderPos) {
+			await page.mouse.click(folderPos.x, folderPos.y);
+			await new Promise(r => setTimeout(r, 1_000));
+		}
+		const uploadPos = await findCenterMatching(
+			page,
+			"button, md-icon-button, [role='button']",
+			"upload to session storage",
+		);
+		if (!uploadPos) {
+			throw new Error("Could not locate 'Upload to session storage' button in Colab Files sidebar.");
+		}
+		const [chooser] = await Promise.all([
+			page.waitForFileChooser({ timeout: 15_000 }),
+			page.mouse.click(uploadPos.x, uploadPos.y),
+		]);
+		await chooser.accept([options.localPath]);
+		await new Promise(r => setTimeout(r, 2_500));
+		return { remotePath: `/content/${path.basename(options.localPath)}`, bytes: stat.size, method: "file_chooser" };
+	});
+}
+
+export async function downloadColabFile(options: {
+	profileDir: string;
+	remotePath: string;
+	localPath: string;
+	url?: string;
+	timeoutMs?: number;
+}): Promise<{ remotePath: string; localPath: string; bytes: number }> {
+	const sizeCheck = await runColabShell({
+		profileDir: options.profileDir,
+		command: `python3 -c ${JSON.stringify(
+			`import base64, os, sys; p=${JSON.stringify(options.remotePath)}; sz=os.path.getsize(p); print(sz); sys.stdout.write(base64.b64encode(open(p,'rb').read()).decode('ascii')) if sz <= 4096 else None`,
+		)}`,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: 35_000,
+	});
+	if (sizeCheck.exitCode !== 0) {
+		throw new Error(`Remote file unavailable on Colab (${options.remotePath}): ${sizeCheck.stderr || sizeCheck.stdout}`);
+	}
+	const nl = sizeCheck.stdout.indexOf("\n");
+	const sizeNum = Number(nl === -1 ? sizeCheck.stdout.trim() : sizeCheck.stdout.slice(0, nl).trim());
+	if (Number.isFinite(sizeNum) && sizeNum >= 0 && sizeNum <= 4096 && nl !== -1) {
+		const b64 = sizeCheck.stdout.slice(nl + 1).trim();
+		const buf = Buffer.from(b64, "base64");
+		fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
+		fs.writeFileSync(options.localPath, buf);
+		return { remotePath: options.remotePath, localPath: options.localPath, bytes: buf.length };
+	}
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-dl-"));
+	try {
+		await withColabPage(options.profileDir, async page => {
+			const cdp = await page.browser().target().createCDPSession();
+			await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: tmpDir });
+		});
+		await addAndRunColabCell({
+			profileDir: options.profileDir,
+			code: `from google.colab import files\nfiles.download(${JSON.stringify(options.remotePath)})`,
+			run: true,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: 30_000,
+		});
+		const downloaded = await waitForDownloadedFile(tmpDir, options.timeoutMs ?? 45_000);
+		fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
+		fs.copyFileSync(downloaded, options.localPath);
+		const bytes = fs.statSync(options.localPath).size;
+		return { remotePath: options.remotePath, localPath: options.localPath, bytes };
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+export async function uploadColabNotebook(options: {
+	profileDir: string;
+	localPath: string;
+}): Promise<{ url: string; title: string }> {
+	if (!fs.existsSync(options.localPath)) {
+		throw new Error(`Notebook file not found: ${options.localPath}`);
+	}
+	return withColabPage(options.profileDir, async page => {
+		if (!/colab\.research\.google\.com/i.test(page.url())) {
+			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
+		await waitForColabNotebookLoaded(page);
+		const filePos = await findCenterMatching(page, "div, button, span", "^File$");
+		if (!filePos) throw new Error("Could not locate 'File' menu.");
+		await page.mouse.click(filePos.x, filePos.y);
+		await new Promise(r => setTimeout(r, 450));
+		const uploadItem = await findCenterMatching(page, '[role="menuitem"], div, span, button', "^upload notebook$");
+		if (!uploadItem) throw new Error("Could not locate 'Upload notebook' menu item.");
+		await page.mouse.click(uploadItem.x, uploadItem.y);
+		await new Promise(r => setTimeout(r, 900));
+		const browsePos = await findCenterMatching(page, "button, md-filled-button, md-outlined-button, span", "^browse$");
+		if (!browsePos) throw new Error("Could not locate 'Browse' button in Upload notebook dialog.");
+		const [chooser] = await Promise.all([
+			page.waitForFileChooser({ timeout: 15_000 }),
+			page.mouse.click(browsePos.x, browsePos.y),
+		]);
+		await chooser.accept([options.localPath]);
+		await new Promise(r => setTimeout(r, 4_000));
+		await waitForColabNotebookLoaded(page);
+		return {
+			url: page.url(),
+			title: (await page.title().catch(() => "")) || path.basename(options.localPath),
+		};
+	});
+}
+
+export async function downloadColabNotebook(options: {
+	profileDir: string;
+	localPath: string;
+	url?: string;
+	timeoutMs?: number;
+}): Promise<{ localPath: string; bytes: number }> {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-nb-"));
+	try {
+		return await withColabPage(options.profileDir, async page => {
+			if (options.url?.trim()) {
+				await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+				await waitForColabNotebookLoaded(page);
+			}
+			const cdp = await page.browser().target().createCDPSession();
+			await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: tmpDir });
+			const filePos = await findCenterMatching(page, "div, button, span", "^File$");
+			if (!filePos) throw new Error("Could not locate 'File' menu.");
+			await page.mouse.click(filePos.x, filePos.y);
+			await new Promise(r => setTimeout(r, 450));
+			const dlPos = await findCenterMatching(page, '[role="menuitem"], div, span', "^download");
+			if (!dlPos) throw new Error("Could not locate 'Download' submenu.");
+			await page.mouse.move(dlPos.x, dlPos.y);
+			await new Promise(r => setTimeout(r, 500));
+			const ipynbPos = await findCenterMatching(page, '[role="menuitem"], div, span', "download \\.ipynb");
+			if (!ipynbPos) throw new Error("Could not locate 'Download .ipynb' item.");
+			await page.mouse.click(ipynbPos.x, ipynbPos.y);
+			const downloaded = await waitForDownloadedFile(tmpDir, options.timeoutMs ?? 30_000);
+			fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
+			fs.copyFileSync(downloaded, options.localPath);
+			const bytes = fs.statSync(options.localPath).size;
+			return { localPath: options.localPath, bytes };
+		});
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 }

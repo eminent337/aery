@@ -13,14 +13,27 @@ import * as z from "zod/v4";
 import {
 	addAndRunColabCell,
 	clearColabAuth,
+	clearColabOutputs,
 	createLocalColabNotebook,
+	deleteColabCell,
+	downloadColabFile,
+	downloadColabNotebook,
+	editColabCell,
 	getColabAuthStatus,
 	getColabOutputs,
 	getColabProfileDir,
+	getColabRuntimeStats,
+	interruptColabExecution,
+	listColabCells,
 	openColabNotebook,
+	restartColabRuntime,
 	runAllColabCells,
 	runColabLogin,
+	runColabShell,
+	setColabKeepAlive,
 	setColabRuntime,
+	uploadColabFile,
+	uploadColabNotebook,
 } from "../connectors/colab-browser";
 import type { ToolSession } from "../sdk";
 import { ToolError } from "./tool-errors";
@@ -35,19 +48,42 @@ const colabSchema = z.object({
 		"create_notebook",
 		"open_notebook",
 		"set_runtime",
+		"runtime_stats",
+		"keep_alive",
+		"interrupt",
+		"restart_runtime",
+		"list_cells",
 		"add_cell",
 		"run_cell",
+		"edit_cell",
+		"delete_cell",
+		"clear_outputs",
 		"run_all",
+		"run_shell",
 		"get_outputs",
+		"upload_file",
+		"download_file",
+		"upload_notebook",
+		"download_notebook",
 		"create_local_notebook",
 	] as const),
 	url: z.string().optional().describe("Colab, Google Drive, or GitHub notebook URL"),
-	code: z.string().optional().describe("Python code for add_cell / run_cell"),
+	code: z.string().optional().describe("Python code for add_cell / run_cell / edit_cell"),
+	command: z.string().optional().describe("Bash command to execute on the Colab GPU VM for run_shell"),
+	cell_index: z.number().int().min(0).optional().describe("0-based cell index for edit_cell or delete_cell"),
+	run: z.boolean().optional().describe("For edit_cell: whether to execute the cell after editing (default true)"),
 	accelerator: z
 		.enum(["cpu", "t4", "l4", "a100", "tpu"] as const)
 		.optional()
 		.describe("Hardware accelerator for set_runtime or create_local_notebook"),
-	wait_ms: z.number().int().min(1_500).max(180_000).optional().describe("Max ms to wait for cell execution"),
+	high_ram: z.boolean().optional().describe("Colab Pro High-RAM toggle for set_runtime"),
+	enabled: z.boolean().optional().describe("Enable or disable keep_alive background session protection"),
+	wait_ms: z.number().int().min(1_500).max(180_000).optional().describe("Max ms to wait for cell/shell execution"),
+	local_path: z
+		.string()
+		.optional()
+		.describe("Local file path for upload_file, download_file, upload_notebook, or download_notebook"),
+	remote_path: z.string().optional().describe("Remote VM path on Colab (e.g. '/content/model.pt') for upload_file / download_file"),
 	file_path: z.string().optional().describe("Output .ipynb file path for create_local_notebook"),
 	cells: z
 		.array(
@@ -66,10 +102,13 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 	readonly name = "colab";
 	readonly label = "Google Colab";
 	readonly loadMode = "essential";
-	readonly summary = "Run Python notebooks on Google Colab cloud GPUs/TPUs and author local .ipynb notebooks";
+	readonly summary = "Full cloud GPU/TPU workstation on Google Colab (cells, shell, files, High-RAM, keep-alive, Browsercast)";
 	readonly description =
-		"Control Google Colab (status, connect, disconnect, create_notebook, open_notebook, set_runtime [cpu|t4|l4|a100|tpu], add_cell, run_cell, run_all, get_outputs, create_local_notebook). " +
-		"Streams live on Browsercast (/projector) so the user can watch GPU training or take control anytime.";
+		"Control Google Colab Pro/Free as a full cloud GPU/TPU workstation: " +
+		"auth (status, connect, disconnect), notebooks (create_notebook, open_notebook, upload_notebook, download_notebook, create_local_notebook), " +
+		"runtime (set_runtime [cpu|t4|l4|a100|tpu + high_ram], runtime_stats, keep_alive, interrupt, restart_runtime), " +
+		"cells & shell (list_cells, add_cell, run_cell, edit_cell, delete_cell, clear_outputs, run_all, run_shell, get_outputs), " +
+		"and two-way file transfer (upload_file, download_file). Streams live on Browsercast (/projector).";
 	readonly parameters = colabSchema;
 	readonly strict = true;
 
@@ -156,10 +195,197 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 			const res = await setColabRuntime({
 				profileDir: this.#profileDir,
 				accelerator: params.accelerator,
+				highRam: params.high_ram,
 				url: params.url,
 			});
-			return toolResult<Record<string, unknown>>({ accelerator: res.accelerator, applied: res.applied })
+			return toolResult<Record<string, unknown>>({
+				accelerator: res.accelerator,
+				highRam: res.highRam,
+				applied: res.applied,
+			})
 				.text(res.message)
+				.done();
+		}
+
+		if (params.action === "keep_alive") {
+			const enabled = params.enabled ?? true;
+			const res = setColabKeepAlive(this.#profileDir, enabled);
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(
+					res.activeSession
+						? `Colab keep-alive ${enabled ? "enabled (session will stay open during long training)" : "disabled"}.`
+						: `Colab keep-alive preference noted (${enabled}), but no active browser session is open yet.`,
+				)
+				.done();
+		}
+
+		if (params.action === "runtime_stats") {
+			const res = await getColabRuntimeStats({ profileDir: this.#profileDir, url: params.url });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(
+					`Colab runtime: ${res.statusText} | connected=${res.connected} | executing=${res.executing} | keepAlive=${res.keepAlive} | cells=${res.cellCount} (${res.url})`,
+				)
+				.done();
+		}
+
+		if (params.action === "interrupt") {
+			const res = await interruptColabExecution({ profileDir: this.#profileDir, url: params.url });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(res.message)
+				.done();
+		}
+
+		if (params.action === "restart_runtime") {
+			const res = await restartColabRuntime({ profileDir: this.#profileDir, url: params.url });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(res.message)
+				.done();
+		}
+
+		if (params.action === "list_cells") {
+			const res = await listColabCells({ profileDir: this.#profileDir, url: params.url });
+			const lines = res.cells.map(
+				c => `[${c.index}] (${c.type}${c.hasOutput ? ", has output" : ""}) ${c.preview || "<empty>"}`,
+			);
+			return toolResult<Record<string, unknown>>({ url: res.url, cellCount: res.cells.length, cells: res.cells })
+				.text(wrapUntrustedData(`colab:${res.url}`, lines.join("\n") || "No cells found."))
+				.done();
+		}
+
+		if (params.action === "edit_cell") {
+			if (typeof params.cell_index !== "number") {
+				throw new ToolError("Action 'edit_cell' requires 'cell_index' (0-based integer).");
+			}
+			if (!params.code?.trim()) {
+				throw new ToolError("Action 'edit_cell' requires 'code'.");
+			}
+			const res = await editColabCell({
+				profileDir: this.#profileDir,
+				cellIndex: params.cell_index,
+				code: params.code,
+				run: params.run ?? true,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			const formatted = formatColabOutputs(res.outputs);
+			return toolResult<Record<string, unknown>>({
+				url: res.url,
+				cellIndex: res.cellIndex,
+				outputCount: res.outputs.length,
+				outputs: res.outputs,
+			})
+				.text(wrapUntrustedData(`colab:${res.url}`, formatted || `Edited cell ${res.cellIndex}.`))
+				.done();
+		}
+
+		if (params.action === "delete_cell") {
+			if (typeof params.cell_index !== "number") {
+				throw new ToolError("Action 'delete_cell' requires 'cell_index' (0-based integer).");
+			}
+			const res = await deleteColabCell({
+				profileDir: this.#profileDir,
+				cellIndex: params.cell_index,
+				url: params.url,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Deleted cell ${params.cell_index} (${res.remainingCells} cells remaining).`)
+				.done();
+		}
+
+		if (params.action === "clear_outputs") {
+			const res = await clearColabOutputs({ profileDir: this.#profileDir, url: params.url });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(res.cleared ? "Cleared all Colab cell outputs." : "Could not locate 'Clear all outputs' menu item.")
+				.done();
+		}
+
+		if (params.action === "run_shell") {
+			if (!params.command?.trim()) {
+				throw new ToolError("Action 'run_shell' requires 'command' (e.g. 'nvidia-smi' or 'pip install -q timm').");
+			}
+			const res = await runColabShell({
+				profileDir: this.#profileDir,
+				command: params.command,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			const body = [
+				`exit_code: ${res.exitCode}`,
+				res.stdout ? `stdout:\n${res.stdout}` : "",
+				res.stderr ? `stderr:\n${res.stderr}` : "",
+			]
+				.filter(Boolean)
+				.join("\n\n");
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-shell:${res.url}`, body))
+				.done();
+		}
+
+		if (params.action === "upload_file") {
+			if (!params.local_path?.trim()) {
+				throw new ToolError("Action 'upload_file' requires 'local_path'.");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await uploadColabFile({
+				profileDir: this.#profileDir,
+				localPath: resolved,
+				remotePath: params.remote_path,
+				url: params.url,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Uploaded ${resolved} -> ${res.remotePath} (${res.bytes} bytes via ${res.method}).`)
+				.done();
+		}
+
+		if (params.action === "download_file") {
+			if (!params.remote_path?.trim() || !params.local_path?.trim()) {
+				throw new ToolError("Action 'download_file' requires both 'remote_path' and 'local_path'.");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await downloadColabFile({
+				profileDir: this.#profileDir,
+				remotePath: params.remote_path.trim(),
+				localPath: resolved,
+				url: params.url,
+				timeoutMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Downloaded ${res.remotePath} -> ${res.localPath} (${res.bytes} bytes).`)
+				.done();
+		}
+
+		if (params.action === "upload_notebook") {
+			if (!params.local_path?.trim()) {
+				throw new ToolError("Action 'upload_notebook' requires 'local_path' (path to a local .ipynb file).");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await uploadColabNotebook({ profileDir: this.#profileDir, localPath: resolved });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Uploaded notebook to Google Colab: ${res.title} (${res.url})`)
+				.done();
+		}
+
+		if (params.action === "download_notebook") {
+			if (!params.local_path?.trim()) {
+				throw new ToolError("Action 'download_notebook' requires 'local_path' (destination .ipynb path).");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await downloadColabNotebook({
+				profileDir: this.#profileDir,
+				localPath: resolved,
+				url: params.url,
+				timeoutMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Downloaded Colab notebook -> ${res.localPath} (${res.bytes} bytes).`)
 				.done();
 		}
 
