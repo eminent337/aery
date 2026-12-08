@@ -451,7 +451,7 @@ export function renderProjectorHtml(): string {
   screen.addEventListener('mousemove', e => {
     if (!controlEnabled) return;
     const now = Date.now();
-    if (now - lastMoveAt < 50) return;
+    if (now - lastMoveAt < 16) return;
     lastMoveAt = now;
     const pt = mapCoords(e);
     if (pt) send({ type: 'input_event', event: { kind: 'move', x: pt.x, y: pt.y } });
@@ -460,7 +460,7 @@ export function renderProjectorHtml(): string {
     if (!controlEnabled) return;
     e.preventDefault();
     const now = Date.now();
-    if (now - lastWheelAt < 40) return;
+    if (now - lastWheelAt < 20) return;
     lastWheelAt = now;
     send({ type: 'input_event', event: { kind: 'wheel', deltaX: e.deltaX, deltaY: e.deltaY } });
   }, { passive: false });

@@ -167,8 +167,9 @@ export class ProjectorBridge {
 	#activeFrameHandler: ((payload: { data: string; sessionId: number }) => void) | undefined;
 	#activeXvfbProc: ChildProcess | undefined;
 	#activeXvfbPageId: string | undefined;
+	#activeXvfbInputProc: ChildProcess | undefined;
+	#activeXvfbInputDisplay: string | undefined;
 	#xvfbInputQueue: Promise<void> = Promise.resolve();
-	#pendingXvfbMove: { x: number; y: number } | undefined;
 	#lastFrameByPage = new Map<string, { pageId: string; url: string; title: string; data: string; timestamp: number }>();
 	#activity: ProjectorActivityItem[] = [];
 	#changes: ProjectorFileChange[] = [];
@@ -234,7 +235,7 @@ export class ProjectorBridge {
 			display: options.display,
 			width: options.width,
 			height: options.height,
-			fps: options.fps ?? 12,
+			fps: options.fps ?? 24,
 			title: label,
 		};
 		this.#pages.set(id, entry);
@@ -410,59 +411,131 @@ export class ProjectorBridge {
 		} catch {}
 	}
 
+	#ensureXvfbInputProc(display: string): ChildProcess | undefined {
+		if (
+			this.#activeXvfbInputProc &&
+			this.#activeXvfbInputDisplay === display &&
+			!this.#activeXvfbInputProc.killed &&
+			this.#activeXvfbInputProc.exitCode === null &&
+			this.#activeXvfbInputProc.stdin?.writable
+		) {
+			return this.#activeXvfbInputProc;
+		}
+		this.#stopXvfbInputProc();
+		try {
+			const proc = spawn("xdotool", ["-"], {
+				env: { ...process.env, DISPLAY: display, WAYLAND_DISPLAY: "" },
+				stdio: ["pipe", "ignore", "ignore"],
+			});
+			this.#activeXvfbInputProc = proc;
+			this.#activeXvfbInputDisplay = display;
+			proc.on("exit", () => {
+				if (this.#activeXvfbInputProc === proc) {
+					this.#activeXvfbInputProc = undefined;
+					this.#activeXvfbInputDisplay = undefined;
+				}
+			});
+			proc.on("error", () => {
+				if (this.#activeXvfbInputProc === proc) {
+					this.#activeXvfbInputProc = undefined;
+					this.#activeXvfbInputDisplay = undefined;
+				}
+			});
+			return proc;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#stopXvfbInputProc(): void {
+		const proc = this.#activeXvfbInputProc;
+		this.#activeXvfbInputProc = undefined;
+		this.#activeXvfbInputDisplay = undefined;
+		if (!proc) return;
+		try {
+			proc.stdin?.end();
+			proc.kill("SIGTERM");
+		} catch {}
+	}
+
 	#enqueueXvfbInput(
 		source: Extract<RegisteredSource, { kind: "xvfb" }>,
 		event: ProjectorInputEvent,
 	): void {
 		const env = { ...process.env, DISPLAY: source.display, WAYLAND_DISPLAY: "" };
+
+		// Fast path: persistent `xdotool -` stdin pipe (<1ms, zero subprocess fork overhead)
 		if (event.kind === "move") {
-			const hadPending = Boolean(this.#pendingXvfbMove);
-			this.#pendingXvfbMove = { x: event.x, y: event.y };
-			if (hadPending) return;
-			this.#xvfbInputQueue = this.#xvfbInputQueue
-				.then(async () => {
-					const pt = this.#pendingXvfbMove;
-					this.#pendingXvfbMove = undefined;
-					if (!pt) return;
-					await execFileAsync("xdotool", ["mousemove", String(Math.round(pt.x)), String(Math.round(pt.y))], {
-						env,
-						timeout: 2_500,
-					}).catch(() => {});
-				})
-				.catch(() => {});
+			const proc = this.#ensureXvfbInputProc(source.display);
+			if (proc?.stdin?.writable) {
+				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)}\n`);
+			}
 			return;
 		}
-
-		let args: string[] | null = null;
 		if (event.kind === "click") {
-			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "click", String(event.button ?? 1)];
-		} else if (event.kind === "mousedown") {
-			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "mousedown", String(event.button ?? 1)];
-		} else if (event.kind === "mouseup") {
-			args = ["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y)), "mouseup", String(event.button ?? 1)];
-		} else if (event.kind === "wheel") {
+			const proc = this.#ensureXvfbInputProc(source.display);
+			if (proc?.stdin?.writable) {
+				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)} click ${event.button ?? 1}\n`);
+			}
+			return;
+		}
+		if (event.kind === "mousedown") {
+			const proc = this.#ensureXvfbInputProc(source.display);
+			if (proc?.stdin?.writable) {
+				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)} mousedown ${event.button ?? 1}\n`);
+			}
+			return;
+		}
+		if (event.kind === "mouseup") {
+			const proc = this.#ensureXvfbInputProc(source.display);
+			if (proc?.stdin?.writable) {
+				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)} mouseup ${event.button ?? 1}\n`);
+			}
+			return;
+		}
+		if (event.kind === "wheel") {
 			const useVert = Math.abs(event.deltaY) >= Math.abs(event.deltaX);
 			const primaryDelta = useVert ? event.deltaY : event.deltaX;
 			if (primaryDelta === 0) return;
 			const btn = useVert ? (primaryDelta < 0 ? "4" : "5") : primaryDelta < 0 ? "6" : "7";
 			const repeat = Math.min(5, Math.max(1, Math.round(Math.abs(primaryDelta) / 40)));
-			args = ["click", "--repeat", String(repeat), btn];
-		} else if (event.kind === "key") {
+			const proc = this.#ensureXvfbInputProc(source.display);
+			if (proc?.stdin?.writable) {
+				proc.stdin.write(`click --repeat ${repeat} ${btn}\n`);
+			}
+			return;
+		}
+		if (event.kind === "key") {
 			const mods = (event.modifiers ?? []).filter(m => ["Control", "Alt", "Meta", "Shift"].includes(m));
 			if (event.text && mods.length === 0) {
-				args = ["type", "--clearmodifiers", "--delay", "12", "--", event.text];
-			} else if (event.key) {
-				args = ["key", "--clearmodifiers", mapBrowserKeyToX11(event.key, mods)];
+				const text = event.text;
+				this.#xvfbInputQueue = this.#xvfbInputQueue
+					.then(async () => {
+						await execFileAsync("xdotool", ["type", "--clearmodifiers", "--delay", "0", "--", text], {
+							env,
+							timeout: 2_500,
+						}).catch(() => {});
+					})
+					.catch(() => {});
+				return;
+			}
+			if (event.key) {
+				const chord = mapBrowserKeyToX11(event.key, mods);
+				const proc = this.#ensureXvfbInputProc(source.display);
+				if (proc?.stdin?.writable && /^[A-Za-z0-9_+]+$/.test(chord)) {
+					proc.stdin.write(`key --clearmodifiers ${chord}\n`);
+					return;
+				}
+				this.#xvfbInputQueue = this.#xvfbInputQueue
+					.then(async () => {
+						await execFileAsync("xdotool", ["key", "--clearmodifiers", chord], {
+							env,
+							timeout: 2_500,
+						}).catch(() => {});
+					})
+					.catch(() => {});
 			}
 		}
-
-		if (!args) return;
-		const cmdArgs = args;
-		this.#xvfbInputQueue = this.#xvfbInputQueue
-			.then(async () => {
-				await execFileAsync("xdotool", cmdArgs, { env, timeout: 2_500 }).catch(() => {});
-			})
-			.catch(() => {});
 	}
 
 	bindSession(session: { subscribe?: (cb: (event: any) => void) => () => void } | undefined): void {
@@ -646,8 +719,14 @@ export class ProjectorBridge {
 			[
 				"-loglevel",
 				"error",
+				"-fflags",
+				"nobuffer",
+				"-flags",
+				"low_delay",
 				"-f",
 				"x11grab",
+				"-draw_mouse",
+				"1",
 				"-framerate",
 				String(entry.fps),
 				"-video_size",
@@ -657,7 +736,7 @@ export class ProjectorBridge {
 				"-c:v",
 				"mjpeg",
 				"-q:v",
-				"6",
+				"7",
 				"-f",
 				"image2pipe",
 				"pipe:1",
@@ -712,6 +791,7 @@ export class ProjectorBridge {
 				xvfbProc.kill("SIGTERM");
 			} catch {}
 		}
+		this.#stopXvfbInputProc();
 
 		const cdp = this.#activeCdp;
 		const handler = this.#activeFrameHandler;
