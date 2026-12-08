@@ -874,11 +874,19 @@ export function xvfbAuthPromptHint(ocrText: string | undefined): string | null {
 }
 
 function xvfbCommandFixup(cmd: string): string {
-	// Wayland-native apps refuse to fall back to X11 silently — force it.
-	if (/\b(brave|chromium|google-chrome|msedge|electron|code)\b/.test(cmd) && !cmd.includes("--ozone-platform")) {
-		return cmd.replace(/^(flatpak run \S+|[^ ]+\.AppImage|\S+)/, "$& --ozone-platform=x11");
+	let fixed = cmd;
+	// Flatpak apps inherit the host Wayland socket unless explicitly blocked; keep them inside Xvfb.
+	if (/^flatpak\s+run\b/.test(fixed) && !fixed.includes("--nosocket=wayland")) {
+		fixed = fixed.replace(
+			/^flatpak\s+run\b/,
+			`flatpak run --nosocket=wayland --env=DISPLAY=${XVFB_DISPLAY} --env=QT_QPA_PLATFORM=xcb --env=GDK_BACKEND=x11`,
+		);
 	}
-	return cmd;
+	// Wayland-native apps refuse to fall back to X11 silently — force it.
+	if (/\b(brave|chromium|google-chrome|msedge|electron|code)\b/.test(fixed) && !fixed.includes("--ozone-platform")) {
+		fixed = fixed.replace(/^(flatpak run (?:--\S+\s+)*\S+|[^ ]+\.AppImage|\S+)/, "$& --ozone-platform=x11");
+	}
+	return fixed;
 }
 /** One mapped window on the virtual display: id + absolute position + size. */
 export interface XvfbMappedWindow {
@@ -7257,6 +7265,29 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					const fresh = xvfbNewWindows(before, after_);
 					const appLabel = params.command.trim().split(/\s+/)[0]?.split("/").pop() || "App";
 					const [xw, xh] = xvfbGeometry();
+					// On bare Xvfb (no WM), raise, focus, and fit newly mapped windows so Qt/CEF/GTK apps accept input.
+					const mappedNow = await xvfbMappedWindows();
+					const topWin = mappedNow[mappedNow.length - 1];
+					if (topWin) {
+						await runCmd(
+							"xdotool",
+							[
+								"windowmove",
+								topWin.id,
+								"0",
+								"0",
+								"windowsize",
+								topWin.id,
+								String(xw),
+								String(xh),
+								"windowraise",
+								topWin.id,
+								"windowfocus",
+								topWin.id,
+							],
+							{ env: xvfbEnv(), timeout: 2_500 },
+						).catch(() => {});
+					}
 					ProjectorBridge.getInstance().registerXvfbDisplay("xvfb:99", `Desktop: ${appLabel} (:99)`, {
 						display: XVFB_DISPLAY,
 						width: xw,

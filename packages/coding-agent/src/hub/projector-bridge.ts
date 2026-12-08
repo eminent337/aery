@@ -458,6 +458,14 @@ export class ProjectorBridge {
 		} catch {}
 	}
 
+	#focusXvfbWindowUnderPointer(env: NodeJS.ProcessEnv): void {
+		void execFileAsync(
+			"sh",
+			["-c", 'eval "$(xdotool getmouselocation --shell)" 2>/dev/null && [ -n "$WINDOW" ] && [ "$WINDOW" != "0" ] && xdotool windowfocus "$WINDOW" 2>/dev/null || true'],
+			{ env, timeout: 1_500 },
+		).catch(() => {});
+	}
+
 	#enqueueXvfbInput(
 		source: Extract<RegisteredSource, { kind: "xvfb" }>,
 		event: ProjectorInputEvent,
@@ -477,6 +485,7 @@ export class ProjectorBridge {
 			if (proc?.stdin?.writable) {
 				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)} click ${event.button ?? 1}\n`);
 			}
+			this.#focusXvfbWindowUnderPointer(env);
 			return;
 		}
 		if (event.kind === "mousedown") {
@@ -484,6 +493,7 @@ export class ProjectorBridge {
 			if (proc?.stdin?.writable) {
 				proc.stdin.write(`mousemove ${Math.round(event.x)} ${Math.round(event.y)} mousedown ${event.button ?? 1}\n`);
 			}
+			this.#focusXvfbWindowUnderPointer(env);
 			return;
 		}
 		if (event.kind === "mouseup") {
