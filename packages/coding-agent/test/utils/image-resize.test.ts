@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { resizeImage } from "../../src/utils/image-resize";
+import { compressVisionImage, resizeImage } from "../../src/utils/image-resize";
 
 // 1x1 red PNG (69 bytes) — used as a Bun.Image seed to synthesize larger fixtures
 // without checking binary blobs into the repo.
@@ -145,5 +145,16 @@ describe("resizeImage env wiring", () => {
 		Bun.env.AERY_NO_WEBP = "0";
 		const zero = await resizeImage({ type: "image", data, mimeType: "image/webp" });
 		expect(zero.mimeType).toBe("image/webp");
+	});
+});
+
+describe("compressVisionImage", () => {
+	it("caps oversized screenshots to <= 1920x1080 and <= 5MB", async () => {
+		const data = await makeRedPng(3000, 2000);
+		const result = await compressVisionImage({ type: "image", data, mimeType: "image/png" });
+		expect(result.wasResized).toBe(true);
+		expect(result.width).toBeLessThanOrEqual(1920);
+		expect(result.height).toBeLessThanOrEqual(1080);
+		expect(result.buffer.length).toBeLessThanOrEqual(5 * 1024 * 1024);
 	});
 });

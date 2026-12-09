@@ -307,3 +307,25 @@ export function formatDimensionNote(result: ResizedImage): string | undefined {
 	const scale = result.originalWidth / result.width;
 	return `[Image: original ${result.originalWidth}x${result.originalHeight}, displayed at ${result.width}x${result.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
 }
+
+/**
+ * Vision screenshot cap (<= 1920x1080, <= 5MB, JPEG quality 85) to keep
+ * repeated browser/desktop/notebook vision turns fast and token-efficient.
+ */
+export const VISION_SCREENSHOT_LIMITS: Readonly<ImageResizeOptions> = {
+	maxWidth: 1920,
+	maxHeight: 1080,
+	maxBytes: 5 * 1024 * 1024,
+	jpegQuality: 85,
+};
+
+/**
+ * Compress a screenshot or plot image for multimodal LLM consumption using
+ * {@link VISION_SCREENSHOT_LIMITS} (overridable per call).
+ */
+export async function compressVisionImage(
+	img: ImageContent,
+	options?: ImageResizeOptions,
+): Promise<ResizedImage> {
+	return resizeImage(img, { ...VISION_SCREENSHOT_LIMITS, ...options });
+}

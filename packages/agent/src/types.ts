@@ -47,6 +47,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	maxToolCallsPerTurn?: number;
 
 	/**
+	 * Guard against identical consecutive tool-call loops. When the model emits the
+	 * exact same tool call(s) and receives the exact same result `duplicateThreshold`
+	 * turns in a row, injects a steering warning; if it repeats one more turn, ends
+	 * the loop cleanly. Default: 3 (set 0 to disable).
+	 */
+	duplicateThreshold?: number;
+
+	/**
 	 * Optional session identifier forwarded to LLM providers.
 	 * Used by providers that support session-based caching (e.g., OpenAI Codex).
 	 */

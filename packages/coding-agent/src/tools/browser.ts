@@ -39,7 +39,9 @@ const appSchema = z.object({
 });
 
 const browserSchema = z.object({
-	action: z.enum(["open", "close", "run", "vault_fill", "human_login"] as const).describe("operation"),
+	action: z
+		.enum(["open", "close", "run", "index_elements", "click_element", "vault_fill", "human_login"] as const)
+		.describe("operation"),
 	name: z.string().describe("tab id (default 'main')").optional(),
 	url: z.string().describe("url to open").optional(),
 	app: appSchema.optional(),
@@ -59,6 +61,9 @@ const browserSchema = z.object({
 		.describe("auto-handle dialogs")
 		.optional(),
 	code: z.string().describe("js body to run in tab").optional(),
+	index: z.number().int().min(1).describe("1-based element index from index_elements for click_element").optional(),
+	viewport_only: z.boolean().describe("For index_elements: limit to viewport elements (default true)").optional(),
+	overlay: z.boolean().describe("For index_elements: draw numbered [1]..[N] visual badges (default true)").optional(),
 	entry_id: z.string().describe("vault entry id for vault_fill").optional(),
 	username_selector: z.string().describe("optional CSS selector for username field").optional(),
 	password_selector: z.string().describe("optional CSS selector for password field").optional(),
@@ -162,6 +167,12 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					return await this.#close(name, params, details, signal);
 				case "run":
 					result = await this.#run(name, params, details, timeoutMs, signal);
+					break;
+				case "index_elements":
+					result = await this.#indexElementsAction(name, params, details, timeoutMs, signal);
+					break;
+				case "click_element":
+					result = await this.#clickElementAction(name, params, details, timeoutMs, signal);
 					break;
 				case "vault_fill":
 					result = await this.#vaultFill(name, params, details, timeoutMs, signal, ctx);
@@ -327,6 +338,57 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 				.done();
 		}
 		return toolResult(details).content(content).done();
+	}
+
+	async #indexElementsAction(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const tab = getTab(name);
+		if (tab) {
+			details.browser = tab.browser.kind.kind;
+			details.url = tab.info.url;
+		}
+		const vpOnly = params.viewport_only ?? true;
+		const overlay = params.overlay ?? true;
+		const { returnValue } = await runInTab(name, {
+			code: `return await tab.indexElements({ viewportOnly: ${JSON.stringify(vpOnly)}, overlay: ${JSON.stringify(overlay)} });`,
+			timeoutMs,
+			signal,
+			session: this.session,
+		});
+		const summary = stringifyReturnValue(returnValue);
+		details.result = summary;
+		return toolResult(details).text(summary).done();
+	}
+
+	async #clickElementAction(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		if (typeof params.index !== "number") {
+			throw new ToolError("Missing required parameter 'index' (1-based integer) for action 'click_element'.");
+		}
+		const tab = getTab(name);
+		if (tab) {
+			details.browser = tab.browser.kind.kind;
+			details.url = tab.info.url;
+		}
+		const { returnValue } = await runInTab(name, {
+			code: `return await tab.clickElement(${Math.trunc(params.index)});`,
+			timeoutMs,
+			signal,
+			session: this.session,
+		});
+		const summary = stringifyReturnValue(returnValue);
+		details.result = summary;
+		return toolResult(details).text(summary).done();
 	}
 
 	async #vaultFill(

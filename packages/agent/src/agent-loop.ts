@@ -464,6 +464,24 @@ function cloneAssistantMessageForToolCallCap(message: AssistantMessage): Assista
 	};
 }
 
+function computeToolTurnSignature(
+	toolCalls: ReadonlyArray<{ name: string; arguments: Record<string, unknown> }>,
+	toolResults: ReadonlyArray<ToolResultMessage>,
+): string {
+	const callsPart = toolCalls.map(tc => `${tc.name}:${JSON.stringify(tc.arguments ?? {})}`).join(";");
+	const resultsPart = toolResults
+		.map(r => {
+			const txt = r.content
+				.filter((c): c is { type: "text"; text: string } => c.type === "text")
+				.map(c => c.text)
+				.join("\n")
+				.slice(0, 400);
+			return `${r.isError ? "E" : "OK"}:${txt}`;
+		})
+		.join(";");
+	return `${callsPart}|${resultsPart}`;
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -480,6 +498,8 @@ async function runLoopBody(
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 	let harmonyRetryAttempt = 0;
 	let harmonyTruncateResumeCount = 0;
+	let lastToolTurnSignature = "";
+	let consecutiveDuplicateToolTurns = 0;
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
@@ -644,6 +664,41 @@ async function runLoopBody(
 			stream.push({ type: "turn_end", message, toolResults });
 
 			pendingMessages = steeringMessagesFromExecution ?? ((await config.getSteeringMessages?.()) || []);
+
+			if (hasMoreToolCalls) {
+				const turnSig = computeToolTurnSignature(toolCalls, toolResults);
+				if (turnSig === lastToolTurnSignature) {
+					consecutiveDuplicateToolTurns += 1;
+				} else {
+					lastToolTurnSignature = turnSig;
+					consecutiveDuplicateToolTurns = 1;
+				}
+				const dupThreshold = config.duplicateThreshold ?? 3;
+				if (dupThreshold > 0 && consecutiveDuplicateToolTurns >= dupThreshold) {
+					if (consecutiveDuplicateToolTurns === dupThreshold) {
+						if (pendingMessages.length === 0) {
+							pendingMessages = [
+								{
+									role: "user",
+									content: [
+										{
+											type: "text",
+											text: `Duplicate tool-call loop detected (${consecutiveDuplicateToolTurns} identical consecutive turns). Stop repeating the exact same call and either try a different approach or answer the user directly.`,
+										},
+									],
+									timestamp: Date.now(),
+								},
+							];
+						}
+					} else {
+						hasMoreToolCalls = false;
+						pendingMessages = [];
+					}
+				}
+			} else {
+				lastToolTurnSignature = "";
+				consecutiveDuplicateToolTurns = 0;
+			}
 		}
 
 		// Agent would stop here. Check for follow-up messages.

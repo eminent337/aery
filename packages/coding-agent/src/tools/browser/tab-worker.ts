@@ -78,6 +78,22 @@ type DialogPolicy = "accept" | "dismiss";
 type DragTarget = string | { readonly x: number; readonly y: number };
 type ActionabilityResult = { ok: true; x: number; y: number } | { ok: false; reason: string };
 
+interface IndexedDomElement {
+	index: number;
+	tag: string;
+	role?: string;
+	text: string;
+	placeholder?: string;
+	href?: string;
+	rect: { x: number; y: number; width: number; height: number };
+}
+
+interface IndexElementsResult {
+	url: string;
+	count: number;
+	elements: IndexedDomElement[];
+}
+
 interface ScreenshotOptions {
 	selector?: string;
 	fullPage?: boolean;
@@ -118,6 +134,9 @@ interface TabApi {
 		opts?: { timeout?: number },
 	): Promise<HTTPResponse>;
 	id(n: number): Promise<ElementHandle>;
+	indexElements(opts?: { viewportOnly?: boolean; overlay?: boolean; maxElements?: number }): Promise<IndexElementsResult>;
+	clickElement(index: number): Promise<{ clicked: boolean; index: number; tag?: string; text?: string }>;
+	clearElementOverlay(): Promise<void>;
 }
 
 function normalizeSelector(selector: string): string {
@@ -771,7 +790,162 @@ export class WorkerCore {
 			waitForResponse: async (pattern, opts) =>
 				await this.#waitForResponse(pattern, opts?.timeout ?? timeoutMs, signal),
 			id: async id => await this.#resolveCachedHandle(id),
+			indexElements: async opts => await this.#indexElements(signal, opts),
+			clickElement: async index => await this.#clickIndexedElement(index, signal),
+			clearElementOverlay: async () => await this.#clearElementOverlay(signal),
 		};
+	}
+
+	async #indexElements(
+		signal: AbortSignal | undefined,
+		opts?: { viewportOnly?: boolean; overlay?: boolean; maxElements?: number },
+	): Promise<IndexElementsResult> {
+		const page = this.#requirePage();
+		const viewportOnly = opts?.viewportOnly ?? true;
+		const showOverlay = opts?.overlay ?? true;
+		const maxElements = Math.min(Math.max(opts?.maxElements ?? 80, 1), 200);
+		return (await untilAborted(signal, () =>
+			page.evaluate(
+				(vpOnly: boolean, overlayOn: boolean, cap: number) => {
+					const doc = document as any;
+					const win = window as any;
+					doc.getElementById("aery-dom-overlay")?.remove();
+					const prevTagged = Array.from(doc.querySelectorAll("[data-aery-idx]") as Iterable<any>);
+					for (const el of prevTagged) el.removeAttribute("data-aery-idx");
+
+					const selector =
+						'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [onclick], [tabindex]:not([tabindex="-1"])';
+					const found: any[] = [];
+					const seen = new Set<any>();
+					const collect = (root: any, depth = 0) => {
+						if (!root?.querySelectorAll || depth > 8) return;
+						for (const el of Array.from(root.querySelectorAll(selector) as Iterable<any>)) {
+							if (!seen.has(el)) {
+								seen.add(el);
+								found.push(el);
+							}
+						}
+						for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+							if (el.shadowRoot) collect(el.shadowRoot, depth + 1);
+						}
+					};
+					collect(doc);
+
+					const results: any[] = [];
+					let overlayRoot: any = null;
+					if (overlayOn) {
+						overlayRoot = doc.createElement("div");
+						overlayRoot.id = "aery-dom-overlay";
+						overlayRoot.style.cssText =
+							"position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-family:monospace;";
+						doc.body?.appendChild(overlayRoot);
+					}
+
+					let idx = 1;
+					for (const el of found) {
+						if (results.length >= cap) break;
+						const style = win.getComputedStyle(el);
+						if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue;
+						const r = el.getBoundingClientRect();
+						if (r.width < 2 || r.height < 2) continue;
+						if (vpOnly && (r.bottom < 0 || r.top > win.innerHeight || r.right < 0 || r.left > win.innerWidth)) {
+							continue;
+						}
+						el.setAttribute("data-aery-idx", String(idx));
+						const text = String(
+							el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || "",
+						)
+							.replace(/\s+/g, " ")
+							.trim()
+							.slice(0, 80);
+						const role = el.getAttribute("role") || undefined;
+						const placeholder = el.getAttribute("placeholder") || undefined;
+						const href = el.getAttribute("href") || undefined;
+						results.push({
+							index: idx,
+							tag: String(el.tagName || "").toLowerCase(),
+							...(role ? { role } : {}),
+							text,
+							...(placeholder ? { placeholder } : {}),
+							...(href ? { href: href.slice(0, 120) } : {}),
+							rect: {
+								x: Math.round(r.x),
+								y: Math.round(r.y),
+								width: Math.round(r.width),
+								height: Math.round(r.height),
+							},
+						});
+						if (overlayRoot) {
+							const badge = doc.createElement("div");
+							badge.textContent = `[${idx}]`;
+							badge.style.cssText = `position:fixed;left:${Math.max(0, Math.round(r.left))}px;top:${Math.max(0, Math.round(r.top))}px;background:#ef4444;color:#fff;font-size:11px;font-weight:700;padding:1px 4px;border-radius:3px;line-height:1.2;box-shadow:0 1px 3px rgba(0,0,0,.5);`;
+							overlayRoot.appendChild(badge);
+						}
+						idx += 1;
+					}
+					return { url: win.location.href, count: results.length, elements: results };
+				},
+				viewportOnly,
+				showOverlay,
+				maxElements,
+			),
+		)) as IndexElementsResult;
+	}
+
+	async #clickIndexedElement(
+		index: number,
+		signal: AbortSignal | undefined,
+	): Promise<{ clicked: boolean; index: number; tag?: string; text?: string }> {
+		const page = this.#requirePage();
+		const target = (await untilAborted(signal, () =>
+			page.evaluate((idx: number) => {
+				const doc = document as any;
+				const findDeep = (root: any, depth = 0): any => {
+					if (!root?.querySelector || depth > 8) return null;
+					const hit = root.querySelector(`[data-aery-idx="${idx}"]`);
+					if (hit) return hit;
+					for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+						if (el.shadowRoot) {
+							const sub = findDeep(el.shadowRoot, depth + 1);
+							if (sub) return sub;
+						}
+					}
+					return null;
+				};
+				const el = findDeep(doc);
+				if (!el) return null;
+				el.scrollIntoView?.({ block: "center", inline: "nearest" });
+				const r = el.getBoundingClientRect();
+				return {
+					x: r.left + r.width / 2,
+					y: r.top + r.height / 2,
+					tag: String(el.tagName || "").toLowerCase(),
+					text: String(el.innerText || el.getAttribute("aria-label") || "")
+						.replace(/\s+/g, " ")
+						.trim()
+						.slice(0, 80),
+				};
+			}, index),
+		)) as { x: number; y: number; tag: string; text: string } | null;
+
+		if (!target) {
+			throw new ToolError(`Element index [${index}] not found. Run index_elements first.`);
+		}
+		await untilAborted(signal, () => page.mouse.click(target.x, target.y));
+		return { clicked: true, index, tag: target.tag, text: target.text };
+	}
+
+	async #clearElementOverlay(signal: AbortSignal | undefined): Promise<void> {
+		const page = this.#requirePage();
+		await untilAborted(signal, () =>
+			page.evaluate(() => {
+				const doc = document as any;
+				doc.getElementById("aery-dom-overlay")?.remove();
+				for (const el of Array.from(doc.querySelectorAll("[data-aery-idx]") as Iterable<any>)) {
+					el.removeAttribute("data-aery-idx");
+				}
+			}),
+		);
 	}
 
 	async #collectObservation(options: {
