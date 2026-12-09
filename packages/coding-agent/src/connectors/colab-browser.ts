@@ -1278,3 +1278,316 @@ export async function downloadColabNotebook(options: {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 }
+
+async function openCommandPaletteOnPage(
+	page: Page,
+	query: string,
+	execute: boolean,
+): Promise<{ executed: boolean; matches: string[]; selected?: string }> {
+	await page.keyboard.down("Control");
+	await page.keyboard.down("Shift");
+	await page.keyboard.press("P");
+	await page.keyboard.up("Shift");
+	await page.keyboard.up("Control");
+	await new Promise(r => setTimeout(r, 600));
+
+	if (query.trim()) {
+		await page.keyboard.down("Control");
+		await page.keyboard.press("a");
+		await page.keyboard.up("Control");
+		await page.keyboard.press("Backspace");
+		await page.keyboard.type(query.trim(), { delay: 18 });
+		await new Promise(r => setTimeout(r, 500));
+	}
+
+	const matches: string[] = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const pal = doc.querySelector("colab-command-palette");
+			if (!pal) return [];
+			const raw = String(pal.innerText ?? "")
+				.split("\n")
+				.map((s: string) => s.trim())
+				.filter((s: string) => s.length > 0 && !/^(Ctrl|Alt|Shift|Meta)\+/i.test(s));
+			return raw.slice(0, 30);
+		})
+		.catch(() => []);
+
+	if (execute && query.trim() && matches.length > 0) {
+		await page.keyboard.press("Enter");
+		await new Promise(r => setTimeout(r, 700));
+		await dismissColabDialogsIfPresent(page);
+		return { executed: true, matches, selected: matches[0] };
+	}
+
+	await page.keyboard.press("Escape");
+	await new Promise(r => setTimeout(r, 250));
+	return { executed: false, matches };
+}
+
+export async function runColabCommandPalette(options: {
+	profileDir: string;
+	query: string;
+	execute?: boolean;
+	url?: string;
+}): Promise<{ url: string; executed: boolean; matches: string[]; selected?: string }> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
+			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
+		await waitForColabNotebookLoaded(page);
+		const res = await openCommandPaletteOnPage(page, options.query, options.execute !== false);
+		return { url: page.url(), ...res };
+	});
+}
+
+async function readColabTerminalScreen(page: Page): Promise<{ open: boolean; text: string }> {
+	return page
+		.evaluate(() => {
+			const queryDeep = (root: any, sel: string, depth = 0): any => {
+				if (!root?.querySelector || depth > 10) return null;
+				const direct = root.querySelector(sel);
+				if (direct) return direct;
+				for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+					if (el.shadowRoot) {
+						const hit = queryDeep(el.shadowRoot, sel, depth + 1);
+						if (hit) return hit;
+					}
+				}
+				return null;
+			};
+			const container = queryDeep(document, ".colab-terminal, .terminal.xterm");
+			if (!container) return { open: false, text: "" };
+			const rows =
+				container.querySelector(".xterm-rows") ?? container.querySelector(".xterm-accessibility-tree") ?? container;
+			const raw = String(rows.innerText ?? "")
+				.replace(/\u00a0/g, " ")
+				.split("\n")
+				.map((line: string) => line.replace(/\s+$/, ""))
+				.join("\n")
+				.trim();
+			return { open: true, text: raw };
+		})
+		.catch(() => ({ open: false, text: "" }));
+}
+
+async function focusColabTerminal(page: Page): Promise<boolean> {
+	const pos = await page.evaluate(() => {
+		const queryDeep = (root: any, sel: string, depth = 0): any => {
+			if (!root?.querySelector || depth > 10) return null;
+			const direct = root.querySelector(sel);
+			if (direct) return direct;
+			for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+				if (el.shadowRoot) {
+					const hit = queryDeep(el.shadowRoot, sel, depth + 1);
+					if (hit) return hit;
+				}
+			}
+			return null;
+		};
+		const ta = queryDeep(
+			document,
+			".colab-terminal textarea.xterm-helper-textarea, .terminal.xterm textarea.xterm-helper-textarea",
+		);
+		ta?.focus?.();
+		const screen = queryDeep(document, ".colab-terminal .xterm-screen, .terminal.xterm .xterm-screen");
+		if (!screen) return null;
+		const r = screen.getBoundingClientRect?.();
+		return r && r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + Math.min(r.height / 2, 120) } : null;
+	});
+	if (pos) {
+		await page.mouse.click(pos.x, pos.y);
+		await new Promise(r => setTimeout(r, 200));
+		return true;
+	}
+	return false;
+}
+
+async function sendColabTerminalKey(page: Page, keySpec: string): Promise<void> {
+	const trimmed = keySpec.trim();
+	const ctrlMatch = trimmed.match(/^ctrl\+([a-z])$/i);
+	if (ctrlMatch) {
+		await page.keyboard.down("Control");
+		await page.keyboard.press(ctrlMatch[1]!.toLowerCase() as any);
+		await page.keyboard.up("Control");
+		return;
+	}
+	await page.keyboard.press(trimmed as any);
+}
+
+async function typeIntoColabTerminal(page: Page, text: string): Promise<void> {
+	const lines = text.replace(/\r\n/g, "\n").split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		if (lines[i]!.length > 0) {
+			await page.keyboard.type(lines[i]!, { delay: 5 });
+		}
+		if (i < lines.length - 1) {
+			await page.keyboard.press("Enter");
+		}
+	}
+}
+
+export async function runColabTerminal(options: {
+	profileDir: string;
+	command?: string;
+	keys?: string[];
+	raw?: boolean;
+	url?: string;
+	waitMs?: number;
+}): Promise<{
+	url: string;
+	open: boolean;
+	completed: boolean;
+	exitCode?: number;
+	output: string;
+	screen: string;
+}> {
+	return withColabPage(options.profileDir, async page => {
+		if (options.url?.trim()) {
+			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
+		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
+			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+		}
+		await waitForColabNotebookLoaded(page);
+
+		// Ensure the Colab Pro native terminal drawer is open
+		let state = await readColabTerminalScreen(page);
+		if (!state.open) {
+			const termBtnPos = await findCenterMatching(page, "md-text-button", "(?:^|\\n)terminal$");
+			if (termBtnPos) {
+				await page.mouse.click(termBtnPos.x, termBtnPos.y);
+				await new Promise(r => setTimeout(r, 1_500));
+				state = await readColabTerminalScreen(page);
+			}
+			if (!state.open) {
+				const pal = await openCommandPaletteOnPage(page, "Show terminal", true);
+				if (!pal.executed) {
+					throw new Error(
+						"Could not open Colab Terminal ('Show terminal' requires Colab Pro / connected runtime).",
+					);
+				}
+			}
+		}
+
+		// Wait for the PTY shell prompt to appear (cold GPU VM connection can take 10-25s)
+		const bootDeadline = Date.now() + Math.max(options.waitMs ?? 35_000, 30_000);
+		while (Date.now() < bootDeadline) {
+			await dismissColabDialogsIfPresent(page);
+			state = await readColabTerminalScreen(page);
+			if (state.open && (/\/content#|[#$]\s*$/m.test(state.text) || state.text.length > 40)) {
+				await new Promise(r => setTimeout(r, 500));
+				state = await readColabTerminalScreen(page);
+				break;
+			}
+			await new Promise(r => setTimeout(r, 700));
+		}
+		if (!state.open) {
+			throw new Error("Colab Terminal did not open.");
+		}
+
+		await focusColabTerminal(page);
+
+		// Send any explicit interactive keystrokes (e.g. ["Ctrl+C"], ["Tab"], ["Enter"])
+		if (options.keys && options.keys.length > 0) {
+			for (const k of options.keys) {
+				await sendColabTerminalKey(page, k);
+				await new Promise(r => setTimeout(r, 150));
+			}
+			await new Promise(r => setTimeout(r, 800));
+			const afterKeys = await readColabTerminalScreen(page);
+			return {
+				url: page.url(),
+				open: afterKeys.open,
+				completed: true,
+				output: afterKeys.text,
+				screen: afterKeys.text,
+			};
+		}
+
+		// Read-only / open-only mode
+		if (!options.command?.trim()) {
+			return {
+				url: page.url(),
+				open: state.open,
+				completed: true,
+				output: state.text,
+				screen: state.text,
+			};
+		}
+
+		const cmd = options.command.replace(/\r\n/g, "\n").trim();
+		const waitBudget = Math.min(Math.max(options.waitMs ?? 20_000, 1_500), 120_000);
+
+		// Raw interactive mode (for TUI/CLI apps like agy, tmux, htop, or answering prompts)
+		if (options.raw) {
+			await typeIntoColabTerminal(page, cmd);
+			await page.keyboard.press("Enter");
+			await new Promise(r => setTimeout(r, Math.min(waitBudget, 5_000)));
+			const afterRaw = await readColabTerminalScreen(page);
+			return {
+				url: page.url(),
+				open: afterRaw.open,
+				completed: true,
+				output: afterRaw.text,
+				screen: afterRaw.text,
+			};
+		}
+
+		// Deterministic command execution with short 4-char markers on their own lines (never wraps in narrow drawer)
+		const tok = Math.random().toString(36).slice(2, 6);
+		const startMark = `@@S${tok}@@`;
+		const endPrefix = `@@E${tok}:`;
+		const wrapped = `printf '\\n${startMark}\\n'; ${cmd}; printf '\\n${endPrefix}%d@@\\n' $?`;
+		await typeIntoColabTerminal(page, wrapped);
+		await page.keyboard.press("Enter");
+
+		const endRe = new RegExp(`^${endPrefix}(\\d+)@@$`, "m");
+		const startRe = new RegExp(`^${startMark}$`, "m");
+		const deadline = Date.now() + waitBudget;
+		let latest = state.text;
+		let exitCode: number | undefined;
+		let completed = false;
+		while (Date.now() < deadline) {
+			await new Promise(r => setTimeout(r, 500));
+			const cur = await readColabTerminalScreen(page);
+			latest = cur.text;
+			const m = latest.match(endRe);
+			if (m) {
+				exitCode = Number(m[1]);
+				completed = true;
+				break;
+			}
+		}
+
+		let output = latest;
+		const endMatch = latest.match(endRe);
+		const endIdx = endMatch?.index;
+		if (endIdx !== undefined) {
+			const beforeEnd = latest.slice(0, endIdx);
+			let startEnd = -1;
+			let mStart: RegExpExecArray | null;
+			const startGlobalRe = new RegExp(`^${startMark}$`, "gm");
+			while ((mStart = startGlobalRe.exec(beforeEnd)) !== null) {
+				startEnd = mStart.index + mStart[0].length;
+			}
+			if (startEnd !== -1) {
+				output = beforeEnd.slice(startEnd).trim();
+			} else {
+				// fallback if start line scrolled out
+				output = beforeEnd.trim();
+			}
+		} else {
+			void startRe;
+		}
+		return {
+			url: page.url(),
+			open: true,
+			completed,
+			...(exitCode !== undefined ? { exitCode } : {}),
+			output,
+			screen: latest,
+		};
+	});
+}

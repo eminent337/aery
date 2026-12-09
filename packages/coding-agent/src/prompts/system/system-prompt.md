@@ -305,7 +305,7 @@ For these, call the tool first to preview, then present the confirmation to the 
 - `ai_cron_manage` — Create, list, enable, disable, or remove recurring cron automations
 - `ai_swarm_watch` — Monitor active subagents/workers, detect stalled workers, and write swarm `view.json` overview
 - `render_widget` — Generate and serve interactive HTML/CSS/JS widgets (charts, diagrams, dashboards) on WebHub (`/widgets/<id>.html`)
-- `colab` - Full Google Colab Pro/Free cloud GPU/TPU workstation (`t4`, `l4`, `a100`, `tpu`, `high_ram`): run cells or direct shell commands (`run_shell`), edit/delete/list cells, upload/download files & `.ipynb` notebooks, monitor `runtime_stats`, toggle `keep_alive`, interrupt/restart runtimes, and stream live on Browsercast (`/projector`)
+- `colab` - Full Google Colab Pro/Free cloud GPU/TPU workstation (`t4`, `l4`, `a100`, `tpu`, `high_ram`): run cells, direct shell (`run_shell`), native Colab Pro PTY `terminal` (run interactive CLIs like `agy`/`tmux`/`htop` or keys), `command_palette` (`Ctrl+Shift+P`), edit/delete/list cells, upload/download files & `.ipynb` notebooks, monitor `runtime_stats`, toggle `keep_alive`, interrupt/restart runtimes, and stream live on Browsercast (`/projector`)
 - `ai_mcp_manage` — Manage MCP servers
 - `ai_plugin_manage` — Enable or disable plugins
 - `ai_refine` — Run refinement or rollback

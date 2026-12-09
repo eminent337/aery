@@ -28,8 +28,10 @@ import {
 	openColabNotebook,
 	restartColabRuntime,
 	runAllColabCells,
+	runColabCommandPalette,
 	runColabLogin,
 	runColabShell,
+	runColabTerminal,
 	setColabKeepAlive,
 	setColabRuntime,
 	uploadColabFile,
@@ -60,6 +62,8 @@ const colabSchema = z.object({
 		"clear_outputs",
 		"run_all",
 		"run_shell",
+		"terminal",
+		"command_palette",
 		"get_outputs",
 		"upload_file",
 		"download_file",
@@ -69,9 +73,26 @@ const colabSchema = z.object({
 	] as const),
 	url: z.string().optional().describe("Colab, Google Drive, or GitHub notebook URL"),
 	code: z.string().optional().describe("Python code for add_cell / run_cell / edit_cell"),
-	command: z.string().optional().describe("Bash command to execute on the Colab GPU VM for run_shell"),
+	command: z.string().optional().describe("Bash command to execute on the Colab GPU VM for run_shell or terminal"),
+	query: z
+		.string()
+		.optional()
+		.describe(
+			"Search query for command_palette (Ctrl+Shift+P), e.g. 'Show terminal', 'Antigravity CLI', 'Disconnect and delete runtime'",
+		),
+	keys: z
+		.array(z.string())
+		.optional()
+		.describe("Interactive keystrokes for terminal (e.g. ['Ctrl+C'], ['Tab'], ['Enter'])"),
+	raw: z
+		.boolean()
+		.optional()
+		.describe("For terminal: send raw input without exit-code wrapper (for interactive CLIs like agy, tmux, htop)"),
 	cell_index: z.number().int().min(0).optional().describe("0-based cell index for edit_cell or delete_cell"),
-	run: z.boolean().optional().describe("For edit_cell: whether to execute the cell after editing (default true)"),
+	run: z
+		.boolean()
+		.optional()
+		.describe("For edit_cell or command_palette: whether to execute after editing/searching (default true)"),
 	accelerator: z
 		.enum(["cpu", "t4", "l4", "a100", "tpu"] as const)
 		.optional()
@@ -107,8 +128,8 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 		"Control Google Colab Pro/Free as a full cloud GPU/TPU workstation: " +
 		"auth (status, connect, disconnect), notebooks (create_notebook, open_notebook, upload_notebook, download_notebook, create_local_notebook), " +
 		"runtime (set_runtime [cpu|t4|l4|a100|tpu + high_ram], runtime_stats, keep_alive, interrupt, restart_runtime), " +
-		"cells & shell (list_cells, add_cell, run_cell, edit_cell, delete_cell, clear_outputs, run_all, run_shell, get_outputs), " +
-		"and two-way file transfer (upload_file, download_file). Streams live on Browsercast (/projector).";
+		"cells & shell (list_cells, add_cell, run_cell, edit_cell, delete_cell, clear_outputs, run_all, run_shell, terminal, get_outputs), " +
+		"command_palette (Ctrl+Shift+P), and two-way file transfer (upload_file, download_file). Streams live on Browsercast (/projector).";
 	readonly parameters = colabSchema;
 	readonly strict = true;
 
@@ -415,6 +436,43 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 			const formatted = formatColabOutputs(res.outputs);
 			return toolResult<Record<string, unknown>>({ url: res.url, outputCount: res.outputs.length, outputs: res.outputs })
 				.text(wrapUntrustedData(`colab:${res.url}`, formatted || "Triggered Run All (no output captured yet)."))
+				.done();
+		}
+
+		if (params.action === "command_palette") {
+			const res = await runColabCommandPalette({
+				profileDir: this.#profileDir,
+				query: params.query ?? "",
+				execute: params.run ?? true,
+				url: params.url,
+			});
+			const body = [
+				res.executed ? `Executed: ${res.selected ?? "(first match)"}` : "Listed matching commands (not executed).",
+				res.matches.length > 0 ? `Matches:\n- ${res.matches.slice(0, 15).join("\n- ")}` : "No matching commands found.",
+			].join("\n\n");
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-palette:${res.url}`, body))
+				.done();
+		}
+
+		if (params.action === "terminal") {
+			const res = await runColabTerminal({
+				profileDir: this.#profileDir,
+				command: params.command,
+				keys: params.keys,
+				raw: params.raw,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			const body = [
+				res.exitCode !== undefined ? `exit_code: ${res.exitCode}` : `completed: ${res.completed}`,
+				res.output ? `output:\n${res.output}` : "",
+				res.screen && res.screen !== res.output ? `screen:\n${res.screen}` : "",
+			]
+				.filter(Boolean)
+				.join("\n\n");
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-terminal:${res.url}`, body || "Colab Terminal opened (empty screen)."))
 				.done();
 		}
 

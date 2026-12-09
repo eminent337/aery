@@ -86,5 +86,14 @@ describe("ColabTool & connector", () => {
 		const ka = await tool.execute("v11", { action: "keep_alive", enabled: true });
 		expect((ka.details as { keepAlive: boolean; activeSession: boolean }).keepAlive).toBe(true);
 		expect((ka.details as { keepAlive: boolean; activeSession: boolean }).activeSession).toBe(false);
+
+		clearColabAuth(profileDir);
+		const unlinkedTool = new ColabTool({ cwd: tmpDir } as any, profileDir);
+		await expect(unlinkedTool.execute("v12", { action: "command_palette", query: "Show terminal" })).rejects.toThrow(
+			/not connected/,
+		);
+		await expect(unlinkedTool.execute("v13", { action: "terminal", command: "echo hi" })).rejects.toThrow(
+			/not connected/,
+		);
 	});
 });
