@@ -595,11 +595,55 @@ async function isColabExecuting(page: Page): Promise<boolean> {
 		.catch(() => false);
 }
 
+async function hasFocusedCellStartedOrFinished(page: Page): Promise<boolean> {
+	if (await isColabExecuting(page)) return true;
+	return page
+		.evaluate(() => {
+			const c = (document as any).querySelector(".cell.focused, colab-cell.focused");
+			return Boolean(c && /\b(pending|running|code-has-output)\b/.test(String(c.className ?? "")));
+		})
+		.catch(() => false);
+}
+
 async function runFocusedColabCell(page: Page): Promise<void> {
+	// Primary: scroll focused cell's Shadow DOM colab-run-button -> button into view and click directly.
+	await page
+		.evaluate(() => {
+			const doc = document as any;
+			const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+			const btn =
+				focusedCell?.querySelector?.("colab-run-button") ??
+				Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>).pop();
+			const target = btn?.shadowRoot?.querySelector?.("button, [role='button'], .cell-execution-indicator") ?? btn;
+			target?.scrollIntoView?.({ block: "center" });
+		})
+		.catch(() => {});
+	await new Promise(r => setTimeout(r, 150));
+
+	const runBtnPos = await page.evaluate(() => {
+		const doc = document as any;
+		const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+		const btn =
+			focusedCell?.querySelector?.("colab-run-button") ??
+			Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>).pop();
+		if (!btn) return null;
+		const target = btn.shadowRoot?.querySelector?.("button, [role='button'], .cell-execution-indicator") ?? btn;
+		const r = target.getBoundingClientRect?.();
+		return r && r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+	});
+	if (runBtnPos) {
+		await page.mouse.click(runBtnPos.x, runBtnPos.y);
+		await new Promise(r => setTimeout(r, 1_200));
+		if (await hasFocusedCellStartedOrFinished(page)) {
+			return;
+		}
+	}
+
+	// Fallback 1: Runtime -> Run the focused cell
 	const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
 	if (runtimePos) {
 		await page.mouse.click(runtimePos.x, runtimePos.y);
-		await new Promise(r => setTimeout(r, 350));
+		await new Promise(r => setTimeout(r, 550));
 		const runItem = await findCenterMatching(
 			page,
 			'[role="menuitem"], div, span, button',
@@ -607,9 +651,27 @@ async function runFocusedColabCell(page: Page): Promise<void> {
 		);
 		if (runItem) {
 			await page.mouse.click(runItem.x, runItem.y);
-			return;
+			await new Promise(r => setTimeout(r, 800));
+			if (await hasFocusedCellStartedOrFinished(page)) {
+				return;
+			}
+		} else {
+			await page.keyboard.press("Escape");
 		}
-		await page.keyboard.press("Escape");
+	}
+
+	// Fallback 2: click focused editor view-lines and send Ctrl+Enter
+	const viewPos = await page.evaluate(() => {
+		const doc = document as any;
+		const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+		const scope = focusedCell ?? doc;
+		const view = scope.querySelector?.(".monaco-editor .view-lines");
+		const r = view?.getBoundingClientRect?.();
+		return r && r.width > 0 && r.height > 0 ? { x: r.x + Math.min(r.width / 2, 120), y: r.y + Math.min(r.height / 2, 24) } : null;
+	});
+	if (viewPos) {
+		await page.mouse.click(viewPos.x, viewPos.y);
+		await new Promise(r => setTimeout(r, 150));
 	}
 	await page.keyboard.down("Control");
 	await page.keyboard.press("Enter");
@@ -634,17 +696,29 @@ export async function addAndRunColabCell(options: {
 		const priorOutputs = await scrapeColabCellOutputs(page);
 		const priorCount = priorOutputs.length;
 
-		// Click "+ Code" toolbar button to append a fresh code cell
-		await page.evaluate(() => {
+		// Reuse currently focused code cell if already empty (e.g. fresh #create=true notebook), otherwise click "+ Code"
+		const needNewCell = await page.evaluate(() => {
 			const doc = document as any;
-			const addBtn =
-				doc.querySelector("#toolbar-add-code") ??
-				Array.from(doc.querySelectorAll("button, md-text-button") as Iterable<any>).find(
-					(el: any) => /^\+?\s*code$/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
-				);
-			if (addBtn && typeof addBtn.click === "function") addBtn.click();
+			const focusedCell = doc.querySelector(".cell.code.focused, colab-cell.code.focused");
+			if (!focusedCell) return true;
+			const codeEl = focusedCell.querySelector(".monaco-editor .view-lines, .CodeMirror-code");
+			const text = String(codeEl?.innerText ?? "")
+				.replace(/\u00a0/g, " ")
+				.trim();
+			return text.length > 0;
 		});
-		await new Promise(r => setTimeout(r, 600));
+		if (needNewCell) {
+			await page.evaluate(() => {
+				const doc = document as any;
+				const addBtn =
+					doc.querySelector("#toolbar-add-code") ??
+					Array.from(doc.querySelectorAll("button, md-text-button") as Iterable<any>).find(
+						(el: any) => /^\+?\s*code$/i.test(String(el.textContent ?? "").trim()) && el.getBoundingClientRect().width > 0,
+					);
+				if (addBtn && typeof addBtn.click === "function") addBtn.click();
+			});
+			await new Promise(r => setTimeout(r, 600));
+		}
 
 		// Focus the newly created focused cell's Monaco/CodeMirror editor (not a stale bottom cell)
 		const focused = await page.evaluate(() => {
