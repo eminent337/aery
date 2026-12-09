@@ -14,6 +14,7 @@ import { postmortem } from "@aryee337/aery-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
+import { compressVisionImage } from "../utils/image-resize";
 
 export const COLAB_HOME_URL = "https://colab.research.google.com/";
 export const COLAB_NEW_URL = "https://colab.research.google.com/#create=true";
@@ -543,21 +544,35 @@ async function scrapeColabCellOutputs(page: Page): Promise<ColabCellOutput[]> {
 	}
 
 	const outDir = path.join(os.tmpdir(), "aery-colab-outputs");
-	return raw.map(item => {
-		const imagePaths: string[] = [];
-		item.images.forEach((dataUrl, imgIdx) => {
-			const m = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
-			if (!m) return;
-			try {
-				fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
-				const ext = m[1] === "jpeg" ? "jpg" : m[1]!.replace(/[^a-z0-9]/gi, "") || "png";
-				const p = path.join(outDir, `colab-cell-${item.cellIndex}-${Date.now()}-${imgIdx}.${ext}`);
-				fs.writeFileSync(p, Buffer.from(m[2]!, "base64"), { mode: 0o600 });
-				imagePaths.push(p);
-			} catch {}
-		});
-		return { cellIndex: item.cellIndex, text: item.text, imagePaths };
-	});
+	return Promise.all(
+		raw.map(async item => {
+			const imagePaths: string[] = [];
+			for (let imgIdx = 0; imgIdx < item.images.length; imgIdx++) {
+				const dataUrl = item.images[imgIdx]!;
+				const m = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
+				if (!m) continue;
+				try {
+					fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+					const rawMime = `image/${m[1] === "jpg" ? "jpeg" : m[1]}`;
+					const resized = await compressVisionImage({
+						type: "image",
+						data: m[2]!,
+						mimeType: rawMime,
+					});
+					const ext =
+						resized.mimeType === "image/webp"
+							? "webp"
+							: resized.mimeType === "image/jpeg"
+								? "jpg"
+								: "png";
+					const p = path.join(outDir, `colab-cell-${item.cellIndex}-${Date.now()}-${imgIdx}.${ext}`);
+					fs.writeFileSync(p, resized.buffer, { mode: 0o600 });
+					imagePaths.push(p);
+				} catch {}
+			}
+			return { cellIndex: item.cellIndex, text: item.text, imagePaths };
+		}),
+	);
 }
 
 async function isColabExecuting(page: Page): Promise<boolean> {
