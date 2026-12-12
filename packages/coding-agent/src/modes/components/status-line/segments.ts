@@ -393,7 +393,7 @@ const contextPctSegment: StatusLineSegment = {
 	id: "context_pct",
 	render(ctx) {
 		const pct = ctx.contextPercent;
-		const window = ctx.contextWindow;
+		const window = ctx.effectiveContextWindow ?? ctx.contextWindow;
 		const usedTokens = ctx.usedTokens;
 
 		const autoIcon = ctx.autoCompactEnabled && theme.icon.auto ? ` ${theme.icon.auto}` : "";

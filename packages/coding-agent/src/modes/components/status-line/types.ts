@@ -43,6 +43,8 @@ export interface SegmentContext {
 	};
 	contextPercent: number;
 	contextWindow: number;
+	effectiveContextWindow?: number;
+	compactionThresholdTokens?: number;
 	usedTokens?: number;
 	autoCompactEnabled: boolean;
 	subagentCount: number;

@@ -20,6 +20,7 @@ import { resizeImage } from "../../utils/image-resize";
 import { resolveToCwd } from "../path-utils";
 import { formatScreenshot } from "../render-utils";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
+import { assertSafeBrowserUrl } from "./url-guard";
 import {
 	applyStealthPatches,
 	applyViewport,
@@ -480,11 +481,13 @@ export class WorkerCore {
 				await applyViewport(this.#page, payload.viewport);
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
 				if (payload.url) {
+					assertSafeBrowserUrl(payload.url);
 					await this.#page.goto(payload.url, {
 						// Default to "load" because dev servers with HMR/WS never reach networkidle.
 						waitUntil: payload.waitUntil ?? "load",
 						timeout: payload.timeoutMs,
 					});
+					assertSafeBrowserUrl(this.#page.url());
 				}
 			} else {
 				this.#page = await this.#findAttachedPage(payload.targetId);
@@ -689,11 +692,13 @@ export class WorkerCore {
 			url: () => page.url(),
 			title: () => page.title(),
 			goto: async (url, opts) => {
+				assertSafeBrowserUrl(url);
 				this.#clearElementCache();
 				await untilAborted(signal, () =>
 					// Default to "load" because dev servers with HMR/WS never reach networkidle.
 					page.goto(url, { waitUntil: opts?.waitUntil ?? "load", timeout: timeoutMs }),
 				);
+				assertSafeBrowserUrl(page.url());
 			},
 			observe: opts => this.#collectObservation({ ...opts, signal }),
 			screenshot: async opts => await this.#captureScreenshot(session, displays, screenshots, signal, opts),

@@ -89,6 +89,7 @@ import { GraphTool } from "./graph";
 import { GrindTool } from "./grind";
 import { HandoffTool } from "./handoff";
 import { InspectImageTool } from "./inspect-image";
+import { CallMcpTool, ListMcpResourcesTool, ReadMcpResourceTool } from "./mcp-lazy";
 import { RenderWidgetTool } from "./render-widget";
 import { InvokeSubagentTool } from "./invoke-subagent";
 import { IrcTool } from "./irc";
@@ -849,6 +850,9 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	ai_swarm_watch: () => new SwarmWatchTool(),
 	render_widget: s => new RenderWidgetTool(s),
 	colab: s => new ColabTool(s),
+	call_mcp_tool: s => new CallMcpTool(s),
+	list_resources: s => new ListMcpResourcesTool(s),
+	read_resource: s => new ReadMcpResourceTool(s),
 	ai_browser: s => new BrowserModeTool(s),
 	ai_ssh: s => new SSHManageTool(s),
 	ai_connect: s => new ConnectTool(s),

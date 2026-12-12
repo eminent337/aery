@@ -106,10 +106,28 @@ export interface SsrfCheckOptions {
 	allowPrivate?: boolean;
 }
 
+const SSRF_CONTROL_OR_BIDI_PATTERN = /[\x00-\x1f\x7f\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+
+function hasBackslashInAuthority(rawUrl: string): boolean {
+	const schemeEnd = rawUrl.indexOf("://");
+	if (schemeEnd === -1) return false;
+	const afterScheme = rawUrl.slice(schemeEnd + 3);
+	const slashIdx = afterScheme.indexOf("/");
+	const authority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
+	return authority.includes("\\");
+}
+
 /**
- * Validate that a URL uses http/https and resolves strictly to public IP addresses.
+ * Validate that a URL uses http/https, has no embedded credentials/evasion chars,
+ * and resolves strictly to public IP addresses.
  */
 export async function assertPublicUrl(rawUrl: string, options?: SsrfCheckOptions): Promise<URL> {
+	if (SSRF_CONTROL_OR_BIDI_PATTERN.test(rawUrl)) {
+		throw new SsrfBlockedError(rawUrl, "URL contains control or Unicode format characters");
+	}
+	if (hasBackslashInAuthority(rawUrl)) {
+		throw new SsrfBlockedError(rawUrl, "URL authority contains disallowed backslash");
+	}
 	let parsed: URL;
 	try {
 		parsed = new URL(rawUrl);
@@ -118,6 +136,12 @@ export async function assertPublicUrl(rawUrl: string, options?: SsrfCheckOptions
 	}
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
 		throw new SsrfBlockedError(rawUrl, `Disallowed protocol "${parsed.protocol}"`);
+	}
+	if (parsed.username || parsed.password) {
+		throw new SsrfBlockedError(rawUrl, "Embedded URL credentials are not allowed");
+	}
+	if (parsed.hostname.includes("%")) {
+		throw new SsrfBlockedError(rawUrl, "Percent-encoded hostname is not allowed");
 	}
 	if (options?.allowPrivate) {
 		return parsed;
@@ -154,14 +178,59 @@ export async function assertPublicUrl(rawUrl: string, options?: SsrfCheckOptions
 	return parsed;
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_SSRF_REDIRECTS = 10;
+
+type FetchInput = string | URL | Request;
+
 /**
- * Create a fetch wrapper that validates the target URL and any redirect hops
- * against public-only egress rules.
+ * Create a fetch wrapper that validates the target URL and every redirect hop
+ * against public-only egress rules before following the redirect.
  */
 export function createSsrfSafeFetch(baseFetch: typeof fetch = fetch, options?: SsrfCheckOptions): typeof fetch {
-	return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-		await assertPublicUrl(url, options);
-		return baseFetch(input, init);
+	return (async (input: FetchInput, init?: RequestInit): Promise<Response> => {
+		const initialUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		await assertPublicUrl(initialUrl, options);
+
+		const requestedRedirect = init?.redirect ?? (input instanceof Request ? input.redirect : "follow");
+		if (requestedRedirect !== "follow") {
+			return baseFetch(input, init);
+		}
+
+		let currentInput: FetchInput = input;
+		let currentUrl = initialUrl;
+		let currentInit: RequestInit = { ...init, redirect: "manual" };
+
+		for (let hops = 0; hops <= MAX_SSRF_REDIRECTS; hops++) {
+			const response = await baseFetch(currentInput, currentInit);
+			if (!REDIRECT_STATUSES.has(response.status)) {
+				return response;
+			}
+			const location = response.headers.get("location");
+			if (!location) {
+				return response;
+			}
+			if (hops === MAX_SSRF_REDIRECTS) {
+				throw new SsrfBlockedError(currentUrl, `Exceeded maximum redirect limit (${MAX_SSRF_REDIRECTS})`);
+			}
+
+			let nextUrl: string;
+			try {
+				nextUrl = new URL(location, currentUrl).toString();
+			} catch {
+				throw new SsrfBlockedError(location, "Invalid redirect Location URL");
+			}
+			await assertPublicUrl(nextUrl, options);
+
+			currentUrl = nextUrl;
+			currentInput = nextUrl;
+			if (response.status === 303) {
+				currentInit = { ...currentInit, method: "GET", body: undefined, redirect: "manual" };
+			} else {
+				currentInit = { ...currentInit, redirect: "manual" };
+			}
+		}
+
+		throw new SsrfBlockedError(currentUrl, `Exceeded maximum redirect limit (${MAX_SSRF_REDIRECTS})`);
 	}) as typeof fetch;
 }

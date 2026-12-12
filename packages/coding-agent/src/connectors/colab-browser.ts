@@ -1680,3 +1680,407 @@ export async function runColabTerminal(options: {
 		};
 	});
 }
+
+// ============================================================================
+// Colab Pro + 5TB Google Drive Remote Workspace
+// ============================================================================
+
+export const DEFAULT_COLAB_SYNC_EXCLUDES = [
+	".git",
+	"node_modules",
+	".venv",
+	"__pycache__",
+	"dist",
+	".next",
+	"target",
+] as const;
+
+export const COLAB_DEFAULT_DRIVE_MOUNT = "/content/drive";
+export const COLAB_JOBS_DIR = "/tmp/aery-jobs";
+
+function shellSingleQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\"'\"'`)}'`;
+}
+
+export function sanitizeColabWorkspaceName(name: string): string {
+	const trimmed = name.trim();
+	if (!trimmed || trimmed === "." || trimmed === "..") {
+		throw new Error("Workspace name must be non-empty and cannot be '.' or '..'.");
+	}
+	if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(trimmed)) {
+		throw new Error(
+			`Invalid workspace name "${name}". Use alphanumeric characters, '.', '_', or '-', starting with an alphanumeric character.`,
+		);
+	}
+	return trimmed;
+}
+
+export function sanitizeColabJobId(jobId?: string): string {
+	if (!jobId || !jobId.trim()) {
+		return `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+	}
+	const trimmed = jobId.trim();
+	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(trimmed)) {
+		throw new Error(
+			`Invalid Colab job_id "${jobId}". Use alphanumeric characters, '_', or '-' (1-64 chars, starting with alphanumeric).`,
+		);
+	}
+	return trimmed;
+}
+
+export function validateTarArchiveEntries(entries: string[]): void {
+	for (const rawEntry of entries) {
+		const entry = rawEntry.trim();
+		if (!entry) continue;
+		if (entry.startsWith("/") || entry.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(entry)) {
+			throw new Error(`Unsafe archive entry with absolute path: ${entry}`);
+		}
+		const segments = entry.split(/[\\/]+/);
+		if (segments.includes("..")) {
+			throw new Error(`Unsafe archive entry with parent directory traversal: ${entry}`);
+		}
+	}
+}
+
+export function buildMountDrivePython(options: { mountPoint: string; workspacePath?: string }): string {
+	const lines = [
+		"import os, shutil",
+		"from google.colab import drive",
+		`__mp = ${JSON.stringify(options.mountPoint)}`,
+		"drive.mount(__mp, force_remount=False)",
+	];
+	if (options.workspacePath) {
+		lines.push(`__ws = ${JSON.stringify(options.workspacePath)}`);
+		lines.push("os.makedirs(__ws, exist_ok=True)");
+		lines.push("__du = shutil.disk_usage(__ws)");
+	} else {
+		lines.push("__du = shutil.disk_usage(__mp)");
+	}
+	lines.push(
+		'print(f"AERY_DRIVE_MOUNTED: mount={__mp} total_gb={__du.total / (1024**3):.1f} free_gb={__du.free / (1024**3):.1f}" + (f" workspace={__ws}" if "__ws" in globals() else ""))',
+	);
+	return lines.join("\n");
+}
+
+export function buildBackgroundJobScript(options: {
+	jobId: string;
+	command: string;
+	cwd?: string;
+	jobsDir?: string;
+}): { script: string; pidPath: string; logPath: string; exitPath: string; metaPath: string } {
+	const safeId = sanitizeColabJobId(options.jobId);
+	const jobsDir = options.jobsDir ?? COLAB_JOBS_DIR;
+	const pidPath = `${jobsDir}/${safeId}.pid`;
+	const logPath = `${jobsDir}/${safeId}.log`;
+	const exitPath = `${jobsDir}/${safeId}.exit`;
+	const metaPath = `${jobsDir}/${safeId}.meta`;
+	const cmdB64 = Buffer.from(options.command, "utf8").toString("base64");
+	const cwd = options.cwd?.trim() || "";
+
+	const runner = cwd
+		? 'cd "$1" && bash -c "$(printf %s "$2" | base64 -d)"; printf "%s\\n" "$?" > "$3"'
+		: 'bash -c "$(printf %s "$2" | base64 -d)"; printf "%s\\n" "$?" > "$3"';
+
+	const script = [
+		`mkdir -p ${shellSingleQuote(jobsDir)}`,
+		`rm -f ${shellSingleQuote(exitPath)}`,
+		`printf 'started=%s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > ${shellSingleQuote(metaPath)}`,
+		`nohup bash -c ${shellSingleQuote(runner)} _ ${shellSingleQuote(cwd)} ${shellSingleQuote(cmdB64)} ${shellSingleQuote(exitPath)} > ${shellSingleQuote(logPath)} 2>&1 < /dev/null &`,
+		`__pid=$!`,
+		`printf '%s\\n' "$__pid" > ${shellSingleQuote(pidPath)}`,
+		`echo "PID=$__pid"`,
+	].join("\n");
+
+	return { script, pidPath, logPath, exitPath, metaPath };
+}
+
+export async function mountColabDrive(options: {
+	profileDir: string;
+	mountPoint?: string;
+	workspaceName?: string;
+	url?: string;
+	waitMs?: number;
+}): Promise<{ url: string; mountPoint: string; workspacePath?: string; output: string }> {
+	const mountPoint = options.mountPoint?.trim() || COLAB_DEFAULT_DRIVE_MOUNT;
+	const workspacePath = options.workspaceName?.trim()
+		? `${mountPoint.replace(/\/+$/, "")}/MyDrive/aery-workspaces/${sanitizeColabWorkspaceName(options.workspaceName)}`
+		: undefined;
+	const code = buildMountDrivePython({ mountPoint, workspacePath });
+	const res = await addAndRunColabCell({
+		profileDir: options.profileDir,
+		code,
+		run: true,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: options.waitMs ?? 90_000,
+		expectedMarker: "AERY_DRIVE_MOUNTED:",
+	});
+	const output = res.outputs.map(o => o.text).filter(Boolean).join("\n");
+	return { url: res.url, mountPoint, workspacePath, output };
+}
+
+export async function syncPushToColab(options: {
+	profileDir: string;
+	localPath: string;
+	remotePath?: string;
+	excludes?: string[];
+	url?: string;
+	waitMs?: number;
+}): Promise<{ url: string; localPath: string; remotePath: string; archiveBytes: number }> {
+	const localResolved = path.resolve(options.localPath);
+	if (!fs.existsSync(localResolved)) {
+		throw new Error(`Local sync source not found: ${localResolved}`);
+	}
+	const stat = fs.statSync(localResolved);
+	const remotePath = options.remotePath?.trim() || `/content/${path.basename(localResolved)}`;
+	const excludes = Array.from(new Set([...DEFAULT_COLAB_SYNC_EXCLUDES, ...(options.excludes ?? [])]));
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-push-"));
+	const localTar = path.join(tmpDir, "workspace.tar.gz");
+	const remoteTar = `/tmp/aery-sync-push-${Date.now().toString(36)}.tar.gz`;
+
+	try {
+		const excludeArgs = excludes.flatMap(pattern => [`--exclude=${pattern}`]);
+		const tarArgs = stat.isDirectory()
+			? ["-czf", localTar, ...excludeArgs, "-C", localResolved, "."]
+			: ["-czf", localTar, "-C", path.dirname(localResolved), path.basename(localResolved)];
+		const packed = Bun.spawnSync(["tar", ...tarArgs], { stdout: "pipe", stderr: "pipe" });
+		if (packed.exitCode !== 0) {
+			throw new Error(`Failed to pack local path for Colab sync: ${packed.stderr.toString().trim()}`);
+		}
+		const archiveBytes = fs.statSync(localTar).size;
+		await uploadColabFile({
+			profileDir: options.profileDir,
+			localPath: localTar,
+			remotePath: remoteTar,
+			...(options.url ? { url: options.url } : {}),
+		});
+
+		const extractCmd = stat.isDirectory()
+			? `mkdir -p ${shellSingleQuote(remotePath)} && tar -xzf ${shellSingleQuote(remoteTar)} -C ${shellSingleQuote(remotePath)} && rm -f ${shellSingleQuote(remoteTar)}`
+			: `mkdir -p ${shellSingleQuote(path.posix.dirname(remotePath))} && tar -xzf ${shellSingleQuote(remoteTar)} -C ${shellSingleQuote(path.posix.dirname(remotePath))} && rm -f ${shellSingleQuote(remoteTar)}`;
+		const res = await runColabShell({
+			profileDir: options.profileDir,
+			command: extractCmd,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: options.waitMs ?? 60_000,
+		});
+		if (res.exitCode !== 0) {
+			throw new Error(`Colab remote unpack failed (exit=${res.exitCode}): ${res.stderr || res.stdout}`);
+		}
+		return { url: res.url, localPath: localResolved, remotePath, archiveBytes };
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+export async function syncPullFromColab(options: {
+	profileDir: string;
+	remotePath: string;
+	localPath: string;
+	excludes?: string[];
+	url?: string;
+	waitMs?: number;
+}): Promise<{ remotePath: string; localPath: string; archiveBytes: number; fileCount: number }> {
+	const remotePath = options.remotePath.trim();
+	if (!remotePath) {
+		throw new Error("remotePath is required for syncPullFromColab.");
+	}
+	const localResolved = path.resolve(options.localPath);
+	const excludes = Array.from(new Set([...DEFAULT_COLAB_SYNC_EXCLUDES, ...(options.excludes ?? [])]));
+	const excludeFlags = excludes.map(p => `--exclude=${shellSingleQuote(p)}`).join(" ");
+	const remoteTar = `/tmp/aery-sync-pull-${Date.now().toString(36)}.tar.gz`;
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-pull-"));
+	const localTar = path.join(tmpDir, "pull.tar.gz");
+
+	try {
+		const packCmd = [
+			`if [ -d ${shellSingleQuote(remotePath)} ]; then`,
+			`  tar -czf ${shellSingleQuote(remoteTar)} ${excludeFlags} -C ${shellSingleQuote(remotePath)} .;`,
+			`else`,
+			`  tar -czf ${shellSingleQuote(remoteTar)} -C "$(dirname ${shellSingleQuote(remotePath)})" "$(basename ${shellSingleQuote(remotePath)})";`,
+			`fi`,
+		].join(" ");
+		const packRes = await runColabShell({
+			profileDir: options.profileDir,
+			command: packCmd,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: options.waitMs ?? 60_000,
+		});
+		if (packRes.exitCode !== 0) {
+			throw new Error(`Colab remote pack failed (exit=${packRes.exitCode}): ${packRes.stderr || packRes.stdout}`);
+		}
+
+		const dl = await downloadColabFile({
+			profileDir: options.profileDir,
+			remotePath: remoteTar,
+			localPath: localTar,
+			...(options.url ? { url: options.url } : {}),
+			timeoutMs: options.waitMs ?? 60_000,
+		});
+
+		await runColabShell({
+			profileDir: options.profileDir,
+			command: `rm -f ${shellSingleQuote(remoteTar)}`,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: 15_000,
+		}).catch(() => {});
+
+		const listRes = Bun.spawnSync(["tar", "-tzf", localTar], { stdout: "pipe", stderr: "pipe" });
+		if (listRes.exitCode !== 0) {
+			throw new Error(`Failed to inspect downloaded Colab archive: ${listRes.stderr.toString().trim()}`);
+		}
+		const entries = listRes.stdout
+			.toString("utf8")
+			.split("\n")
+			.map(s => s.trim())
+			.filter(Boolean);
+		validateTarArchiveEntries(entries);
+
+		fs.mkdirSync(localResolved, { recursive: true });
+		const unpackRes = Bun.spawnSync(["tar", "-xzf", localTar, "-C", localResolved], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (unpackRes.exitCode !== 0) {
+			throw new Error(`Failed to extract downloaded Colab archive: ${unpackRes.stderr.toString().trim()}`);
+		}
+
+		return {
+			remotePath,
+			localPath: localResolved,
+			archiveBytes: dl.bytes,
+			fileCount: entries.length,
+		};
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+export async function startColabBackgroundJob(options: {
+	profileDir: string;
+	command: string;
+	jobId?: string;
+	cwd?: string;
+	url?: string;
+	waitMs?: number;
+}): Promise<{
+	url: string;
+	jobId: string;
+	pid?: number;
+	pidPath: string;
+	logPath: string;
+	exitPath: string;
+	output: string;
+}> {
+	const jobId = sanitizeColabJobId(options.jobId);
+	const built = buildBackgroundJobScript({ jobId, command: options.command, cwd: options.cwd });
+	const res = await runColabShell({
+		profileDir: options.profileDir,
+		command: built.script,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: options.waitMs ?? 30_000,
+	});
+	if (res.exitCode !== 0) {
+		throw new Error(`Failed to launch Colab background job '${jobId}': ${res.stderr || res.stdout}`);
+	}
+	const pidMatch = /PID=(\d+)/.exec(res.stdout);
+	const pid = pidMatch ? Number(pidMatch[1]) : undefined;
+	return {
+		url: res.url,
+		jobId,
+		...(pid !== undefined && Number.isFinite(pid) ? { pid } : {}),
+		pidPath: built.pidPath,
+		logPath: built.logPath,
+		exitPath: built.exitPath,
+		output: res.stdout.trim(),
+	};
+}
+
+export async function getColabBackgroundJobStatus(options: {
+	profileDir: string;
+	jobId: string;
+	url?: string;
+	waitMs?: number;
+}): Promise<{
+	url: string;
+	jobId: string;
+	status: "running" | "exited" | "unknown";
+	pid?: number;
+	exitCode?: number;
+	logBytes: number;
+	tail: string;
+}> {
+	const jobId = sanitizeColabJobId(options.jobId);
+	const base = `${COLAB_JOBS_DIR}/${jobId}`;
+	const pyCheck = `python3 -c ${JSON.stringify(
+		`import json, os, subprocess
+base=${JSON.stringify(base)}
+pid = int(open(base+".pid").read().strip()) if os.path.exists(base+".pid") else None
+exit_code = int(open(base+".exit").read().strip()) if os.path.exists(base+".exit") else None
+running = False
+if pid is not None and exit_code is None:
+    try:
+        os.kill(pid, 0)
+        running = True
+    except OSError:
+        running = False
+log_path = base + ".log"
+log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+tail_lines = open(log_path, errors="replace").read().splitlines()[-20:] if log_bytes > 0 else []
+status = "running" if running else ("exited" if exit_code is not None else "unknown")
+print(json.dumps({"status": status, "pid": pid, "exitCode": exit_code, "logBytes": log_bytes, "tail": "\\n".join(tail_lines)}))`,
+	)}`;
+	const res = await runColabShell({
+		profileDir: options.profileDir,
+		command: pyCheck,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: options.waitMs ?? 25_000,
+	});
+	if (res.exitCode !== 0) {
+		throw new Error(`Failed to inspect Colab job '${jobId}': ${res.stderr || res.stdout}`);
+	}
+	const parsed = JSON.parse(res.stdout.trim()) as {
+		status: "running" | "exited" | "unknown";
+		pid: number | null;
+		exitCode: number | null;
+		logBytes: number;
+		tail: string;
+	};
+	return {
+		url: res.url,
+		jobId,
+		status: parsed.status,
+		...(parsed.pid !== null ? { pid: parsed.pid } : {}),
+		...(parsed.exitCode !== null ? { exitCode: parsed.exitCode } : {}),
+		logBytes: parsed.logBytes,
+		tail: parsed.tail,
+	};
+}
+
+export async function readColabBackgroundJobLogs(options: {
+	profileDir: string;
+	jobId: string;
+	tailLines?: number;
+	url?: string;
+	waitMs?: number;
+}): Promise<{ url: string; jobId: string; logPath: string; tailLines: number; logs: string }> {
+	const jobId = sanitizeColabJobId(options.jobId);
+	const tailLines = Math.min(Math.max(options.tailLines ?? 100, 1), 2000);
+	const logPath = `${COLAB_JOBS_DIR}/${jobId}.log`;
+	const cmd = `if [ -f ${shellSingleQuote(logPath)} ]; then tail -n ${tailLines} ${shellSingleQuote(logPath)}; else echo "(no log file yet: ${logPath})"; fi`;
+	const res = await runColabShell({
+		profileDir: options.profileDir,
+		command: cmd,
+		...(options.url ? { url: options.url } : {}),
+		waitMs: options.waitMs ?? 25_000,
+	});
+	if (res.exitCode !== 0) {
+		throw new Error(`Failed to read Colab job '${jobId}' logs: ${res.stderr || res.stdout}`);
+	}
+	return {
+		url: res.url,
+		jobId,
+		logPath,
+		tailLines,
+		logs: res.stdout,
+	};
+}

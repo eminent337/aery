@@ -268,6 +268,18 @@ import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AuthStorage } from "./auth-storage";
 import type { ClientBridge, ClientBridgePermissionOption, ClientBridgePermissionOutcome } from "./client-bridge";
 import { EventStore } from "./event-store";
+
+/**
+ * Detect non-retryable quota or hard account-disabled / 403 errors that should
+ * fast-fail instead of entering exponential backoff loops when no alternate
+ * credential or fallback model can be switched to.
+ */
+export function isNonRetryableQuotaOrAccountError(errorMessage: string): boolean {
+	if (!errorMessage) return false;
+	return /NON_RETRYABLE_QUOTA_EXCEEDED|5[- ]hour|rolling limit|weekly quota|daily quota exhausted|billing_not_active|credit balance is too low|insufficient_quota|This service has been disabled in this account|violation of Terms of Service|PERMISSION_DENIED|Cloud Code Assist API error \(403\)/i.test(
+		errorMessage,
+	);
+}
 import {
 	type BashExecutionMessage,
 	type CompactionSummaryMessage,
@@ -9656,6 +9668,21 @@ export class AgentSession {
 			} else if (parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}
+		}
+
+		// Fast-fail when a quota/403 error is non-retryable and no credential or fallback
+		// model switch succeeded, instead of burning retry attempts or sleeping on a dead key.
+		if (!switchedCredential && !switchedModel && (isAccountDisabled || isNonRetryableQuotaOrAccountError(errorMessage))) {
+			const attempt = this.#retryAttempt;
+			this.#retryAttempt = 0;
+			await this.#emitSessionEvent({
+				type: "auto_retry_end",
+				success: false,
+				attempt,
+				finalError: `Non-retryable quota/account error (no fallback credential or model available): ${errorMessage}`,
+			});
+			this.#resolveRetry();
+			return false;
 		}
 
 		// Fail-fast cap: if the provider asks us to wait longer than

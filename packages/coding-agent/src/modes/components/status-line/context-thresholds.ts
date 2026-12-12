@@ -85,3 +85,42 @@ export function getContextUsageThemeColor(level: ContextUsageLevel): ThemeColor 
 			return "statusLineContext";
 	}
 }
+
+export interface EffectiveContextMetrics {
+	contextPercent: number;
+	effectiveWindow: number;
+	compactionAligned: boolean;
+}
+
+/**
+ * Align displayed context percentage with the active auto-compaction ceiling
+ * (when auto-compaction is enabled and the threshold is tighter than the raw
+ * contextWindow), so `ctx %` reflects proximity to auto-compaction.
+ */
+export function computeEffectiveContextMetrics(params: {
+	usedTokens: number;
+	contextWindow: number;
+	autoCompactEnabled: boolean;
+	compactionThresholdTokens?: number;
+}): EffectiveContextMetrics {
+	const { usedTokens, contextWindow, autoCompactEnabled, compactionThresholdTokens } = params;
+	if (
+		autoCompactEnabled &&
+		typeof compactionThresholdTokens === "number" &&
+		Number.isFinite(compactionThresholdTokens) &&
+		compactionThresholdTokens > 0 &&
+		(contextWindow <= 0 || compactionThresholdTokens < contextWindow)
+	) {
+		return {
+			contextPercent: (usedTokens / compactionThresholdTokens) * 100,
+			effectiveWindow: compactionThresholdTokens,
+			compactionAligned: true,
+		};
+	}
+
+	return {
+		contextPercent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
+		effectiveWindow: contextWindow,
+		compactionAligned: false,
+	};
+}

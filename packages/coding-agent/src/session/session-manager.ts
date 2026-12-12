@@ -977,15 +977,46 @@ async function loadEntriesFromFileStream(filePath: string): Promise<FileEntry[]>
 	return entries;
 }
 
+export function quarantineCorruptSessionFile(filePath: string, reason: string): string | null {
+	const suffix = `.corrupt-${Date.now()}`;
+	let quarantinedPath = `${filePath}${suffix}`;
+	if (fs.existsSync(quarantinedPath)) {
+		quarantinedPath = `${filePath}.corrupt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+	}
+	try {
+		fs.renameSync(filePath, quarantinedPath);
+		logger.warn("Quarantined corrupt or empty session file", {
+			filePath,
+			quarantinedPath,
+			reason,
+		});
+		return quarantinedPath;
+	} catch (err) {
+		logger.warn("Failed to quarantine corrupt session file", {
+			filePath,
+			reason,
+			error: String(err),
+		});
+		return null;
+	}
+}
+
 export async function loadEntriesFromFile(
 	filePath: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<FileEntry[]> {
 	let entries: FileEntry[];
+	const canQuarantine = storage instanceof FileSessionStorage;
 	try {
 		const stat = storage.statSync(filePath);
+		if (stat.size === 0) {
+			if (canQuarantine) {
+				quarantineCorruptSessionFile(filePath, "zero-byte file");
+			}
+			return [];
+		}
 		entries =
-			storage instanceof FileSessionStorage && stat.size >= STREAM_LOAD_THRESHOLD_BYTES
+			canQuarantine && stat.size >= STREAM_LOAD_THRESHOLD_BYTES
 				? await loadEntriesFromFileStream(filePath)
 				: parseJsonlLenient<FileEntry>(await storage.readText(filePath));
 	} catch (err) {
@@ -996,9 +1027,17 @@ export async function loadEntriesFromFile(
 	elideHistoricalToolImages(entries);
 
 	// Validate session header
-	if (entries.length === 0) return entries;
+	if (entries.length === 0) {
+		if (canQuarantine) {
+			quarantineCorruptSessionFile(filePath, "no valid JSONL entries");
+		}
+		return entries;
+	}
 	const header = entries[0] as SessionHeader;
 	if (header.type !== "session" || typeof header.id !== "string") {
+		if (canQuarantine) {
+			quarantineCorruptSessionFile(filePath, "invalid or missing session header");
+		}
 		return [];
 	}
 

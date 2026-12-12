@@ -38,6 +38,21 @@ function registerStdoutErrorHandler(handler: (err: Error) => void): () => void {
 const STD_INPUT_HANDLE = -10;
 const STD_OUTPUT_HANDLE = -11;
 const ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200;
+
+/**
+ * Combined escape sequences to disable mouse tracking, focus reporting,
+ * bracketed paste, Mode 2031, Kitty keyboard protocol, modifyOtherKeys,
+ * and restore cursor visibility on terminal exit.
+ */
+export const TERMINAL_EXIT_RESET_SEQUENCE =
+	"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l" + // Disable mouse tracking modes
+	"\x1b[?1004l" + // Disable focus reporting
+	"\x1b[?2004l" + // Disable bracketed paste
+	"\x1b[?2031l" + // Disable Mode 2031 appearance notifications
+	"\x1b[<u" + // Pop kitty keyboard protocol
+	"\x1b[>4;0m" + // Disable modifyOtherKeys fallback
+	"\x1b[?25h"; // Show cursor
+
 /**
  * Emergency terminal restore - call this from signal/crash handlers
  * Resets terminal state without requiring access to the ProcessTerminal instance
@@ -51,13 +66,7 @@ export function emergencyTerminalRestore(): void {
 		} else if (terminalEverStarted) {
 			// Blind restore only if we know a terminal was started but lost track of it
 			// This avoids writing escape sequences for non-TUI commands (grep, commit, etc.)
-			process.stdout.write(
-				"\x1b[?2004l" + // Disable bracketed paste
-					"\x1b[?2031l" + // Disable Mode 2031 appearance notifications
-					"\x1b[<u" + // Pop kitty keyboard protocol
-					"\x1b[>4;0m" + // Disable modifyOtherKeys fallback
-					"\x1b[?25h", // Show cursor
-			);
+			process.stdout.write(TERMINAL_EXIT_RESET_SEQUENCE);
 			if (process.stdin.setRawMode) {
 				process.stdin.setRawMode(false);
 			}
@@ -715,6 +724,9 @@ export class ProcessTerminal implements Terminal {
 			this.#safeWrite(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
 
+		// Disable mouse tracking and focus reporting modes
+		this.#safeWrite("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l");
+
 		// Disable bracketed paste mode
 		this.#safeWrite("\x1b[?2004l");
 
@@ -764,6 +776,17 @@ export class ProcessTerminal implements Terminal {
 		if (this.#resizeHandler) {
 			process.stdout.removeListener("resize", this.#resizeHandler);
 			this.#resizeHandler = undefined;
+		}
+
+		// Drain any already-buffered stdin escape sequences synchronously before disabling raw mode
+		try {
+			let drained = 0;
+			while (drained < 64 && process.stdin.readable && typeof process.stdin.read === "function") {
+				if (process.stdin.read() === null) break;
+				drained++;
+			}
+		} catch {
+			// Ignore non-readable stdin errors during shutdown
 		}
 
 		// Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being

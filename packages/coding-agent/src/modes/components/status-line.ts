@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import type { AgentMessage } from "@aryee337/aery-core";
-import { estimateTokens } from "@aryee337/aery-core/compaction";
+import { estimateTokens, resolveThresholdTokens } from "@aryee337/aery-core/compaction";
 import { type Component, truncateToWidth, visibleWidth } from "@aryee337/aery-tui";
 import { formatCount, getProjectDir } from "@aryee337/aery-utils";
 import { $ } from "bun";
@@ -17,6 +17,8 @@ import {
 	isSamePrCacheContext,
 	type PrCacheContext,
 } from "./status-line/git-utils";
+import { getEnvAutoCompactOverride } from "../../session/compaction-threshold";
+import { computeEffectiveContextMetrics } from "./status-line/context-thresholds";
 import { getPreset } from "./status-line/presets";
 import { renderSegment, type SegmentContext } from "./status-line/segments";
 import { calculateTokensPerSecond } from "./status-line/token-rate";
@@ -584,11 +586,37 @@ export class StatusLineComponent implements Component {
 			tokensPerSecond: this.#getTokensPerSecond(),
 		};
 
-		// Context usage — aligned with /context command so both surfaces report the same value
+		// Context usage — aligned with /context command and active auto-compaction ceiling
 		const breakdown = this.getCachedContextBreakdown();
 		const contextTokens = breakdown.usedTokens;
 		const contextWindow = breakdown.contextWindow || state.model?.contextWindow || 0;
-		const contextPercent = contextWindow > 0 ? (contextTokens / contextWindow) * 100 : 0;
+
+		let compactionThresholdTokens: number | undefined;
+		if (this.#autoCompactEnabled && contextWindow > 0) {
+			const override = getEnvAutoCompactOverride(contextWindow);
+			if (override) {
+				compactionThresholdTokens = override.thresholdTokens;
+			} else {
+				const compactionSettings =
+					typeof this.session.settings?.getGroup === "function"
+						? this.session.settings.getGroup("compaction")
+						: undefined;
+				if (compactionSettings && compactionSettings.enabled && compactionSettings.strategy !== "off") {
+					compactionThresholdTokens = resolveThresholdTokens(
+						contextWindow,
+						compactionSettings,
+						state.model?.id,
+					);
+				}
+			}
+		}
+
+		const metrics = computeEffectiveContextMetrics({
+			usedTokens: contextTokens,
+			contextWindow,
+			autoCompactEnabled: this.#autoCompactEnabled,
+			compactionThresholdTokens,
+		});
 
 		return {
 			session: this.session,
@@ -598,8 +626,10 @@ export class StatusLineComponent implements Component {
 			loopMode: this.#loopModeStatus,
 			goalMode: this.#goalModeStatus,
 			usageStats,
-			contextPercent,
+			contextPercent: metrics.contextPercent,
 			contextWindow,
+			effectiveContextWindow: metrics.effectiveWindow,
+			compactionThresholdTokens,
 			usedTokens: contextTokens,
 			autoCompactEnabled: this.#autoCompactEnabled,
 			subagentCount: this.#subagentCount,

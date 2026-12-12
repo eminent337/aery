@@ -20,12 +20,15 @@ import {
 	downloadColabNotebook,
 	editColabCell,
 	getColabAuthStatus,
-	getColabOutputs,
+	getColabBackgroundJobStatus,
 	getColabProfileDir,
+	getColabOutputs,
 	getColabRuntimeStats,
 	interruptColabExecution,
 	listColabCells,
+	mountColabDrive,
 	openColabNotebook,
+	readColabBackgroundJobLogs,
 	restartColabRuntime,
 	runAllColabCells,
 	runColabCommandPalette,
@@ -34,6 +37,9 @@ import {
 	runColabTerminal,
 	setColabKeepAlive,
 	setColabRuntime,
+	startColabBackgroundJob,
+	syncPullFromColab,
+	syncPushToColab,
 	uploadColabFile,
 	uploadColabNotebook,
 } from "../connectors/colab-browser";
@@ -70,6 +76,12 @@ const colabSchema = z.object({
 		"upload_notebook",
 		"download_notebook",
 		"create_local_notebook",
+		"mount_drive",
+		"sync_push",
+		"sync_pull",
+		"run_background",
+		"job_status",
+		"job_logs",
 	] as const),
 	url: z.string().optional().describe("Colab, Google Drive, or GitHub notebook URL"),
 	code: z.string().optional().describe("Python code for add_cell / run_cell / edit_cell"),
@@ -115,30 +127,56 @@ const colabSchema = z.object({
 		)
 		.optional()
 		.describe("Cells for create_local_notebook"),
+	mount_point: z.string().optional().describe("Google Drive mount point on Colab VM (default '/content/drive')"),
+	workspace_name: z
+		.string()
+		.optional()
+		.describe("Workspace subfolder under /content/drive/MyDrive/aery-workspaces/ created during mount_drive"),
+	excludes: z
+		.array(z.string())
+		.optional()
+		.describe("Extra exclude patterns for sync_push / sync_pull (added to .git, node_modules, .venv, dist, etc.)"),
+	job_id: z.string().optional().describe("Background job identifier for run_background, job_status, and job_logs"),
+	cwd: z.string().optional().describe("Working directory on Colab VM for run_background"),
+	tail_lines: z.number().int().min(1).max(2000).optional().describe("Number of trailing log lines to read for job_logs"),
 });
 
 export type ColabToolParams = z.infer<typeof colabSchema>;
+
+export interface ColabToolDeps {
+	getAuthStatus?: typeof getColabAuthStatus;
+	mountDrive?: typeof mountColabDrive;
+	syncPush?: typeof syncPushToColab;
+	syncPull?: typeof syncPullFromColab;
+	startBackgroundJob?: typeof startColabBackgroundJob;
+	getBackgroundJobStatus?: typeof getColabBackgroundJobStatus;
+	readBackgroundJobLogs?: typeof readColabBackgroundJobLogs;
+}
 
 export class ColabTool implements AgentTool<typeof colabSchema> {
 	readonly name = "colab";
 	readonly label = "Google Colab";
 	readonly loadMode = "essential";
-	readonly summary = "Full cloud GPU/TPU workstation on Google Colab (cells, shell, files, High-RAM, keep-alive, Browsercast)";
+	readonly summary =
+		"Cloud GPU/TPU workstation & 5TB Google Drive workspace on Colab (cells, shell, sync, background jobs, Browsercast)";
 	readonly description =
-		"Control Google Colab Pro/Free as a full cloud GPU/TPU workstation: " +
+		"Control Google Colab Pro/Free as a full cloud GPU/TPU workstation & 5TB Drive workspace: " +
 		"auth (status, connect, disconnect), notebooks (create_notebook, open_notebook, upload_notebook, download_notebook, create_local_notebook), " +
 		"runtime (set_runtime [cpu|t4|l4|a100|tpu + high_ram], runtime_stats, keep_alive, interrupt, restart_runtime), " +
 		"cells & shell (list_cells, add_cell, run_cell, edit_cell, delete_cell, clear_outputs, run_all, run_shell, terminal, get_outputs), " +
-		"command_palette (Ctrl+Shift+P), and two-way file transfer (upload_file, download_file). Streams live on Browsercast (/projector).";
+		"command_palette (Ctrl+Shift+P), file transfer (upload_file, download_file), " +
+		"and 5TB Drive remote workspace (mount_drive, sync_push, sync_pull, run_background, job_status, job_logs). Streams live on Browsercast (/projector).";
 	readonly parameters = colabSchema;
 	readonly strict = true;
 
 	readonly #cwd: string;
 	readonly #profileDir: string;
+	readonly #deps: ColabToolDeps;
 
-	constructor(session?: ToolSession, profileDir?: string) {
+	constructor(session?: ToolSession, profileDir?: string, deps?: ColabToolDeps) {
 		this.#cwd = session?.cwd ?? process.cwd();
 		this.#profileDir = profileDir ?? getColabProfileDir(getAgentDir());
+		this.#deps = deps ?? {};
 	}
 
 	async execute(
@@ -148,7 +186,7 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 		_onUpdate?: unknown,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<Record<string, unknown>>> {
-		const status = getColabAuthStatus(this.#profileDir);
+		const status = (this.#deps.getAuthStatus ?? getColabAuthStatus)(this.#profileDir);
 
 		if (params.action === "status") {
 			if (!status.linked) {
@@ -481,6 +519,120 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 			const formatted = formatColabOutputs(res.outputs);
 			return toolResult<Record<string, unknown>>({ url: res.url, outputCount: res.outputs.length, outputs: res.outputs })
 				.text(wrapUntrustedData(`colab:${res.url}`, formatted || "No cell outputs found."))
+				.done();
+		}
+
+		if (params.action === "mount_drive") {
+			const res = await (this.#deps.mountDrive ?? mountColabDrive)({
+				profileDir: this.#profileDir,
+				mountPoint: params.mount_point,
+				workspaceName: params.workspace_name,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-drive:${res.url}`, res.output || `Mounted Drive at ${res.mountPoint}.`))
+				.done();
+		}
+
+		if (params.action === "sync_push") {
+			if (!params.local_path?.trim()) {
+				throw new ToolError("Action 'sync_push' requires 'local_path'.");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await (this.#deps.syncPush ?? syncPushToColab)({
+				profileDir: this.#profileDir,
+				localPath: resolved,
+				remotePath: params.remote_path,
+				excludes: params.excludes,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Synced ${res.localPath} -> ${res.remotePath} (${res.archiveBytes} bytes archive).`)
+				.done();
+		}
+
+		if (params.action === "sync_pull") {
+			if (!params.remote_path?.trim() || !params.local_path?.trim()) {
+				throw new ToolError("Action 'sync_pull' requires both 'remote_path' and 'local_path'.");
+			}
+			const resolved = path.isAbsolute(params.local_path.trim())
+				? params.local_path.trim()
+				: path.resolve(this.#cwd, params.local_path.trim());
+			const res = await (this.#deps.syncPull ?? syncPullFromColab)({
+				profileDir: this.#profileDir,
+				remotePath: params.remote_path.trim(),
+				localPath: resolved,
+				excludes: params.excludes,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(`Pulled ${res.remotePath} -> ${res.localPath} (${res.fileCount} entries, ${res.archiveBytes} bytes archive).`)
+				.done();
+		}
+
+		if (params.action === "run_background") {
+			if (!params.command?.trim()) {
+				throw new ToolError("Action 'run_background' requires 'command'.");
+			}
+			const res = await (this.#deps.startBackgroundJob ?? startColabBackgroundJob)({
+				profileDir: this.#profileDir,
+				command: params.command,
+				jobId: params.job_id,
+				cwd: params.cwd,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(
+					`Started Colab background job '${res.jobId}'${res.pid !== undefined ? ` (PID ${res.pid})` : ""}.\n` +
+						`Log: ${res.logPath} | Exit file: ${res.exitPath}`,
+				)
+				.done();
+		}
+
+		if (params.action === "job_status") {
+			if (!params.job_id?.trim()) {
+				throw new ToolError("Action 'job_status' requires 'job_id'.");
+			}
+			const res = await (this.#deps.getBackgroundJobStatus ?? getColabBackgroundJobStatus)({
+				profileDir: this.#profileDir,
+				jobId: params.job_id.trim(),
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			const body = [
+				`job_id: ${res.jobId}`,
+				`status: ${res.status}`,
+				res.pid !== undefined ? `pid: ${res.pid}` : "",
+				res.exitCode !== undefined ? `exit_code: ${res.exitCode}` : "",
+				`log_bytes: ${res.logBytes}`,
+				res.tail ? `tail:\n${res.tail}` : "",
+			]
+				.filter(Boolean)
+				.join("\n");
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-job:${res.jobId}`, body))
+				.done();
+		}
+
+		if (params.action === "job_logs") {
+			if (!params.job_id?.trim()) {
+				throw new ToolError("Action 'job_logs' requires 'job_id'.");
+			}
+			const res = await (this.#deps.readBackgroundJobLogs ?? readColabBackgroundJobLogs)({
+				profileDir: this.#profileDir,
+				jobId: params.job_id.trim(),
+				tailLines: params.tail_lines,
+				url: params.url,
+				waitMs: params.wait_ms,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(wrapUntrustedData(`colab-job-logs:${res.jobId}`, res.logs || "(empty log)"))
 				.done();
 		}
 

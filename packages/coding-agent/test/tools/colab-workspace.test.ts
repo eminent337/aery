@@ -1,0 +1,165 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	buildBackgroundJobScript,
+	buildMountDrivePython,
+	sanitizeColabJobId,
+	sanitizeColabWorkspaceName,
+	validateTarArchiveEntries,
+} from "../../src/connectors/colab-browser";
+import { ColabTool } from "../../src/tools/colab";
+
+describe("Colab Pro + 5TB Drive Remote Workspace helpers", () => {
+	it("sanitizes workspace names and rejects traversal or empty input", () => {
+		expect(sanitizeColabWorkspaceName("aery-geoai_v2")).toBe("aery-geoai_v2");
+		expect(() => sanitizeColabWorkspaceName("")).toThrow();
+		expect(() => sanitizeColabWorkspaceName("..")).toThrow();
+		expect(() => sanitizeColabWorkspaceName("../escape")).toThrow();
+		expect(() => sanitizeColabWorkspaceName("-flag")).toThrow();
+	});
+
+	it("sanitizes job IDs and validates tar archive entries against zip-slip", () => {
+		expect(sanitizeColabJobId("train_unet-01")).toBe("train_unet-01");
+		expect(sanitizeColabJobId()).toMatch(/^job-/);
+		expect(() => sanitizeColabJobId("../evil")).toThrow();
+		expect(() => sanitizeColabJobId("bad id")).toThrow();
+
+		expect(() => validateTarArchiveEntries(["./src/main.py", "checkpoints/best.pt"])).not.toThrow();
+		expect(() => validateTarArchiveEntries(["/etc/passwd"])).toThrow();
+		expect(() => validateTarArchiveEntries(["../../outside.txt"])).toThrow();
+		expect(() => validateTarArchiveEntries(["C:\\Windows\\System32\\cmd.exe"])).toThrow();
+	});
+
+	it("builds Drive mount python with workspace creation and disk usage check", () => {
+		const py = buildMountDrivePython({
+			mountPoint: "/content/drive",
+			workspacePath: "/content/drive/MyDrive/aery-workspaces/sar-project",
+		});
+		expect(py).toContain("from google.colab import drive");
+		expect(py).toContain('drive.mount(__mp, force_remount=False)');
+		expect(py).toContain("/content/drive/MyDrive/aery-workspaces/sar-project");
+		expect(py).toContain("AERY_DRIVE_MOUNTED:");
+	});
+
+	it("builds detached nohup background job script with pid, log, and exit tracking", () => {
+		const built = buildBackgroundJobScript({
+			jobId: "sar_epoch5",
+			command: "python3 train.py --epochs 50",
+			cwd: "/content/drive/MyDrive/aery-workspaces/sar",
+		});
+		expect(built.pidPath).toBe("/tmp/aery-jobs/sar_epoch5.pid");
+		expect(built.logPath).toBe("/tmp/aery-jobs/sar_epoch5.log");
+		expect(built.exitPath).toBe("/tmp/aery-jobs/sar_epoch5.exit");
+		expect(built.script).toContain("nohup bash -c");
+		expect(built.script).toContain("'/content/drive/MyDrive/aery-workspaces/sar'");
+	});
+});
+
+describe("ColabTool remote workspace action dispatch & validation", () => {
+	let tmpDir: string;
+	let profileDir: string;
+
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-ws-test-"));
+		profileDir = path.join(tmpDir, "profile");
+	});
+
+	afterEach(() => {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	it("validates required params for sync_push, sync_pull, run_background, job_status, job_logs", async () => {
+		const tool = new ColabTool({ cwd: tmpDir } as any, profileDir, {
+			getAuthStatus: () => ({ linked: true, email: "pro@example.com" }),
+		});
+
+		await expect(tool.execute("e1", { action: "sync_push" })).rejects.toThrow(/requires 'local_path'/);
+		await expect(tool.execute("e2", { action: "sync_pull", local_path: "out" })).rejects.toThrow(/requires both/);
+		await expect(tool.execute("e3", { action: "run_background" })).rejects.toThrow(/requires 'command'/);
+		await expect(tool.execute("e4", { action: "job_status" })).rejects.toThrow(/requires 'job_id'/);
+		await expect(tool.execute("e5", { action: "job_logs" })).rejects.toThrow(/requires 'job_id'/);
+	});
+
+	it("dispatches mount_drive, sync_push, sync_pull, run_background, job_status, and job_logs cleanly", async () => {
+		const tool = new ColabTool({ cwd: tmpDir } as any, profileDir, {
+			getAuthStatus: () => ({ linked: true, email: "pro@example.com" }),
+			mountDrive: async opts => ({
+				url: "https://colab.research.google.com/drive/abc",
+				mountPoint: opts.mountPoint ?? "/content/drive",
+				workspacePath: `/content/drive/MyDrive/aery-workspaces/${opts.workspaceName}`,
+				output: "AERY_DRIVE_MOUNTED: total_gb=5120.0 free_gb=4980.0",
+			}),
+			syncPush: async opts => ({
+				url: "https://colab.research.google.com/drive/abc",
+				localPath: opts.localPath,
+				remotePath: opts.remotePath ?? "/content/proj",
+				archiveBytes: 2048,
+			}),
+			syncPull: async opts => ({
+				remotePath: opts.remotePath,
+				localPath: opts.localPath,
+				archiveBytes: 4096,
+				fileCount: 12,
+			}),
+			startBackgroundJob: async opts => ({
+				url: "https://colab.research.google.com/drive/abc",
+				jobId: opts.jobId ?? "job-1",
+				pid: 4242,
+				pidPath: "/tmp/aery-jobs/job-1.pid",
+				logPath: "/tmp/aery-jobs/job-1.log",
+				exitPath: "/tmp/aery-jobs/job-1.exit",
+				output: "PID=4242",
+			}),
+			getBackgroundJobStatus: async opts => ({
+				url: "https://colab.research.google.com/drive/abc",
+				jobId: opts.jobId,
+				status: "running",
+				pid: 4242,
+				logBytes: 512,
+				tail: "Epoch 1/10 loss=0.14",
+			}),
+			readBackgroundJobLogs: async opts => ({
+				url: "https://colab.research.google.com/drive/abc",
+				jobId: opts.jobId,
+				logPath: `/tmp/aery-jobs/${opts.jobId}.log`,
+				tailLines: opts.tailLines ?? 100,
+				logs: "Epoch 1/10 loss=0.14\nEpoch 2/10 loss=0.09",
+			}),
+		});
+
+		const m = await tool.execute("a1", { action: "mount_drive", workspace_name: "sar-geoai" });
+		expect((m.details as { workspacePath: string }).workspacePath).toBe(
+			"/content/drive/MyDrive/aery-workspaces/sar-geoai",
+		);
+		expect(m.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("5120.0");
+
+		const push = await tool.execute("a2", {
+			action: "sync_push",
+			local_path: "repo",
+			remote_path: "/content/drive/MyDrive/aery-workspaces/sar-geoai",
+		});
+		expect((push.details as { localPath: string }).localPath).toBe(path.resolve(tmpDir, "repo"));
+
+		const pull = await tool.execute("a3", {
+			action: "sync_pull",
+			remote_path: "/content/drive/MyDrive/aery-workspaces/sar-geoai/outputs",
+			local_path: "outputs",
+		});
+		expect((pull.details as { fileCount: number }).fileCount).toBe(12);
+
+		const bg = await tool.execute("a4", {
+			action: "run_background",
+			job_id: "train_run",
+			command: "python3 train.py",
+		});
+		expect((bg.details as { pid: number }).pid).toBe(4242);
+
+		const st = await tool.execute("a5", { action: "job_status", job_id: "train_run" });
+		expect((st.details as { status: string }).status).toBe("running");
+
+		const lg = await tool.execute("a6", { action: "job_logs", job_id: "train_run", tail_lines: 50 });
+		expect(lg.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("Epoch 2/10");
+	});
+});
