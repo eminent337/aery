@@ -20,8 +20,33 @@ import type { ToolSession } from "../tools/index";
 
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
+/** Focused toolset for swarm workers so each turn saves ~15k tokens vs all 70+ tools. */
+export const DEFAULT_SWARM_WORKER_TOOLS: readonly string[] = [
+	"read",
+	"edit",
+	"write",
+	"bash",
+	"find",
+	"search",
+	"ast_grep",
+	"ast_edit",
+	"lsp",
+	"browser",
+	"swarm",
+	"post_message",
+	"read_board",
+	"swarm_wait",
+];
+
+export interface SwarmWorkerMessageLike {
+	role?: string;
+	stopReason?: string;
+	errorMessage?: string;
+}
+
 export interface SwarmWorkerSessionLike {
 	model?: unknown;
+	messages?: SwarmWorkerMessageLike[];
 	prompt(text: string): Promise<void>;
 	waitForIdle?(): Promise<void>;
 	abort?(): Promise<void>;
@@ -153,6 +178,10 @@ async function defaultWorkerSessionCreator(
 		authStorage: input.session?.authStorage,
 		settings: input.session?.settings,
 		mcpManager: input.session?.mcpManager,
+		enableMCP: Boolean(input.session?.mcpManager),
+		enableLsp: false,
+		skipPythonPreflight: true,
+		toolNames: [...DEFAULT_SWARM_WORKER_TOOLS],
 		taskDepth: (input.session?.taskDepth ?? 0) + 1,
 		parentTaskPrefix: input.workerName,
 		systemPrompt: [input.systemPrompt],
@@ -167,6 +196,7 @@ async function defaultWorkerSessionCreator(
 export class NativeSwarmRuntime {
 	static #active: NativeSwarmRuntime | undefined;
 	static #bySessionId = new Map<string, NativeSwarmRuntime>();
+	static #byWorkerAgentId = new Map<string, NativeSwarmRuntime>();
 
 	static getActive(): NativeSwarmRuntime | undefined {
 		return NativeSwarmRuntime.#active;
@@ -176,13 +206,20 @@ export class NativeSwarmRuntime {
 		session?: ToolSession,
 		opts?: NativeSwarmRuntimeOptions,
 	): NativeSwarmRuntime {
+		const agentId = session?.getAgentId?.() ?? undefined;
+		if (agentId && NativeSwarmRuntime.#byWorkerAgentId.has(agentId)) {
+			return NativeSwarmRuntime.#byWorkerAgentId.get(agentId)!;
+		}
 		const sessionKey = session?.getSessionId?.() ?? undefined;
 		if (sessionKey && NativeSwarmRuntime.#bySessionId.has(sessionKey)) {
 			const existing = NativeSwarmRuntime.#bySessionId.get(sessionKey)!;
 			NativeSwarmRuntime.#active = existing;
 			return existing;
 		}
-		if (NativeSwarmRuntime.#active && !sessionKey) {
+		if (NativeSwarmRuntime.#active && !opts?.swarmId) {
+			if (sessionKey) {
+				NativeSwarmRuntime.#bySessionId.set(sessionKey, NativeSwarmRuntime.#active);
+			}
 			return NativeSwarmRuntime.#active;
 		}
 		const swarmId =
@@ -206,8 +243,10 @@ export class NativeSwarmRuntime {
 		const seen = new Set<NativeSwarmRuntime>();
 		if (NativeSwarmRuntime.#active) seen.add(NativeSwarmRuntime.#active);
 		for (const rt of NativeSwarmRuntime.#bySessionId.values()) seen.add(rt);
+		for (const rt of NativeSwarmRuntime.#byWorkerAgentId.values()) seen.add(rt);
 		NativeSwarmRuntime.#active = undefined;
 		NativeSwarmRuntime.#bySessionId.clear();
+		NativeSwarmRuntime.#byWorkerAgentId.clear();
 		for (const rt of seen) {
 			await rt.dispose();
 		}
@@ -339,6 +378,8 @@ export class NativeSwarmRuntime {
 			});
 
 			try {
+				NativeSwarmRuntime.#byWorkerAgentId.set(conversationId, this);
+				NativeSwarmRuntime.#byWorkerAgentId.set(spec.workerName, this);
 				const workerSession = await this.#sessionCreator({
 					workerName: spec.workerName,
 					conversationId,
@@ -425,15 +466,35 @@ export class NativeSwarmRuntime {
 			if (pendingPrompt !== null) {
 				this.supervisor.registry.updateMember(handle.name, { state: "working", lastError: undefined });
 				this.#agentRegistry.setStatus(handle.conversationId, "running");
+				const lastSeqBeforeTurn = this.supervisor.boardStore.getLatestSeq();
+				const prevMsgCount = Array.isArray(handle.session.messages) ? handle.session.messages.length : 0;
 				try {
 					handle.history.push({ role: "user", text: pendingPrompt });
 					await handle.session.prompt(pendingPrompt);
 					if (typeof handle.session.waitForIdle === "function") {
 						await handle.session.waitForIdle();
 					}
+					if (Array.isArray(handle.session.messages) && handle.session.messages.length > prevMsgCount) {
+						const newMsgs = handle.session.messages.slice(prevMsgCount);
+						const lastAssistant = [...newMsgs].reverse().find(m => m?.role === "assistant");
+						if (lastAssistant?.stopReason === "error") {
+							throw new Error(lastAssistant.errorMessage || "Worker LLM turn returned stopReason=error");
+						}
+					}
 					const assistantText = handle.session.getLastAssistantText?.() ?? "";
 					if (assistantText) {
 						handle.history.push({ role: "assistant", text: assistantText });
+					}
+					const postedThisTurn = this.supervisor.boardStore
+						.readMessages({ sinceSeq: lastSeqBeforeTurn })
+						.some(m => m.from === handle.name);
+					if (!postedThisTurn && assistantText.trim()) {
+						const recipient = member.addedBy || "coordinator";
+						this.supervisor.postAndNotify({
+							from: handle.name,
+							channel: "main",
+							content: `@${recipient} [report] ${assistantText.trim().slice(0, 1200)}`,
+						});
 					}
 					pendingPrompt = null;
 				} catch (err) {
@@ -646,6 +707,10 @@ export class NativeSwarmRuntime {
 		}
 
 		const updated = this.supervisor.registry.updateMember(name, { state: "killed" });
+		NativeSwarmRuntime.#byWorkerAgentId.delete(name);
+		if (target.conversationId) {
+			NativeSwarmRuntime.#byWorkerAgentId.delete(target.conversationId);
+		}
 		const live = this.#workers.get(name);
 		if (live) {
 			this.#workers.delete(name);
@@ -779,6 +844,8 @@ export class NativeSwarmRuntime {
 	async dispose(): Promise<void> {
 		this.#disposed = true;
 		for (const live of Array.from(this.#workers.values())) {
+			NativeSwarmRuntime.#byWorkerAgentId.delete(live.name);
+			NativeSwarmRuntime.#byWorkerAgentId.delete(live.conversationId);
 			live.abortController.abort();
 			this.supervisor.wakeEngine.wakeMember(live.name, []);
 			await live.session.abort?.().catch(() => undefined);

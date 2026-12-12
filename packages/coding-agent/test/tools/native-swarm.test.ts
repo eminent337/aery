@@ -291,4 +291,108 @@ describe("Native Swarm multi-provider runtime and tools", () => {
 		expect(apiBoard.active).toBe(true);
 		expect(apiBoard.messages.length).toBeGreaterThan(0);
 	});
+
+	test("routes spawned worker sessions with distinct getSessionId() to active runtime and auto-reports silent turns", async () => {
+		const repoDir = initTempGitRepo();
+		const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-swarm-route-"));
+		tmpDirs.push(repoDir, storageDir);
+
+		const coordinatorSession: any = {
+			cwd: repoDir,
+			getSessionId: () => "coord-sess-123",
+			getAgentId: () => "Main",
+		};
+
+		let capturedConvId = "";
+		const runtime = NativeSwarmRuntime.getOrCreateForSession(coordinatorSession, {
+			swarmId: "route-test",
+			storageDir,
+			rootRepoDir: repoDir,
+			disableAutoWatchdog: true,
+			sessionCreator: async input => {
+				capturedConvId = input.conversationId;
+				return {
+					model: input.model,
+					async prompt() {
+						if (input.workerName === "coder") {
+							// Simulate real child session having its own distinct sessionId & agentId without runtimeOverride
+							const workerToolSession: any = {
+								cwd: input.cwd,
+								getSessionId: () => "worker-own-session-id-999",
+								getAgentId: () => capturedConvId,
+							};
+							await new PostMessageTool(workerToolSession).execute("pm1", {
+								text: "@coordinator Direct message from worker session!",
+							});
+						}
+					},
+					getLastAssistantText: () =>
+						input.workerName === "silent-worker" ? "Finished audit with zero post_message call." : "",
+				};
+			},
+		});
+
+		const swarmTool = new SwarmTool(coordinatorSession);
+		const waitTool = new SwarmWaitTool(coordinatorSession);
+
+		await swarmTool.execute("a1", { action: "add", name: "coder", brief: "Send direct ping" });
+		const woken1 = await waitTool.execute("w1", { timeout_ms: 4000 });
+		const woken1Json = JSON.parse((woken1.content[0] as { text: string }).text);
+		expect(woken1Json.woken).toBe(true);
+		expect(woken1Json.messages[0].from).toBe("coder");
+		expect(woken1Json.messages[0].content).toContain("Direct message from worker session!");
+
+		await swarmTool.execute("a2", { action: "add", name: "silent-worker", brief: "Do silent work" });
+		const woken2 = await waitTool.execute("w2", { timeout_ms: 4000 });
+		const woken2Json = JSON.parse((woken2.content[0] as { text: string }).text);
+		expect(woken2Json.woken).toBe(true);
+		expect(woken2Json.messages.some((m: { from: string; content: string }) =>
+			m.from === "silent-worker" && m.content.includes("[report] Finished audit with zero post_message call."),
+		)).toBe(true);
+		expect(runtime.getSnapshot().latestSeq).toBeGreaterThanOrEqual(4);
+	});
+
+	test("detects swallowed AgentSession stopReason=error 429 and pauses worker cleanly", async () => {
+		const repoDir = initTempGitRepo();
+		const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-swarm-stoperr-"));
+		tmpDirs.push(repoDir, storageDir);
+
+		const coordinatorSession: any = {
+			cwd: repoDir,
+			getSessionId: () => "coord-stoperr",
+			getAgentId: () => "Main",
+		};
+
+		const runtime = NativeSwarmRuntime.getOrCreateForSession(coordinatorSession, {
+			swarmId: "stoperr-test",
+			storageDir,
+			rootRepoDir: repoDir,
+			disableAutoWatchdog: true,
+			sessionCreator: async input => {
+				const messages: Array<{ role?: string; stopReason?: string; errorMessage?: string }> = [];
+				return {
+					model: input.model,
+					messages,
+					async prompt() {
+						// AgentSession resolves without throwing while recording stopReason="error"
+						messages.push({
+							role: "assistant",
+							stopReason: "error",
+							errorMessage: "429 quota exceeded on provider",
+						});
+					},
+				};
+			},
+		});
+
+		const swarmTool = new SwarmTool(coordinatorSession, runtime);
+		const waitTool = new SwarmWaitTool(coordinatorSession, runtime);
+
+		await swarmTool.execute("e1", { action: "add", name: "errworker", brief: "Run task" });
+		const alertWait = await waitTool.execute("e2", { timeout_ms: 4000 });
+		const alertJson = JSON.parse((alertWait.content[0] as { text: string }).text);
+		expect(alertJson.woken).toBe(true);
+		expect(alertJson.messages.some((m: { content: string }) => m.content.includes("[QUOTA_PAUSED]"))).toBe(true);
+		expect(runtime.supervisor.registry.getMember("errworker")?.state).toBe("paused");
+	});
 });
