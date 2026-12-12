@@ -16,6 +16,7 @@ import {
 	clearColabOutputs,
 	createLocalColabNotebook,
 	deleteColabCell,
+	disconnectColabRuntime,
 	downloadColabFile,
 	downloadColabNotebook,
 	editColabCell,
@@ -26,6 +27,7 @@ import {
 	getColabRuntimeStats,
 	interruptColabExecution,
 	listColabCells,
+	manageColabSessions,
 	mountColabDrive,
 	openColabNotebook,
 	readColabBackgroundJobLogs,
@@ -60,6 +62,8 @@ const colabSchema = z.object({
 		"keep_alive",
 		"interrupt",
 		"restart_runtime",
+		"disconnect_runtime",
+		"manage_sessions",
 		"list_cells",
 		"add_cell",
 		"run_cell",
@@ -139,6 +143,8 @@ const colabSchema = z.object({
 	job_id: z.string().optional().describe("Background job identifier for run_background, job_status, and job_logs"),
 	cwd: z.string().optional().describe("Working directory on Colab VM for run_background"),
 	tail_lines: z.number().int().min(1).max(2000).optional().describe("Number of trailing log lines to read for job_logs"),
+	terminate_other: z.boolean().optional().describe("For manage_sessions: terminate all sessions except the current notebook"),
+	terminate_all: z.boolean().optional().describe("For manage_sessions: terminate all active Colab sessions"),
 });
 
 export type ColabToolParams = z.infer<typeof colabSchema>;
@@ -298,6 +304,27 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 			const res = await restartColabRuntime({ profileDir: this.#profileDir, url: params.url });
 			return toolResult<Record<string, unknown>>({ ...res })
 				.text(res.message)
+				.done();
+		}
+
+		if (params.action === "disconnect_runtime") {
+			const res = await disconnectColabRuntime({ profileDir: this.#profileDir, url: params.url });
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(res.message)
+				.done();
+		}
+
+		if (params.action === "manage_sessions") {
+			const res = await manageColabSessions({
+				profileDir: this.#profileDir,
+				url: params.url,
+				terminateOther: params.terminate_other,
+				terminateAll: params.terminate_all,
+			});
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(
+					`Colab active sessions: found=${res.sessionsFound}, terminated=${res.terminated}\n${res.dialogText}`,
+				)
 				.done();
 		}
 

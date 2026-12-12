@@ -7,6 +7,7 @@
  * tracebacks, and matplotlib plot images while streaming live on Browsercast.
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -49,20 +50,65 @@ export interface ColabRuntimeStats {
 	cellCount: number;
 }
 
-const warmColabSessions = new Map<
-	string,
-	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout>; keepAlive?: boolean }
->();
+interface WarmColabSession {
+	browser: Browser;
+	page: Page;
+	attachedExternal?: boolean;
+	idleTimer?: ReturnType<typeof setTimeout>;
+	keepAlive?: boolean;
+}
+
+const warmColabSessions = new Map<string, WarmColabSession>();
 const colabProfileLocks = new Map<string, Promise<void>>();
 const COLAB_WARM_IDLE_MS = 180_000;
 const COLAB_KEEPALIVE_PING_MS = 60_000;
 let colabCleanupRegistered = false;
 
+async function releaseWarmColabSession(sess: WarmColabSession): Promise<void> {
+	if (sess.attachedExternal) {
+		await sess.page.close().catch(() => {});
+		await sess.browser.disconnect().catch(() => {});
+	} else {
+		await sess.browser.close().catch(() => {});
+	}
+}
+
+export function parseDevToolsActivePort(raw: string): string | null {
+	const lines = raw
+		.split(/\r?\n/)
+		.map(l => l.trim())
+		.filter(Boolean);
+	if (lines.length < 2) return null;
+	const port = Number(lines[0]);
+	const wsPath = lines[1]!;
+	if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+	if (!wsPath.startsWith("/")) return null;
+	return `ws://127.0.0.1:${port}${wsPath}`;
+}
+
+async function tryAttachExistingColabBrowser(profileDir: string): Promise<Browser | null> {
+	const portFile = path.join(profileDir, "DevToolsActivePort");
+	if (!fs.existsSync(portFile)) return null;
+	const raw = fs.readFileSync(portFile, "utf8");
+	const browserWSEndpoint = parseDevToolsActivePort(raw);
+	if (!browserWSEndpoint) return null;
+	try {
+		const puppeteer = await loadPuppeteer();
+		return await puppeteer.connect({
+			browserWSEndpoint,
+			defaultViewport: { width: 1366, height: 860 },
+			protocolTimeout: 60_000,
+		});
+	} catch {
+		return null;
+	}
+}
+
 export async function closeAllWarmColab(): Promise<void> {
 	for (const [key, sess] of warmColabSessions) {
 		if (sess.idleTimer) clearTimeout(sess.idleTimer);
 		warmColabSessions.delete(key);
-		await sess.browser.close().catch(() => {});
+		await releaseWarmColabSession(sess);
 	}
 }
 
@@ -118,14 +164,18 @@ export function clearColabAuth(profileDir: string): boolean {
 	if (warm) {
 		if (warm.idleTimer) clearTimeout(warm.idleTimer);
 		warmColabSessions.delete(profileDir);
-		void warm.browser.close().catch(() => {});
+		void releaseWarmColabSession(warm);
 	}
 	if (!fs.existsSync(profileDir)) return false;
 	fs.rmSync(profileDir, { recursive: true, force: true });
 	return true;
 }
 
-async function launchColabChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
+async function launchColabChromium(options: {
+	profileDir: string;
+	headless: boolean;
+	allowAttach?: boolean;
+}): Promise<{ browser: Browser; attachedExternal: boolean }> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
 	const lockDeadline = Date.now() + 2_000;
 	let activePid = clearStaleColabLock(options.profileDir);
@@ -134,13 +184,19 @@ async function launchColabChromium(options: { profileDir: string; headless: bool
 		activePid = clearStaleColabLock(options.profileDir);
 	}
 	if (activePid !== null) {
+		if (options.allowAttach !== false) {
+			const attached = await tryAttachExistingColabBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
 		throw new Error(
-			`Colab browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}). Close the other session or wait for it to finish.`,
+			`Colab browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}) and CDP attach was unavailable.`,
 		);
 	}
 	const puppeteer = await loadPuppeteer();
 	const executablePath = await ensureChromiumExecutable();
-	return puppeteer.launch({
+	const browser = await puppeteer.launch({
 		executablePath,
 		headless: options.headless,
 		userDataDir: options.profileDir,
@@ -156,6 +212,7 @@ async function launchColabChromium(options: { profileDir: string; headless: bool
 			"--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 		],
 	});
+	return { browser, attachedExternal: false };
 }
 
 async function hasColabGoogleSession(page: Page): Promise<boolean> {
@@ -180,9 +237,9 @@ export async function runColabLogin(options: {
 	if (warm) {
 		if (warm.idleTimer) clearTimeout(warm.idleTimer);
 		warmColabSessions.delete(options.profileDir);
-		await warm.browser.close().catch(() => {});
+		await releaseWarmColabSession(warm);
 	}
-	const browser = await launchColabChromium({ profileDir: options.profileDir, headless: false });
+	const { browser } = await launchColabChromium({ profileDir: options.profileDir, headless: false, allowAttach: false });
 	try {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
@@ -242,12 +299,13 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 		if (!sess || !sess.browser.connected || sess.page.isClosed()) {
 			if (sess) {
 				warmColabSessions.delete(profileDir);
-				await sess.browser.close().catch(() => {});
+				await releaseWarmColabSession(sess);
 			}
-			const browser = await launchColabChromium({ profileDir, headless: true });
+			const { browser, attachedExternal } = await launchColabChromium({ profileDir, headless: true, allowAttach: true });
 			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			sess = { browser, page };
+			// When attaching to another agent's Chromium via CDP, open an isolated dedicated tab so we never steal their active tab.
+			const page = attachedExternal ? await browser.newPage() : (pages[0] ?? (await browser.newPage()));
+			sess = { browser, page, attachedExternal };
 			warmColabSessions.set(profileDir, sess);
 			ProjectorBridge.getInstance().registerPage("colab", "Google Colab", page);
 			browser.on("disconnected", () => {
@@ -266,7 +324,7 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 			if (/ProtocolError|timed out|Target closed|Session closed|Execution context was destroyed/i.test(msg)) {
 				if (warmColabSessions.get(profileDir) === currentSess) {
 					warmColabSessions.delete(profileDir);
-					await currentSess.browser.close().catch(() => {});
+					await releaseWarmColabSession(currentSess);
 				}
 			}
 			throw err;
@@ -278,10 +336,7 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 	}
 }
 
-function scheduleColabIdleClose(
-	profileDir: string,
-	sess: { browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout>; keepAlive?: boolean },
-): void {
+function scheduleColabIdleClose(profileDir: string, sess: WarmColabSession): void {
 	if (warmColabSessions.get(profileDir) !== sess) return;
 	if (sess.idleTimer) clearTimeout(sess.idleTimer);
 	const delay = sess.keepAlive ? COLAB_KEEPALIVE_PING_MS : COLAB_WARM_IDLE_MS;
@@ -299,10 +354,43 @@ function scheduleColabIdleClose(
 				return;
 			}
 			warmColabSessions.delete(profileDir);
-			await sess.browser.close().catch(() => {});
+			await releaseWarmColabSession(sess);
 		})();
 	}, delay);
 	sess.idleTimer.unref?.();
+}
+
+async function getVisibleColabDialogText(page: Page): Promise<string[]> {
+	return page
+		.evaluate(() => {
+			const deepText = (el: any, depth = 0): string => {
+				if (!el || depth > 10) return "";
+				let txt = String(el.innerText ?? el.textContent ?? "");
+				if (el.shadowRoot) {
+					for (const child of Array.from(el.shadowRoot.children as Iterable<any>)) {
+						txt += ` ${deepText(child, depth + 1)}`;
+					}
+				}
+				return txt.replace(/\s+/g, " ").trim();
+			};
+			const results: string[] = [];
+			const walk = (root: any, depth = 0): void => {
+				if (!root?.querySelectorAll || depth > 8) return;
+				for (const el of Array.from(root.querySelectorAll("dialog, mwc-dialog, md-dialog, paper-dialog, [role='dialog']") as Iterable<any>)) {
+					const r = el.getBoundingClientRect?.();
+					if (r && r.width > 0 && r.height > 0) {
+						const txt = deepText(el);
+						if (txt) results.push(txt.slice(0, 500));
+					}
+				}
+				for (const node of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+					if (node.shadowRoot) walk(node.shadowRoot, depth + 1);
+				}
+			};
+			walk(document);
+			return results;
+		})
+		.catch(() => []);
 }
 
 async function dismissColabDialogsIfPresent(page: Page): Promise<void> {
@@ -520,7 +608,19 @@ export async function setColabRuntime(options: {
 		}
 		await new Promise(r => setTimeout(r, 800));
 		await dismissColabDialogsIfPresent(page);
-		await new Promise(r => setTimeout(r, 600));
+		// Ensure Change Runtime Type dialog has finished closing before subsequent cell actions
+		const closeDeadline = Date.now() + 4_000;
+		while (Date.now() < closeDeadline) {
+			const dialogOpen = await page
+				.evaluate(() =>
+					Array.from((document as any).querySelectorAll("mwc-dialog[open], md-dialog[open], paper-dialog[aria-hidden='false']") as Iterable<any>)
+						.some((d: any) => d.getBoundingClientRect?.().width > 0),
+				)
+				.catch(() => false);
+			if (!dialogOpen) break;
+			await new Promise(r => setTimeout(r, 250));
+		}
+		await new Promise(r => setTimeout(r, 400));
 		return {
 			accelerator: options.accelerator,
 			...(typeof options.highRam === "boolean" ? { highRam: options.highRam } : {}),
@@ -660,14 +760,50 @@ async function runFocusedColabCell(page: Page): Promise<void> {
 		return r && r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
 	});
 	if (runBtnPos) {
+		await page.mouse.move(runBtnPos.x, runBtnPos.y);
+		await new Promise(r => setTimeout(r, 120));
 		await page.mouse.click(runBtnPos.x, runBtnPos.y);
-		await new Promise(r => setTimeout(r, 1_200));
+		await new Promise(r => setTimeout(r, 1_500));
 		if (await hasFocusedCellStartedOrFinished(page)) {
 			return;
 		}
 	}
 
-	// Fallback 1: Runtime -> Run the focused cell
+	// Fallback 1: direct DOM click inside colab-run-button Shadow DOM
+	const domClicked = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const focusedCell = doc.querySelector(".cell.focused, colab-cell.focused");
+			const btn =
+				focusedCell?.querySelector?.("colab-run-button") ??
+				Array.from(doc.querySelectorAll("colab-run-button") as Iterable<any>).pop();
+			const target = btn?.shadowRoot?.querySelector?.("button, [role='button'], .cell-execution-indicator") ?? btn;
+			if (target && typeof target.click === "function") {
+				target.click();
+				return true;
+			}
+			return false;
+		})
+		.catch(() => false);
+	if (domClicked) {
+		await new Promise(r => setTimeout(r, 1_500));
+		if (await hasFocusedCellStartedOrFinished(page)) {
+			return;
+		}
+	}
+
+	// Fallback 2: Command Palette ("Run the focused cell")
+	try {
+		const pal = await openCommandPaletteOnPage(page, "Run the focused cell", true);
+		if (pal.executed) {
+			await new Promise(r => setTimeout(r, 1_200));
+			if (await hasFocusedCellStartedOrFinished(page)) {
+				return;
+			}
+		}
+	} catch {}
+
+	// Fallback 3: Runtime -> Run the focused cell
 	const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
 	if (runtimePos) {
 		await page.mouse.click(runtimePos.x, runtimePos.y);
@@ -713,6 +849,7 @@ export async function addAndRunColabCell(options: {
 	url?: string;
 	waitMs?: number;
 	expectedMarker?: string;
+	onPoll?: (page: Page) => Promise<void>;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
 		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
@@ -772,11 +909,33 @@ export async function addAndRunColabCell(options: {
 			let sawRunning = false;
 			while (Date.now() < deadline) {
 				await dismissColabDialogsIfPresent(page);
+				const blockingDialogs = await getVisibleColabDialogText(page);
+				for (const dlg of blockingDialogs) {
+					if (/too many (?:active )?sessions/i.test(dlg)) {
+						throw new Error(
+							`Colab runtime blocked: "${dlg.slice(0, 160)}". Run colab(action='manage_sessions', terminate_other=true) or colab(action='disconnect_runtime') and retry.`,
+						);
+					}
+					if (/cannot currently connect to a gpu|usage limits/i.test(dlg)) {
+						throw new Error(`Colab accelerator quota limit: "${dlg.slice(0, 200)}".`);
+					}
+				}
+				if (options.onPoll) {
+					await options.onPoll(page).catch(() => {});
+				}
 				const running = await isColabExecuting(page);
 				if (running) sawRunning = true;
 				const currentOutputs = await scrapeColabCellOutputs(page);
 				if (options.expectedMarker) {
 					if (currentOutputs.some(o => o.text.includes(options.expectedMarker!))) {
+						break;
+					}
+					// If the newly added cell finished with a Python traceback, stop waiting early instead of timing out.
+					if (
+						!running &&
+						currentOutputs.length > priorCount &&
+						currentOutputs.slice(priorCount).some(o => /Traceback \(most recent call last\)|MessageError:|ValueError:/i.test(o.text))
+					) {
 						break;
 					}
 				} else if (
@@ -978,6 +1137,176 @@ export async function restartColabRuntime(options: {
 	});
 }
 
+export async function disconnectColabRuntime(options: {
+	profileDir: string;
+	url?: string;
+}): Promise<{ disconnected: boolean; message: string }> {
+	return withColabPage(options.profileDir, async page => {
+		await ensureColabNotebookPage(page, options.url);
+		let executed = false;
+		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+		if (runtimePos) {
+			await page.mouse.click(runtimePos.x, runtimePos.y);
+			await new Promise(r => setTimeout(r, 450));
+			const discPos = await findCenterMatching(
+				page,
+				'[role="menuitem"], div, span, button',
+				"^disconnect and delete runtime",
+			);
+			if (discPos) {
+				await page.mouse.click(discPos.x, discPos.y);
+				executed = true;
+			} else {
+				await page.keyboard.press("Escape").catch(() => {});
+			}
+		}
+		if (!executed) {
+			const pal = await openCommandPaletteOnPage(page, "Disconnect and delete runtime", true);
+			executed = pal.executed;
+		}
+		await new Promise(r => setTimeout(r, 600));
+		const yesPos = await findCenterMatching(page, "button, md-text-button, md-filled-button, mwc-button", "^(yes|ok|delete)$");
+		if (yesPos) {
+			await page.mouse.click(yesPos.x, yesPos.y);
+			await new Promise(r => setTimeout(r, 1_000));
+		}
+		return {
+			disconnected: executed,
+			message: executed
+				? "Disconnected and deleted active Colab runtime."
+				: "Could not locate 'Disconnect and delete runtime' command (runtime may already be disconnected).",
+		};
+	});
+}
+
+export async function manageColabSessions(options: {
+	profileDir: string;
+	url?: string;
+	terminateOther?: boolean;
+	terminateAll?: boolean;
+}): Promise<{ url: string; sessionsFound: number; terminated: number; dialogText: string }> {
+	return withColabPage(options.profileDir, async page => {
+		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
+		let opened = false;
+		// 1) If "Too many sessions" dialog already exposes a "Manage sessions" button, click it.
+		const modalBtn = await findCenterMatching(
+			page,
+			"button, md-text-button, md-filled-button, mwc-button",
+			"^manage sessions$",
+		);
+		if (modalBtn) {
+			await page.mouse.click(modalBtn.x, modalBtn.y);
+			opened = true;
+		}
+		// 2) Primary: Runtime -> Manage sessions menu
+		if (!opened) {
+			const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
+			if (runtimePos) {
+				await page.mouse.click(runtimePos.x, runtimePos.y);
+				await new Promise(r => setTimeout(r, 450));
+				const itemPos = await findCenterMatching(page, '[role="menuitem"], div, span, button', "^manage sessions$");
+				if (itemPos) {
+					await page.mouse.click(itemPos.x, itemPos.y);
+					opened = true;
+				} else {
+					await page.keyboard.press("Escape").catch(() => {});
+				}
+			}
+		}
+		// 3) Fallback: Command Palette
+		if (!opened) {
+			const pal = await openCommandPaletteOnPage(page, "Manage sessions", true);
+			opened = pal.executed;
+		}
+		if (!opened) {
+			throw new Error("Could not open 'Manage sessions' dialog in Colab.");
+		}
+		await new Promise(r => setTimeout(r, 1_500));
+
+		const readDialog = async (): Promise<{ text: string; terminateTargets: Array<{ x: number; y: number; rowText: string }> }> =>
+			page.evaluate(() => {
+				const deepText = (el: any, depth = 0): string => {
+					if (!el || depth > 10) return "";
+					let txt = String(el.innerText ?? el.textContent ?? "");
+					if (el.shadowRoot) {
+						for (const child of Array.from(el.shadowRoot.children as Iterable<any>)) {
+							txt += ` ${deepText(child, depth + 1)}`;
+						}
+					}
+					return txt.replace(/\s+/g, " ").trim();
+				};
+				const targets: Array<{ x: number; y: number; rowText: string }> = [];
+				let dlgText = "";
+				const visit = (root: any, depth = 0): void => {
+					if (!root?.querySelectorAll || depth > 10) return;
+					for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+						const tag = String(el.tagName || "").toLowerCase();
+						const r = el.getBoundingClientRect?.();
+						if (r && r.width > 0 && r.height > 0) {
+							if (tag.includes("dialog") || el.getAttribute?.("role") === "dialog") {
+								const txt = deepText(el);
+								if (/active sessions|manage sessions|terminate/i.test(txt)) {
+									dlgText = txt.slice(0, 1200);
+								}
+							}
+							if (/button|icon-button/.test(tag) || el.getAttribute?.("role") === "button") {
+								const bTxt = deepText(el);
+								const aria = String(el.getAttribute?.("aria-label") ?? "").trim();
+								if (/^terminate$/i.test(bTxt) || /\bterminate\b/i.test(aria)) {
+									const row = el.closest?.("tr, li, .session-row, div") ?? el.parentElement;
+									targets.push({
+										x: r.x + r.width / 2,
+										y: r.y + r.height / 2,
+										rowText: deepText(row).slice(0, 120),
+									});
+								}
+							}
+						}
+						if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
+					}
+				};
+				visit(document);
+				return { text: dlgText, terminateTargets: targets };
+			});
+
+		const initial = await readDialog();
+		const sessionsFound = initial.terminateTargets.length;
+		let terminated = 0;
+
+		if (options.terminateAll || options.terminateOther) {
+			for (let pass = 0; pass < 12; pass++) {
+				const cur = await readDialog();
+				const next = cur.terminateTargets.find(t =>
+					options.terminateAll ? true : !/\bcurrent\b/i.test(t.rowText),
+				);
+				if (!next) break;
+				await page.mouse.click(next.x, next.y);
+				terminated++;
+				await new Promise(r => setTimeout(r, 700));
+				const yesPos = await findCenterMatching(page, "button, md-text-button, md-filled-button, mwc-button", "^(yes|ok|terminate)$");
+				if (yesPos) {
+					await page.mouse.click(yesPos.x, yesPos.y);
+					await new Promise(r => setTimeout(r, 600));
+				}
+			}
+		}
+
+		const closeBtn = await findCenterMatching(page, "button, md-text-button, mwc-button", "^close$");
+		if (closeBtn) {
+			await page.mouse.click(closeBtn.x, closeBtn.y).catch(() => {});
+		} else {
+			await page.keyboard.press("Escape").catch(() => {});
+		}
+		await new Promise(r => setTimeout(r, 400));
+		return {
+			url: page.url(),
+			sessionsFound,
+			terminated,
+			dialogText: initial.text,
+		};
+	});
+}
+
 export async function listColabCells(options: {
 	profileDir: string;
 	url?: string;
@@ -1040,6 +1369,7 @@ export async function editColabCell(options: {
 	run?: boolean;
 	url?: string;
 	waitMs?: number;
+	onPoll?: (page: Page) => Promise<void>;
 }): Promise<{ url: string; cellIndex: number; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
@@ -1069,6 +1399,20 @@ export async function editColabCell(options: {
 			await new Promise(r => setTimeout(r, 2_500));
 			while (Date.now() < deadline) {
 				await dismissColabDialogsIfPresent(page);
+				const blockingDialogs = await getVisibleColabDialogText(page);
+				for (const dlg of blockingDialogs) {
+					if (/too many (?:active )?sessions/i.test(dlg)) {
+						throw new Error(
+							`Colab runtime blocked: "${dlg.slice(0, 160)}". Run colab(action='manage_sessions', terminate_other=true) or colab(action='disconnect_runtime') and retry.`,
+						);
+					}
+					if (/cannot currently connect to a gpu|usage limits/i.test(dlg)) {
+						throw new Error(`Colab accelerator quota limit: "${dlg.slice(0, 200)}".`);
+					}
+				}
+				if (options.onPoll) {
+					await options.onPoll(page).catch(() => {});
+				}
 				const running = await isColabExecuting(page);
 				if (!running) break;
 				await new Promise(r => setTimeout(r, 800));
@@ -1176,8 +1520,11 @@ export async function runColabShell(options: {
 			} catch {}
 		}
 	}
-	const fallback = res.outputs[res.outputs.length - 1]?.text ?? "";
-	return { url: res.url, exitCode: -1, stdout: fallback, stderr: "" };
+	const lastOut = res.outputs[res.outputs.length - 1]?.text?.slice(0, 300) ?? "(no cell output)";
+	throw new Error(
+		`Colab shell command did not produce expected output marker ${endTag} (${res.url}). ` +
+			`Captured ${res.outputs.length} output block(s); latest=${JSON.stringify(lastOut)}`,
+	);
 }
 
 async function waitForDownloadedFile(dir: string, timeoutMs = 45_000): Promise<string> {
@@ -1197,37 +1544,103 @@ async function waitForDownloadedFile(dir: string, timeoutMs = 45_000): Promise<s
 	throw new Error(`Timed out waiting for Colab file download after ${Math.round(timeoutMs / 1000)}s.`);
 }
 
+export const COLAB_INLINE_UPLOAD_BYTES = 256 * 1024;
+export const COLAB_CHUNKED_UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+export const COLAB_INLINE_DOWNLOAD_BYTES = 4096;
+export const COLAB_CHUNKED_DOWNLOAD_SLICE_BYTES = 4000;
+export const COLAB_CHUNKED_DOWNLOAD_MAX_BYTES = 128 * 1024;
+
+export function splitBufferIntoBase64Chunks(buf: Buffer, chunkBytes: number): string[] {
+	if (chunkBytes <= 0) throw new Error("chunkBytes must be > 0");
+	if (buf.length === 0) return [""];
+	const chunks: string[] = [];
+	for (let offset = 0; offset < buf.length; offset += chunkBytes) {
+		chunks.push(buf.subarray(offset, offset + chunkBytes).toString("base64"));
+	}
+	return chunks;
+}
+
 export async function uploadColabFile(options: {
 	profileDir: string;
 	localPath: string;
 	remotePath?: string;
 	url?: string;
-}): Promise<{ remotePath: string; bytes: number; method: "base64" | "file_chooser" }> {
+}): Promise<{ remotePath: string; bytes: number; method: "base64" | "chunked_base64" | "file_chooser" }> {
 	if (!fs.existsSync(options.localPath)) {
 		throw new Error(`Local file not found: ${options.localPath}`);
 	}
 	const stat = fs.statSync(options.localPath);
 	const remotePath = options.remotePath?.trim() || `/content/${path.basename(options.localPath)}`;
 
-	// Direct base64 transfer for files <= 512 KB (verified on-VM via runColabShell).
-	if (stat.size <= 512 * 1024) {
-		const b64 = fs.readFileSync(options.localPath).toString("base64");
-		const pyOneLiner = `python3 -c ${JSON.stringify(
-			`import base64, os; p=${JSON.stringify(remotePath)}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); open(p,'wb').write(base64.b64decode(${JSON.stringify(b64)})); print(os.path.getsize(p))`,
-		)}`;
+	// Small files (<= 256 KB): single-shot base64 write via runColabShell.
+	if (stat.size <= COLAB_INLINE_UPLOAD_BYTES) {
+		const raw = fs.readFileSync(options.localPath);
+		const b64 = raw.toString("base64");
+		const expectedSha = crypto.createHash("sha256").update(raw).digest("hex");
+		const pySource = [
+			"import base64, hashlib, os",
+			`p = ${JSON.stringify(remotePath)}`,
+			'os.makedirs(os.path.dirname(p) or ".", exist_ok=True)',
+			`data = base64.b64decode(${JSON.stringify(b64)})`,
+			'open(p, "wb").write(data)',
+			'print(f"{len(data)} {hashlib.sha256(data).hexdigest()}")',
+		].join("\n");
+		const pyB64 = Buffer.from(pySource, "utf8").toString("base64");
 		const res = await runColabShell({
 			profileDir: options.profileDir,
-			command: pyOneLiner,
+			command: `python3 -c "$(printf %s ${shellSingleQuote(pyB64)} | base64 -d)"`,
 			...(options.url ? { url: options.url } : {}),
 			waitMs: 55_000,
 		});
-		if (res.exitCode !== 0) {
-			throw new Error(`Colab upload failed (exit=${res.exitCode}): ${res.stderr || res.stdout}`);
+		if (res.exitCode !== 0 || !res.stdout.includes(expectedSha)) {
+			throw new Error(`Colab upload verification failed (exit=${res.exitCode}): ${res.stderr || res.stdout}`);
 		}
 		return { remotePath, bytes: stat.size, method: "base64" };
 	}
 
-	// Larger files: use Colab's Files sidebar native upload via Puppeteer file chooser.
+	// Medium files (256 KB .. 4 MB): chunked base64 append with SHA-256 verification.
+	if (stat.size <= COLAB_CHUNKED_UPLOAD_MAX_BYTES) {
+		const raw = fs.readFileSync(options.localPath);
+		const expectedSha = crypto.createHash("sha256").update(raw).digest("hex");
+		const chunks = splitBufferIntoBase64Chunks(raw, COLAB_INLINE_UPLOAD_BYTES);
+		for (let i = 0; i < chunks.length; i++) {
+			const mode = i === 0 ? "wb" : "ab";
+			const pySource = [
+				"import base64, os",
+				`p = ${JSON.stringify(remotePath)}`,
+				'os.makedirs(os.path.dirname(p) or ".", exist_ok=True)',
+				`open(p, ${JSON.stringify(mode)}).write(base64.b64decode(${JSON.stringify(chunks[i]!)}))`,
+			].join("\n");
+			const pyB64 = Buffer.from(pySource, "utf8").toString("base64");
+			const chunkRes = await runColabShell({
+				profileDir: options.profileDir,
+				command: `python3 -c "$(printf %s ${shellSingleQuote(pyB64)} | base64 -d)"`,
+				...(options.url ? { url: options.url } : {}),
+				waitMs: 55_000,
+			});
+			if (chunkRes.exitCode !== 0) {
+				throw new Error(
+					`Colab chunked upload failed on chunk ${i + 1}/${chunks.length} (exit=${chunkRes.exitCode}): ${chunkRes.stderr || chunkRes.stdout}`,
+				);
+			}
+		}
+		const verifyPy = Buffer.from(
+			`import hashlib, os; d=open(${JSON.stringify(remotePath)},"rb").read(); print(f"{len(d)} {hashlib.sha256(d).hexdigest()}")`,
+			"utf8",
+		).toString("base64");
+		const verifyRes = await runColabShell({
+			profileDir: options.profileDir,
+			command: `python3 -c "$(printf %s ${shellSingleQuote(verifyPy)} | base64 -d)"`,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: 30_000,
+		});
+		if (verifyRes.exitCode !== 0 || !verifyRes.stdout.includes(expectedSha)) {
+			throw new Error(`Colab chunked upload SHA mismatch: expected ${expectedSha}, got ${verifyRes.stdout}`);
+		}
+		return { remotePath, bytes: stat.size, method: "chunked_base64" };
+	}
+
+	// Larger files (> 4 MB): use Colab's Files sidebar native upload via Puppeteer file chooser.
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
 			await ensureColabNotebookPage(page, options.url);
@@ -1262,27 +1675,40 @@ export async function downloadColabFile(options: {
 	url?: string;
 	timeoutMs?: number;
 }): Promise<{ remotePath: string; localPath: string; bytes: number }> {
+	const metaPy = [
+		"import base64, hashlib, json, os",
+		`p = ${JSON.stringify(options.remotePath)}`,
+		'raw = open(p, "rb").read()',
+		'sz = len(raw)',
+		'sha = hashlib.sha256(raw).hexdigest()',
+		`inline = base64.b64encode(raw).decode("ascii") if sz <= ${COLAB_INLINE_DOWNLOAD_BYTES} else None`,
+		'print(json.dumps({"size": sz, "sha256": sha, "inline": inline}))',
+	].join("\n");
+	const metaB64 = Buffer.from(metaPy, "utf8").toString("base64");
 	const sizeCheck = await runColabShell({
 		profileDir: options.profileDir,
-		command: `python3 -c ${JSON.stringify(
-			`import base64, os, sys; p=${JSON.stringify(options.remotePath)}; sz=os.path.getsize(p); print(sz); sys.stdout.write(base64.b64encode(open(p,'rb').read()).decode('ascii')) if sz <= 4096 else None`,
-		)}`,
+		command: `python3 -c "$(printf %s ${shellSingleQuote(metaB64)} | base64 -d)"`,
 		...(options.url ? { url: options.url } : {}),
 		waitMs: 35_000,
 	});
 	if (sizeCheck.exitCode !== 0) {
 		throw new Error(`Remote file unavailable on Colab (${options.remotePath}): ${sizeCheck.stderr || sizeCheck.stdout}`);
 	}
-	const nl = sizeCheck.stdout.indexOf("\n");
-	const sizeNum = Number(nl === -1 ? sizeCheck.stdout.trim() : sizeCheck.stdout.slice(0, nl).trim());
-	if (Number.isFinite(sizeNum) && sizeNum >= 0 && sizeNum <= 4096 && nl !== -1) {
-		const b64 = sizeCheck.stdout.slice(nl + 1).trim();
-		const buf = Buffer.from(b64, "base64");
+
+	const meta = JSON.parse(sizeCheck.stdout.trim()) as { size: number; sha256: string; inline: string | null };
+	if (typeof meta.inline === "string") {
+		const buf = Buffer.from(meta.inline, "base64");
+		const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+		if (actualSha !== meta.sha256) {
+			throw new Error(`Download SHA-256 mismatch for ${options.remotePath}`);
+		}
 		fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
 		fs.writeFileSync(options.localPath, buf);
 		return { remotePath: options.remotePath, localPath: options.localPath, bytes: buf.length };
 	}
 
+	// For > 4 KB files, try fast native CDP download first (~2s) and verify SHA-256;
+	// fall back to deterministic 4000-byte chunked base64 (<= 128 KB) if CDP download fails.
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-colab-dl-"));
 	try {
 		await withColabPage(options.profileDir, async page => {
@@ -1296,14 +1722,52 @@ export async function downloadColabFile(options: {
 			...(options.url ? { url: options.url } : {}),
 			waitMs: 30_000,
 		});
-		const downloaded = await waitForDownloadedFile(tmpDir, options.timeoutMs ?? 45_000);
-		fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
-		fs.copyFileSync(downloaded, options.localPath);
-		const bytes = fs.statSync(options.localPath).size;
-		return { remotePath: options.remotePath, localPath: options.localPath, bytes };
+		const downloaded = await waitForDownloadedFile(tmpDir, Math.min(options.timeoutMs ?? 20_000, 25_000));
+		const buf = fs.readFileSync(downloaded);
+		const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+		if (actualSha === meta.sha256) {
+			fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
+			fs.copyFileSync(downloaded, options.localPath);
+			return { remotePath: options.remotePath, localPath: options.localPath, bytes: buf.length };
+		}
+	} catch (cdpErr) {
+		if (meta.size > COLAB_CHUNKED_DOWNLOAD_MAX_BYTES) {
+			throw cdpErr;
+		}
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+
+	// Deterministic chunked base64 slices under cell output truncation cap for files <= 128 KB.
+	const parts: Buffer[] = [];
+	for (let offset = 0; offset < meta.size; offset += COLAB_CHUNKED_DOWNLOAD_SLICE_BYTES) {
+		const slicePy = Buffer.from(
+			`import base64\nwith open(${JSON.stringify(options.remotePath)},"rb") as f:\n    f.seek(${offset})\n    print(base64.b64encode(f.read(${COLAB_CHUNKED_DOWNLOAD_SLICE_BYTES})).decode("ascii"))`,
+			"utf8",
+		).toString("base64");
+		const sliceRes = await runColabShell({
+			profileDir: options.profileDir,
+			command: `python3 -c "$(printf %s ${shellSingleQuote(slicePy)} | base64 -d)"`,
+			...(options.url ? { url: options.url } : {}),
+			waitMs: 35_000,
+		});
+		if (sliceRes.exitCode !== 0) {
+			throw new Error(
+				`Chunked download failed at offset ${offset} (${options.remotePath}): ${sliceRes.stderr || sliceRes.stdout}`,
+			);
+		}
+		parts.push(Buffer.from(sliceRes.stdout.trim(), "base64"));
+	}
+	const combined = Buffer.concat(parts);
+	const actualSha = crypto.createHash("sha256").update(combined).digest("hex");
+	if (actualSha !== meta.sha256) {
+		throw new Error(
+			`Chunked download checksum mismatch for ${options.remotePath}: expected ${meta.sha256}, got ${actualSha}`,
+		);
+	}
+	fs.mkdirSync(path.dirname(options.localPath), { recursive: true });
+	fs.writeFileSync(options.localPath, combined);
+	return { remotePath: options.remotePath, localPath: options.localPath, bytes: combined.length };
 }
 
 export async function uploadColabNotebook(options: {
@@ -1791,17 +2255,171 @@ export function buildBackgroundJobScript(options: {
 	return { script, pidPath, logPath, exitPath, metaPath };
 }
 
+export interface ParsedColabDriveMount {
+	mounted: boolean;
+	mountPoint?: string;
+	totalGb?: number;
+	freeGb?: number;
+	workspacePath?: string;
+}
+
+export function parseColabDriveMountOutput(output: string): ParsedColabDriveMount {
+	const line = output
+		.split(/\r?\n/)
+		.find(l => l.includes("AERY_DRIVE_MOUNTED:"));
+	if (!line) {
+		return { mounted: false };
+	}
+	const mountMatch = /\bmount=(\S+)/.exec(line);
+	const totalMatch = /\btotal_gb=([\d.]+)/.exec(line);
+	const freeMatch = /\bfree_gb=([\d.]+)/.exec(line);
+	const wsMatch = /\bworkspace=(\S+)/.exec(line);
+	return {
+		mounted: true,
+		...(mountMatch ? { mountPoint: mountMatch[1] } : {}),
+		...(totalMatch ? { totalGb: Number(totalMatch[1]) } : {}),
+		...(freeMatch ? { freeGb: Number(freeMatch[1]) } : {}),
+		...(wsMatch ? { workspacePath: wsMatch[1] } : {}),
+	};
+}
+
+async function handleColabDriveConsentIfPresent(
+	page: Page,
+	expectedEmail: string | undefined,
+	lastActionByUrl: Map<string, number>,
+): Promise<string | undefined> {
+	// 1) In-page Colab dialog: "Connect to Google Drive"
+	const connectBtn = await findCenterMatching(
+		page,
+		"button, md-filled-button, md-text-button, mwc-button",
+		"^connect to google drive$",
+	);
+	if (connectBtn) {
+		await page.mouse.click(connectBtn.x, connectBtn.y);
+		await new Promise(r => setTimeout(r, 900));
+		return "clicked_connect_to_drive";
+	}
+
+	// 2) Newly opened Google OAuth popup page (accounts.google.com)
+	const pages = await page.browser().pages().catch(() => [page]);
+	for (const candidate of pages) {
+		if (candidate === page || candidate.isClosed()) continue;
+		const url = candidate.url();
+		if (!/accounts\.google\.com/i.test(url)) continue;
+
+		const urlKey = url.split("?")[0]!;
+		const lastAt = lastActionByUrl.get(urlKey) ?? 0;
+		if (Date.now() - lastAt < 1_800) continue;
+
+		// Bail safely if Google presents a CAPTCHA / 2FA challenge
+		const challenge = await candidate
+			.evaluate(() => {
+				const txt = String((document as any).body?.innerText ?? "");
+				return /2-step verification|verify it'?s you|enter the code|captcha|check your phone/i.test(txt);
+			})
+			.catch(() => false);
+		if (challenge) {
+			return "challenge_required";
+		}
+
+		// Tick scope checkboxes (e.g. "Select all" on Drive consent) before inspecting Continue/Allow
+		const tickedCheckbox = await candidate
+			.evaluate(() => {
+				const doc = document as any;
+				let clicked = 0;
+				const inputs = Array.from(doc.querySelectorAll('input[type="checkbox"], [role="checkbox"]') as Iterable<any>);
+				for (const cb of inputs) {
+					const isChecked =
+						cb.checked === true ||
+						cb.getAttribute?.("aria-checked") === "true" ||
+						cb.getAttribute?.("aria-checked") === "mixed";
+					if (!isChecked) {
+						const r = cb.getBoundingClientRect?.();
+						if (r && r.width > 0 && r.height > 0) {
+							cb.click?.();
+							clicked++;
+						}
+					}
+				}
+				return clicked;
+			})
+			.catch(() => 0);
+		if (tickedCheckbox > 0) {
+			await new Promise(r => setTimeout(r, 450));
+		}
+
+		// Click Continue / Allow if present (wait briefly if form just ticked checkboxes)
+		const consentClicked = await candidate
+			.evaluate(() => {
+				const doc = document as any;
+				const btns = Array.from(doc.querySelectorAll("button, [role='button'], input[type='submit']") as Iterable<any>);
+				for (const btn of btns) {
+					const txt = String(btn.innerText ?? btn.value ?? btn.textContent ?? "").trim();
+					const disabled = Boolean(btn.disabled || btn.getAttribute?.("aria-disabled") === "true");
+					if (!disabled && /^(continue|allow)$/i.test(txt) && btn.getBoundingClientRect().width > 0) {
+						btn.click?.();
+						return txt.toLowerCase();
+					}
+				}
+				return "";
+			})
+			.catch(() => "");
+		if (consentClicked) {
+			lastActionByUrl.set(urlKey, Date.now());
+			await new Promise(r => setTimeout(r, 900));
+			return `clicked_${consentClicked}`;
+		}
+
+		// Account chooser item only when Continue/Allow isn't on the screen
+		const acctClicked = await candidate
+			.evaluate((email?: string) => {
+				const doc = document as any;
+				const items = Array.from(doc.querySelectorAll('[data-identifier], [data-email]') as Iterable<any>);
+				for (const item of items) {
+					const attrEmail = String(item.getAttribute?.("data-identifier") ?? item.getAttribute?.("data-email") ?? "").toLowerCase();
+					if ((!email && attrEmail.includes("@")) || (email && attrEmail.includes(email.toLowerCase()))) {
+						const r = item.getBoundingClientRect?.();
+						if (r && r.width > 0 && r.height > 0) {
+							item.click?.();
+							return true;
+						}
+					}
+				}
+				return false;
+			}, expectedEmail)
+			.catch(() => false);
+		if (acctClicked) {
+			lastActionByUrl.set(urlKey, Date.now());
+			await new Promise(r => setTimeout(r, 900));
+			return "selected_account";
+		}
+	}
+	return undefined;
+}
+
 export async function mountColabDrive(options: {
 	profileDir: string;
 	mountPoint?: string;
 	workspaceName?: string;
 	url?: string;
 	waitMs?: number;
-}): Promise<{ url: string; mountPoint: string; mounted: boolean; workspacePath?: string; output: string }> {
+}): Promise<{
+	url: string;
+	mountPoint: string;
+	mounted: boolean;
+	totalGb?: number;
+	freeGb?: number;
+	workspacePath?: string;
+	consentAction?: string;
+	output: string;
+}> {
 	const mountPoint = options.mountPoint?.trim() || COLAB_DEFAULT_DRIVE_MOUNT;
 	const workspacePath = options.workspaceName?.trim()
 		? `${mountPoint.replace(/\/+$/, "")}/MyDrive/aery-workspaces/${sanitizeColabWorkspaceName(options.workspaceName)}`
 		: undefined;
+	const expectedEmail = getColabAuthStatus(options.profileDir).email;
+	let lastConsentAction: string | undefined;
+	const lastActionByUrl = new Map<string, number>();
 	const code = buildMountDrivePython({ mountPoint, workspacePath });
 	const res = await addAndRunColabCell({
 		profileDir: options.profileDir,
@@ -1810,10 +2428,27 @@ export async function mountColabDrive(options: {
 		...(options.url ? { url: options.url } : {}),
 		waitMs: options.waitMs ?? 90_000,
 		expectedMarker: "AERY_DRIVE_MOUNTED:",
+		onPoll: async page => {
+			const action = await handleColabDriveConsentIfPresent(page, expectedEmail, lastActionByUrl);
+			if (action) lastConsentAction = action;
+		},
 	});
-	const output = res.outputs.map(o => o.text).filter(Boolean).join("\n");
-	const mounted = output.includes("AERY_DRIVE_MOUNTED:");
-	return { url: res.url, mountPoint, mounted, workspacePath, output };
+	const matchedOutput = res.outputs.find(o => o.text.includes("AERY_DRIVE_MOUNTED:"))?.text;
+	const latestCleanOutput = [...res.outputs]
+		.reverse()
+		.find(o => o.text && !o.text.includes("__AERY_SH_"))?.text;
+	const output = matchedOutput ?? latestCleanOutput ?? "";
+	const parsed = parseColabDriveMountOutput(output);
+	return {
+		url: res.url,
+		mountPoint: parsed.mountPoint ?? mountPoint,
+		mounted: parsed.mounted,
+		...(parsed.totalGb !== undefined ? { totalGb: parsed.totalGb } : {}),
+		...(parsed.freeGb !== undefined ? { freeGb: parsed.freeGb } : {}),
+		...(parsed.workspacePath || workspacePath ? { workspacePath: parsed.workspacePath ?? workspacePath } : {}),
+		...(lastConsentAction ? { consentAction: lastConsentAction } : {}),
+		output,
+	};
 }
 
 export async function syncPushToColab(options: {

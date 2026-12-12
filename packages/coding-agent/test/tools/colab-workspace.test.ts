@@ -5,8 +5,11 @@ import * as path from "node:path";
 import {
 	buildBackgroundJobScript,
 	buildMountDrivePython,
+	parseColabDriveMountOutput,
+	parseDevToolsActivePort,
 	sanitizeColabJobId,
 	sanitizeColabWorkspaceName,
+	splitBufferIntoBase64Chunks,
 	validateTarArchiveEntries,
 } from "../../src/connectors/colab-browser";
 import { ColabTool } from "../../src/tools/colab";
@@ -54,6 +57,33 @@ describe("Colab Pro + 5TB Drive Remote Workspace helpers", () => {
 		expect(built.exitPath).toBe("/tmp/aery-jobs/sar_epoch5.exit");
 		expect(built.script).toContain("nohup bash -c");
 		expect(built.script).toContain("'/content/drive/MyDrive/aery-workspaces/sar'");
+	});
+
+	it("parses Drive mount telemetry and splits binary buffers into exact base64 chunks", () => {
+		const parsedOk = parseColabDriveMountOutput(
+			"Mounted at /content/drive\nAERY_DRIVE_MOUNTED: mount=/content/drive total_gb=5120.0 free_gb=4891.5 workspace=/content/drive/MyDrive/aery-workspaces/geoai\n",
+		);
+		expect(parsedOk).toEqual({
+			mounted: true,
+			mountPoint: "/content/drive",
+			totalGb: 5120,
+			freeGb: 4891.5,
+			workspacePath: "/content/drive/MyDrive/aery-workspaces/geoai",
+		});
+
+		expect(parseColabDriveMountOutput("__AERY_SH_abc_START__no mount__AERY_SH_abc_END__")).toEqual({ mounted: false });
+
+		const raw = Buffer.alloc(9500, 0xab);
+		const chunks = splitBufferIntoBase64Chunks(raw, 4000);
+		expect(chunks).toHaveLength(3);
+		const rebuilt = Buffer.concat(chunks.map(c => Buffer.from(c, "base64")));
+		expect(rebuilt.equals(raw)).toBe(true);
+
+		expect(parseDevToolsActivePort("41234\n/devtools/browser/abc-123\n")).toBe(
+			"ws://127.0.0.1:41234/devtools/browser/abc-123",
+		);
+		expect(parseDevToolsActivePort("bad\n/devtools/browser/x")).toBeNull();
+		expect(parseDevToolsActivePort("41234\nno-leading-slash")).toBeNull();
 	});
 });
 
