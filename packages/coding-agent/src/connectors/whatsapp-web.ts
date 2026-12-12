@@ -758,8 +758,18 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 	const headerTitle = await page
 		.evaluate(() => {
 			const doc = document as any;
-			const el = doc.querySelector("#main header span[title]") ?? doc.querySelector('#main header span[dir="auto"]');
-			return ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
+			const ignoreRe =
+				/^(click here for contact info|tap here for contact info|business account|online|typing\.{0,3}|recording audio\.{0,3}|last seen\b.*|ic-[a-z-]+)$/i;
+			const spans = Array.from(
+				doc.querySelectorAll('#main header span[dir="auto"], #main header span[title]') as Iterable<any>,
+			);
+			for (const el of spans) {
+				const raw = ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
+				if (raw && !ignoreRe.test(raw)) {
+					return raw;
+				}
+			}
+			return "";
 		})
 		.catch(() => "");
 	if (headerTitle) {
@@ -949,6 +959,53 @@ async function scrapeMainChatMessages(
 		});
 }
 
+async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Promise<void> {
+	const startedAt = Date.now();
+	const deadline = startedAt + timeoutMs;
+	let clickedOlder = false;
+
+	while (Date.now() < deadline) {
+		const state = await page
+			.evaluate((allowClick: boolean) => {
+				const doc = document as any;
+				const main = doc.querySelector("#main");
+				if (!main) return { count: 0, syncing: false, clicked: false };
+				const msgCount =
+					main.querySelectorAll("div.message-in, div.message-out, [data-pre-plain-text]").length || 0;
+				const mainText = String(main.innerText ?? "");
+				const syncing = /syncing older messages|loading|older messages/i.test(mainText);
+				let clicked = false;
+				if (allowClick && msgCount === 0) {
+					const btn = Array.from(main.querySelectorAll("button, a, [role='button'], div") as Iterable<any>).find(
+						(el: any) => {
+							const txt = String(el.textContent ?? "").trim();
+							const r = el.getBoundingClientRect?.();
+							return (
+								r &&
+								r.width > 0 &&
+								r.height > 0 &&
+								/^(get older messages from your phone|load older messages|click to see progress\.?|syncing older messages.*)$/i.test(
+									txt,
+								)
+							);
+						},
+					);
+					if (btn && typeof btn.click === "function") {
+						btn.click();
+						clicked = true;
+					}
+				}
+				return { count: msgCount, syncing, clicked };
+			}, !clickedOlder)
+			.catch(() => ({ count: 0, syncing: false, clicked: false }));
+
+		if (state.count > 0) return;
+		if (state.clicked) clickedOlder = true;
+		if (!state.syncing && Date.now() - startedAt >= 4_000) return;
+		await new Promise(r => setTimeout(r, 1_200));
+	}
+}
+
 /**
  * Open `web.whatsapp.com` in headless Chromium, search and open ONLY the
  * requested chat/group/`@username`, scrape its visible previous message history
@@ -967,6 +1024,7 @@ export async function readWhatsAppWebMessages(options: {
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
 	return withWhatsAppWebPage(options.profileDir, async page => {
 		const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+		await waitForMainChatMessagesSync(page, 25_000);
 		await scrollMainChatUpForHistory(page, maxCount);
 		const messages = await scrapeMainChatMessages(page, matchedName, maxCount);
 
