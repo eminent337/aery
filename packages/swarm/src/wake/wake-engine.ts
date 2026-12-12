@@ -33,33 +33,64 @@ export class WakeEngine {
 		});
 	}
 
-	public notifyMessage(msg: BoardMessage): void {
+	public hasWaiter(memberName: string): boolean {
+		return (this.waiters.get(memberName)?.length ?? 0) > 0;
+	}
+
+	public wakeMember(memberName: string, messages: BoardMessage[] = []): void {
+		const waitersList = this.waiters.get(memberName);
+		if (!waitersList || waitersList.length === 0) return;
+		for (const waiter of waitersList) {
+			if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
+			waiter.resolve(messages);
+		}
+		this.waiters.delete(memberName);
+	}
+
+	public notifyMessage(
+		msg: BoardMessage,
+		resolveChannelSubscribers?: (channel: string) => string[],
+	): void {
 		this.emitter.emit("message", msg);
 
 		const mentions = msg.mentions ?? [];
+		const channelMentions = msg.channelMentions ?? [];
 		const isBroadcast = mentions.includes("all") || mentions.includes("swarm");
 
 		if (isBroadcast) {
-			for (const waitersList of this.waiters.values()) {
+			for (const [memberName, waitersList] of Array.from(this.waiters.entries())) {
+				if (memberName === msg.from) continue;
 				for (const waiter of waitersList) {
 					if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
 					waiter.resolve([msg]);
 				}
+				this.waiters.delete(memberName);
 			}
-			this.waiters.clear();
 			return;
 		}
 
-		for (const target of mentions) {
-			const waitersList = this.waiters.get(target);
-			if (waitersList && waitersList.length > 0) {
-				for (const waiter of waitersList) {
-					if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
-					waiter.resolve([msg]);
+		const targets = new Set<string>(mentions);
+		if (resolveChannelSubscribers) {
+			for (const ch of channelMentions) {
+				for (const sub of resolveChannelSubscribers(ch)) {
+					if (sub !== msg.from) targets.add(sub);
 				}
-				this.waiters.delete(target);
 			}
 		}
+
+		for (const target of targets) {
+			this.wakeMember(target, [msg]);
+		}
+	}
+
+	public cancelAll(): void {
+		for (const waitersList of this.waiters.values()) {
+			for (const waiter of waitersList) {
+				if (waiter.timeoutId) clearTimeout(waiter.timeoutId);
+				waiter.resolve([]);
+			}
+		}
+		this.waiters.clear();
 	}
 
 	private removeWaiter(memberName: string, target: Waiter): void {

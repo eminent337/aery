@@ -91,6 +91,7 @@ import { HandoffTool } from "./handoff";
 import { InspectImageTool } from "./inspect-image";
 import { CallMcpTool, ListMcpResourcesTool, ReadMcpResourceTool } from "./mcp-lazy";
 import { RenderWidgetTool } from "./render-widget";
+import { PostMessageTool, ReadBoardTool, SwarmTool, SwarmWaitTool } from "./swarm-tools";
 import { InvokeSubagentTool } from "./invoke-subagent";
 import { IrcTool } from "./irc";
 import { JobTool } from "./job";
@@ -257,6 +258,7 @@ export * from "./plan-mode";
 export * from "./read";
 export * from "./read-file";
 export * from "./render-mermaid";
+export * from "./swarm-tools";
 export * from "./report-tool-issue";
 export * from "./resolve";
 export * from "./review";
@@ -853,6 +855,10 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	call_mcp_tool: s => new CallMcpTool(s),
 	list_resources: s => new ListMcpResourcesTool(s),
 	read_resource: s => new ReadMcpResourceTool(s),
+	swarm: s => new SwarmTool(s),
+	post_message: s => new PostMessageTool(s),
+	read_board: s => new ReadBoardTool(s),
+	swarm_wait: s => new SwarmWaitTool(s),
 	ai_browser: s => new BrowserModeTool(s),
 	ai_ssh: s => new SSHManageTool(s),
 	ai_connect: s => new ConnectTool(s),

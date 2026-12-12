@@ -2410,18 +2410,44 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "swarm",
 		description: "Inspect or toggle the live 3-pane native Swarm Board (Alt+S)",
-		handler: async (args: any, ctx: any) => {
+		handler: async () => {
+			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
+			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
+			if (!snap) {
+				return {
+					handled: true,
+					output:
+						"Swarm Board ready (no active swarm yet). Use swarm(action='add', ...) / post_message / read_board / swarm_wait or press Alt+S to toggle the interactive board overlay.",
+				};
+			}
+			const membersSummary = snap.members
+				.map(m => `- ${m.name} [${m.state}] model=${m.model ?? "inherit"} ws=${m.workspace}`)
+				.join("\n");
 			return {
 				handled: true,
-				output: "Swarm Board active. Press Alt+S to toggle the interactive board overlay.",
+				output: [
+					`Native Swarm "${snap.title ?? snap.swarmId}" (seq #${snap.latestSeq}, channels: ${snap.channels.join(", ")})`,
+					membersSummary,
+					"Press Alt+S for interactive board overlay or open WebHub /api/swarm/board.",
+				].join("\n"),
 			};
 		},
 		handle: async (_command, runtime) => {
-			await runtime.output("Swarm Board active. Press Alt+S to toggle the interactive board overlay.");
+			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
+			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
+			const msg = snap
+				? `Swarm "${snap.title ?? snap.swarmId}": ${snap.members.length} member(s), seq #${snap.latestSeq}, channels: ${snap.channels.join(", ")}. Press Alt+S for interactive board overlay.`
+				: "Swarm Board active. Use swarm/post_message/read_board/swarm_wait or press Alt+S to toggle the interactive board overlay.";
+			await runtime.output(msg);
 			return commandConsumed();
 		},
 		handleTui: async (_command, runtime) => {
-			runtime.ctx.showStatus("Swarm Board active. Press Alt+S to toggle the interactive board overlay.");
+			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
+			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
+			const msg = snap
+				? `Swarm "${snap.title ?? snap.swarmId}": ${snap.members.length} members | seq #${snap.latestSeq} (Alt+S)`
+				: "Swarm Board active. Press Alt+S to toggle the interactive board overlay.";
+			runtime.ctx.showStatus(msg);
 			runtime.ctx.editor.setText("");
 		},
 	} as SlashCommandSpec,

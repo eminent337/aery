@@ -12,6 +12,7 @@ import { getAgentDir } from "@aryee337/aery-utils";
 import type { Server, ServerWebSocket } from "bun";
 import { AgentRegistry } from "../registry/agent-registry";
 import { SidecarManager } from "../sidecars/sidecar-manager";
+import { NativeSwarmRuntime } from "../swarm/native-swarm-runtime";
 import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
 import { buildSwarmView } from "./swarm-narrator";
@@ -164,7 +165,24 @@ export class WebHubServer {
 
 				if (url.pathname === "/api/swarm") {
 					const view = buildSwarmView(AgentRegistry.global().list());
-					return Response.json(view);
+					const nativeSwarm = NativeSwarmRuntime.getActive()?.getSnapshot() ?? null;
+					return Response.json({ ...view, nativeSwarm });
+				}
+
+				if (url.pathname === "/api/swarm/board") {
+					const runtime = NativeSwarmRuntime.getActive();
+					if (!runtime) {
+						return Response.json({ active: false, snapshot: null });
+					}
+					const sinceRaw = url.searchParams.get("since");
+					const channel = url.searchParams.get("channel") ?? undefined;
+					const since = sinceRaw !== null ? Number(sinceRaw) : undefined;
+					const snapshot = runtime.getSnapshot();
+					const board = runtime.readBoard("coordinator", {
+						since: since !== undefined && Number.isFinite(since) ? since : undefined,
+						channel,
+					});
+					return Response.json({ active: true, snapshot, ...board });
 				}
 
 				if (url.pathname === "/api/sidecars") {

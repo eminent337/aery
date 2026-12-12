@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkspaceMode } from "../types";
@@ -38,9 +38,13 @@ export class WorktreeManager {
 		const targetDir = join(this.worktreeBaseDir, memberName);
 		const branchName = `swarm/${this.swarmId}/${memberName}`;
 
+		if (existsSync(targetDir)) {
+			rmSync(targetDir, { recursive: true, force: true });
+		}
+
 		if (mode === "share") {
 			try {
-				execSync(`git worktree add -B "${branchName}" "${targetDir}" HEAD`, {
+				execFileSync("git", ["worktree", "add", "-B", branchName, targetDir, "HEAD"], {
 					cwd: this.rootRepoDir,
 					stdio: "ignore",
 				});
@@ -49,7 +53,7 @@ export class WorktreeManager {
 			}
 		} else if (mode === "branch") {
 			try {
-				execSync(`git clone --shared . "${targetDir}"`, {
+				execFileSync("git", ["clone", "--shared", ".", targetDir], {
 					cwd: this.rootRepoDir,
 					stdio: "ignore",
 				});
@@ -67,13 +71,36 @@ export class WorktreeManager {
 		return info;
 	}
 
+	public getWorktree(memberName: string): WorktreeInfo | undefined {
+		return this.activeWorktrees.get(memberName);
+	}
+
+	public getWorktreeDiff(memberName: string): { status: string; diff: string } | null {
+		const info = this.activeWorktrees.get(memberName);
+		if (!info || !existsSync(info.workspacePath)) return null;
+		try {
+			const status = execFileSync("git", ["status", "--short"], {
+				cwd: info.workspacePath,
+				encoding: "utf-8",
+			}).trim();
+			const diff = execFileSync("git", ["diff"], {
+				cwd: info.workspacePath,
+				encoding: "utf-8",
+				maxBuffer: 256 * 1024,
+			});
+			return { status, diff };
+		} catch {
+			return null;
+		}
+	}
+
 	public removeWorktree(memberName: string): void {
 		const info = this.activeWorktrees.get(memberName);
 		if (!info) return;
 
 		if (info.mode === "share") {
 			try {
-				execSync(`git worktree remove --force "${info.workspacePath}"`, {
+				execFileSync("git", ["worktree", "remove", "--force", info.workspacePath], {
 					cwd: this.rootRepoDir,
 					stdio: "ignore",
 				});
