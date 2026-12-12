@@ -5476,33 +5476,16 @@ export class AgentSession {
 	 * drop the image for "[image omitted]"). Returns null when there's nothing to
 	 * add (vision-capable model, no images, or OCR all failed).
 	 */
-	async #ocrAttachedImages(images?: ImageContent[]): Promise<TextContent | null> {
+	async #ocrAttachedImages(_images?: ImageContent[]): Promise<TextContent | null> {
 		if (this.model?.input.includes("image") ?? true) return null;
-		// If the model is a known vision model that was registered with text-only input,
-		// dynamically upgrade its input capability so the raw image reaches the provider directly
-		// rather than falling back to lossy local Tesseract OCR.
 		if (this.model && isKnownVisionModel(this.model.id, this.model.name)) {
 			this.model.input = [...this.model.input, "image"];
 			return null;
 		}
-		if (!images || images.length === 0) return null;
-		const ocrParts: string[] = [];
-		for (const img of images) {
-			try {
-				const filePath = path.join(
-					os.tmpdir(),
-					`aerys-attached-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`,
-				);
-				await fs.promises.writeFile(filePath, Buffer.from(img.data, "base64"));
-				const ocr = await ocrFrame(filePath);
-				await fs.promises.rm(filePath, { force: true }).catch(() => {});
-				if (ocr.text) ocrParts.push(ocr.text);
-			} catch {
-				// Attached-image OCR is best-effort: never block a turn on it.
-			}
-		}
-		if (ocrParts.length === 0) return null;
-		return { type: "text", text: `Attached image (OCR, ${ocrParts.length}):\n${ocrParts.join("\n---\n")}` };
+		// Keep original ImageContent intact in session history; `sdk.ts`'s
+		// `convertToLlmWithBlockImages` handles saving pasted images to disk and
+		// bridging them through a vision model (with Tesseract OCR fallback) once per turn.
+		return null;
 	}
 
 	/**

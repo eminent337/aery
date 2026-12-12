@@ -492,7 +492,13 @@ describe("model thinking runtime helpers", () => {
 		expect(isKnownVisionModel("claude-3-7-sonnet")).toBe(true);
 		expect(isKnownVisionModel("gpt-4o-mini")).toBe(true);
 		expect(isKnownVisionModel("gemini-2.0-flash")).toBe(true);
+		expect(isKnownVisionModel("gemini-3-pro")).toBe(true);
+		expect(isKnownVisionModel("gemini-4-hydrogen-medium")).toBe(true);
+		expect(isKnownVisionModel("gpt-5")).toBe(true);
+		expect(isKnownVisionModel("nvidia/nemotron-3.5-super-vl:free")).toBe(true);
+		expect(isKnownVisionModel("llama-4-maverick")).toBe(true);
 		expect(isKnownVisionModel("qwen-vl-max")).toBe(true);
+		expect(isKnownVisionModel("meta/muse-ember-1.1:free")).toBe(false);
 		expect(isKnownVisionModel("deepseek-chat")).toBe(false);
 		expect(isKnownVisionModel("text-embedding-3-large")).toBe(false);
 

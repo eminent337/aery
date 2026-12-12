@@ -176,13 +176,13 @@ import { ToolContextStore } from "./tools/context";
 import { getImageGenTools } from "./tools/image-gen";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { queueResolveHandler } from "./tools/resolve";
-import { ocrFrame } from "./tools/screen-ocr";
 import { ToolError } from "./tools/tool-errors";
 import { ttsTool } from "./tools/tts";
 import { getVideoGenTools } from "./tools/video-gen";
 import { copyToClipboard } from "./utils/clipboard";
 import { EventBus } from "./utils/event-bus";
 import { buildNamedToolChoice } from "./utils/tool-choice";
+import { createVisionConvertToLlm } from "./utils/vision-bridge";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 type AsyncResultEntry = {
@@ -2279,66 +2279,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		//   - visionLESS model: every image block is OCR'd to a TEXT block so the
 		//     model can READ what was captured (the old attached-image path did
 		//     this per-image; doing it here covers tool results + eye glances too).
-		const modelSupportsImages = (model?.input ?? []).includes("image");
-
-		const ocrImageCache = new Map<string, string>();
-		const ocrImageToText = async (image: { data: string; mimeType?: string }): Promise<string | null> => {
-			if (!image.data) return null;
-			const cacheKey = image.data.length > 256 ? `${image.data.length}:${image.data.slice(0, 128)}` : image.data;
-			const cached = ocrImageCache.get(cacheKey);
-			if (cached !== undefined) return cached;
-			try {
-				const buf = Buffer.from(image.data, "base64");
-				const ocr = await ocrFrame(buf);
-				const text = ocr.text || "Unreadable image.";
-				ocrImageCache.set(cacheKey, text);
-				return text;
-			} catch {
-				return null;
-			}
-		};
-
-		const convertToLlmWithBlockImages = async (messages: AgentMessage[]): Promise<Message[]> => {
-			const converted = await convertToLlm(messages);
-			const blockImages = settings.get("images.blockImages");
-			if (modelSupportsImages && !blockImages) {
-				return converted;
-			}
-			return Promise.all(
-				converted.map(async msg => {
-					if (msg.role !== "user" && msg.role !== "toolResult") return msg;
-					const content = msg.content;
-					if (!Array.isArray(content)) return msg;
-					const hasImages = content.some(c => c.type === "image");
-					if (!hasImages) return msg;
-
-					// Resolve every image block to its replacement text (OCR/placeholder).
-					// Promise.all keeps OCR time parallel across the turn's images.
-					const resolved = await Promise.all(
-						content.map(async c => {
-							if (c.type !== "image") return [c];
-							let replacement: string;
-							if (blockImages) {
-								replacement = "Image reading is disabled.";
-							} else {
-								// visionless model: OCR the image so it can READ what
-								// was captured (attached photo, tool screenshot, eye
-								// glance). hidden:true keeps it out of the transcript.
-								replacement = (await ocrImageToText(c)) ?? "Unreadable image.";
-							}
-							return [{ type: "text" as const, text: replacement, hidden: true }];
-						}),
-					);
-					const filteredContent = resolved.flat().filter((c, i, arr) => {
-						// Dedupe consecutive "Image reading is disabled." texts
-						if (!(c.type === "text" && c.text === "Image reading is disabled." && i > 0)) return true;
-						const prev = arr[i - 1];
-						return !(prev.type === "text" && prev.text === "Image reading is disabled.");
-					});
-					return { ...msg, content: filteredContent };
-				}),
-			);
-		};
+		const convertToLlmWithBlockImages = createVisionConvertToLlm({
+			convertToLlm,
+			getActiveModel: () => agent?.state.model ?? model,
+			getBlockImages: () => settings.get("images.blockImages"),
+			getVisionRoleValue: () => settings.getModelRole("vision"),
+			getAllowedModels: () => allowedModels,
+			settings,
+			modelRegistry,
+			providerSessionId,
+			agentDir: getAgentDir(),
+		});
 
 		// Final convertToLlm: chain image-vision handling with secret obfuscation
 		const convertToLlmFinal = async (messages: AgentMessage[]): Promise<Message[]> => {

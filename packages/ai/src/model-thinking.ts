@@ -411,9 +411,9 @@ export function isKnownVisionModel(modelId: string, modelName?: string): boolean
 	const s = `${modelId} ${modelName ?? ""}`.toLowerCase();
 	if (/(embedding|embed|rerank|whisper|tts|moderation)/i.test(s)) return false;
 	if (/(claude[-_]3|claude[-_]4|sonnet|opus|haiku)/i.test(s)) return true;
-	if (/(gpt[-_]4o|gpt[-_]4\.5|gpt[-_]4[-_]turbo|chatgpt[-_]4o|o1|o3|o4)/i.test(s)) return true;
-	if (/(gemini[-_]1\.5|gemini[-_]2|gemini[-_]exp|gemini[-_]flash|gemini[-_]pro)/i.test(s)) return true;
-	if (/(qwen.*[-_]vl|pixtral|llava|internvl|florence|cogvlm|minicpm[-_]v)/i.test(s)) return true;
+	if (/(gpt[-_]4o|gpt[-_]4\.5|gpt[-_]4[-_]turbo|gpt[-_]5|chatgpt[-_]4o|\bo1\b|\bo3\b|\bo4\b)/i.test(s)) return true;
+	if (/(gemini[-_]?[1-9]|gemini[-_]exp|gemini[-_]flash|gemini[-_]pro)/i.test(s)) return true;
+	if (/(?:^|[-_/])vl(?:$|[-_/:0-9])|(qwen.*[-_]vl|pixtral|llava|internvl|florence|cogvlm|minicpm[-_]v|glm[-_]4v|llama[-_]4|kimi[-_]k2\.5|grok[-_][2-9]|nova[-_](?:pro|lite))/i.test(s)) return true;
 	if (/(vision|visual|image)/i.test(s)) return true;
 	return false;
 }
