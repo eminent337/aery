@@ -563,7 +563,7 @@ async function jupyterOutputsToColabOutputs(rawOutputs: unknown[], cellIndex: nu
 		}
 	}
 
-	const combinedText = textParts.join("").trimEnd().slice(0, 6000);
+	const combinedText = textParts.join("").trimEnd().slice(0, 16_000);
 	if (!combinedText && imagePaths.length === 0) return [];
 	return [{ cellIndex, text: combinedText, imagePaths }];
 }
@@ -594,13 +594,14 @@ async function approveColabMcpConsentDialog(
 	timeoutMs: number,
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	let clicked = false;
+	let lastClickAt = 0;
 
 	while (!bridge.isConnected && Date.now() < deadline) {
 		await dismissColabDialogsIfPresent(page);
-		if (!clicked) {
+		if (Date.now() - lastClickAt >= 2_500) {
+			const shouldDomFallback = lastClickAt > 0;
 			const btnPos = await page
-				.evaluate(() => {
+				.evaluate((allowDomClick: boolean) => {
 					const findConnectButton = (root: any, depth = 0): { x: number; y: number } | null => {
 						if (!root?.querySelectorAll || depth > 8) return null;
 						for (const el of Array.from(
@@ -610,6 +611,7 @@ async function approveColabMcpConsentDialog(
 							if (/^connect$/i.test(txt)) {
 								const r = el.getBoundingClientRect?.();
 								if (r && r.width > 0 && r.height > 0) {
+									if (allowDomClick && typeof el.click === "function") el.click();
 									return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 								}
 							}
@@ -648,12 +650,13 @@ async function approveColabMcpConsentDialog(
 					};
 
 					return walkDialogs(document);
-				})
+				}, shouldDomFallback)
 				.catch(() => null);
 
 			if (btnPos) {
-				clicked = true;
+				await new Promise(r => setTimeout(r, 150));
 				await page.mouse.click(btnPos.x, btnPos.y).catch(() => {});
+				lastClickAt = Date.now();
 			}
 		}
 
@@ -1269,7 +1272,7 @@ export async function addAndRunColabCell(options: {
 				}
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
-				if (/Colab runtime blocked|Colab accelerator quota limit/i.test(msg)) {
+				if (/Colab runtime blocked|Colab accelerator quota limit|MCP 'run_code_cell'.*timed out/i.test(msg)) {
 					throw err;
 				}
 				// Transparent fallback to DOM automation if MCP cell execution hits a transient UI/socket glitch
