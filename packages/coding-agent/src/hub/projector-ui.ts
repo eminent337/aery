@@ -8,6 +8,7 @@ export function renderProjectorHtml(): string {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Aery Browsercast Projector</title>
+<link rel="icon" href="data:," />
 <style>
   :root {
     --bg: #0f172a;
@@ -468,6 +469,7 @@ export function renderProjectorHtml(): string {
       pageSelect.innerHTML = '<option value="">No active browser pages</option>';
       screen.style.display = 'none';
       emptyScreen.style.display = 'block';
+      emptyScreen.innerHTML = 'Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.';
       urlBar.textContent = 'about:blank';
       return;
     }

@@ -67,7 +67,7 @@ export class WebHubServer {
 	}
 
 	public getOpenWindowCount(): number {
-		return new Set([...this.hubViewers, ...this.projectorViewers.keys()]).size;
+		return this.hubViewers.size > 0 ? this.hubViewers.size : this.projectorViewers.size;
 	}
 
 	public listProjectorSessions(): BrowsercastSessionInfo[] {
