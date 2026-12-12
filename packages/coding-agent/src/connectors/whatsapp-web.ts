@@ -800,46 +800,54 @@ async function withWhatsAppWebPage<T>(profileDir: string, fn: (page: Page) => Pr
 	});
 }
 
-async function scrollMainChatUpForHistory(page: Page, targetCount: number): Promise<void> {
-	if (targetCount <= 15) return;
-	for (let step = 0; step < 6; step++) {
-		const state = await page
-			.evaluate(() => {
-				const doc = document as any;
-				const main = doc.querySelector("#main");
-				if (!main) return { done: true };
-				const rows = main.querySelectorAll('div.message-in, div.message-out, [role="row"]').length;
-				const scrollers = Array.from(main.querySelectorAll("div")).filter(
-					(d: any) => d.scrollHeight > d.clientHeight + 40 && d.clientHeight > 150,
-				) as any[];
-				scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
-				const scroller = scrollers[0];
-				if (!scroller || scroller.scrollTop <= 0) {
-					return { rows, moved: false };
-				}
-				const prev = scroller.scrollTop;
-				scroller.scrollTop = Math.max(0, prev - Math.max(600, Math.round(scroller.clientHeight * 0.9)));
-				return { rows, moved: scroller.scrollTop < prev };
-			})
-			.catch(() => ({ done: true, rows: 0, moved: false }));
-		if ("done" in state && state.done) break;
-		if ((state.rows ?? 0) >= targetCount || !state.moved) break;
-		await new Promise(r => setTimeout(r, 650));
-	}
+async function scrollMainChatUpOneStep(page: Page): Promise<boolean> {
+	return page
+		.evaluate(() => {
+			const doc = document as any;
+			const main = doc.querySelector("#main");
+			if (!main) return false;
+			const scrollers = Array.from(main.querySelectorAll("div")).filter(
+				(d: any) => d.scrollHeight > d.clientHeight + 40 && d.clientHeight > 150,
+			) as any[];
+			scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+			const scroller = scrollers[0];
+			if (!scroller || scroller.scrollTop <= 0) {
+				return false;
+			}
+			const prev = scroller.scrollTop;
+			scroller.scrollTop = Math.max(0, prev - Math.max(500, Math.round(scroller.clientHeight * 0.85)));
+			return scroller.scrollTop < prev;
+		})
+		.catch(() => false);
 }
 
-async function scrapeMainChatMessages(
-	page: Page,
-	matchedName: string,
-	maxCount: number,
-): Promise<WhatsAppCachedMessage[]> {
-	const rawMessages = await page.evaluate(async (limit: number) => {
+interface RawScrapedWhatsAppMessage {
+	dedupKey: string;
+	idx: number;
+	fromMe: boolean;
+	dayLabel: string;
+	prePlain: string;
+	quoteText?: string;
+	text: string;
+	mediaTag?: string;
+	imageDataUrls: string[];
+}
+
+async function scrapeVisibleMainChatMessages(page: Page): Promise<RawScrapedWhatsAppMessage[]> {
+	return page.evaluate(async () => {
 		const doc = document as any;
 		const main = doc.querySelector("#main");
 		if (!main) return [];
-		const legacyNodes = Array.from(main.querySelectorAll("div.message-in, div.message-out")) as any[];
-		const nodes = legacyNodes.length > 0 ? legacyNodes : (Array.from(main.querySelectorAll('[role="row"]')) as any[]);
-		const skipRe = /^(today|yesterday|syncing older messages\.?|messages and calls are end-to-end encrypted)/i;
+
+		const rowCandidates = Array.from(main.querySelectorAll('[role="row"]') as Iterable<any>);
+		const nodes =
+			rowCandidates.length > 0
+				? rowCandidates
+				: (Array.from(main.querySelectorAll("div.message-in, div.message-out")) as any[]);
+
+		const bannerSkipRe = /^(syncing older messages\.?|messages and calls are end-to-end encrypted.*)$/i;
+		const dayDividerRe =
+			/^(today|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|[a-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[a-z]+\s+\d{4})$/i;
 
 		const blobToDataUrl = async (src: string): Promise<string | null> => {
 			try {
@@ -859,60 +867,94 @@ async function scrapeMainChatMessages(
 		};
 
 		const extracted: Array<{
+			dedupKey: string;
 			idx: number;
 			fromMe: boolean;
+			dayLabel: string;
 			prePlain: string;
 			quoteText?: string;
 			text: string;
 			mediaTag?: string;
-			imageDataUrl?: string | null;
+			imageDataUrls: string[];
 		}> = [];
-		const startIdx = Math.max(0, nodes.length - limit);
-		for (let idx = startIdx; idx < nodes.length; idx++) {
-			const node = nodes[idx]!;
-			const fromMe =
-				node.classList.contains("message-out") ||
-				Boolean(node.querySelector('[data-icon="msg-dblcheck"], [data-icon="msg-check"]'));
-			const metaEl = node.querySelector("[data-pre-plain-text]");
-			const prePlain = metaEl?.getAttribute("data-pre-plain-text") ?? "";
-			const rawInner = (node.innerText ?? "").trim();
-			if (!rawInner || skipRe.test(rawInner)) continue;
 
-			const quotedEl = node.querySelector('[aria-label*="Quoted message" i], [data-testid="quoted-message"]');
+		let currentDay = "";
+
+		for (let idx = 0; idx < nodes.length; idx++) {
+			const row = nodes[idx]!;
+			const msgNode = row.querySelector?.("div.message-in, div.message-out") ?? row;
+			const rawInner = String(msgNode.innerText ?? "").trim();
+
+			const hasMessageSemantics = Boolean(
+				msgNode.classList?.contains("message-in") ||
+					msgNode.classList?.contains("message-out") ||
+					msgNode.querySelector?.(
+						'[data-pre-plain-text], span.selectable-text, img, video, audio, [aria-label*="Open picture" i], [data-icon*="document" i]',
+					),
+			);
+
+			if (!hasMessageSemantics) {
+				if (rawInner && dayDividerRe.test(rawInner)) {
+					currentDay = rawInner;
+				}
+				continue;
+			}
+
+			if (bannerSkipRe.test(rawInner)) continue;
+
+			const fromMe =
+				msgNode.classList?.contains("message-out") ||
+				Boolean(msgNode.querySelector?.('[data-icon="msg-dblcheck"], [data-icon="msg-check"]'));
+			const metaEl = msgNode.querySelector?.("[data-pre-plain-text]");
+			const prePlain = metaEl?.getAttribute?.("data-pre-plain-text") ?? "";
+			const dataId =
+				row.getAttribute?.("data-id") ??
+				row.closest?.("[data-id]")?.getAttribute?.("data-id") ??
+				row.querySelector?.("[data-id]")?.getAttribute?.("data-id") ??
+				"";
+
+			const quotedEl = msgNode.querySelector?.('[aria-label*="Quoted message" i], [data-testid="quoted-message"]');
 			const quotedRaw = quotedEl ? String(quotedEl.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 140) : "";
 
-			const textNodes = Array.from(node.querySelectorAll("span.selectable-text")) as any[];
+			const textNodes = Array.from(msgNode.querySelectorAll?.("span.selectable-text") ?? []) as any[];
 			const selectable = textNodes
 				.map(n => n.innerText?.trim() ?? n.textContent?.trim() ?? "")
 				.filter(Boolean)
 				.join("\n");
 
-			// Detect media attachments (images, voice notes, videos, documents, stickers)
-			const hasOpenPic = Boolean(node.querySelector('[aria-label*="Open picture" i]'));
-			const imgs = (Array.from(node.querySelectorAll("img")) as any[]).filter(
-				im => (im.naturalWidth || im.width) >= 80 && (im.naturalHeight || im.height) >= 80,
+			// Detect media attachments (including multi-image albums and captionless photos) BEFORE text skip
+			const hasOpenPic = Boolean(msgNode.querySelector?.('[aria-label*="Open picture" i]'));
+			const largeImgs = (Array.from(msgNode.querySelectorAll?.("img") ?? []) as any[]).filter(
+				im =>
+					(im.naturalWidth || im.width) >= 80 &&
+					(im.naturalHeight || im.height) >= 80 &&
+					(im.src?.startsWith("blob:") || im.src?.startsWith("data:image/")),
 			);
-			const blobImg = imgs.find(im => im.src?.startsWith("blob:")) ?? imgs.find(im => im.src?.startsWith("data:image/"));
+			const uniqueImgSrcs = Array.from(new Set(largeImgs.map(im => String(im.src)))).slice(0, 6);
+			const imageDataUrls: string[] = [];
+			for (const src of uniqueImgSrcs) {
+				const dataUrl = await blobToDataUrl(src);
+				if (dataUrl) imageDataUrls.push(dataUrl);
+			}
+
 			const hasVoice = Boolean(
-				node.querySelector('[aria-label*="Voice message" i], [data-icon="audio-play"], audio'),
+				msgNode.querySelector?.('[aria-label*="Voice message" i], [data-icon="audio-play"], audio'),
 			);
-			const hasVideo = Boolean(node.querySelector('[aria-label*="Play video" i], [data-icon="media-play"], video'));
-			const hasDoc = Boolean(node.querySelector('[data-icon*="document" i]'));
-			const hasSticker = Boolean(node.querySelector('[aria-label*="Sticker" i]'));
+			const hasVideo = Boolean(
+				msgNode.querySelector?.('[aria-label*="Play video" i], [data-icon="media-play"], video'),
+			);
+			const hasDoc = Boolean(msgNode.querySelector?.('[data-icon*="document" i]'));
+			const hasSticker = Boolean(msgNode.querySelector?.('[aria-label*="Sticker" i]'));
 
 			let mediaTag: string | undefined;
-			let imageDataUrl: string | null = null;
-			if (hasOpenPic || blobImg) {
+			if (hasOpenPic || imageDataUrls.length > 0) {
 				mediaTag = "[Image]";
-				if (blobImg?.src) {
-					imageDataUrl = await blobToDataUrl(blobImg.src);
-				}
 			} else if (hasVoice) {
 				mediaTag = "[Voice message]";
 			} else if (hasVideo) {
 				mediaTag = "[Video]";
 			} else if (hasDoc) {
-				const docTitleEl = node.querySelector('a[title], span[title*="."]');
+				const docTitleEl = msgNode.querySelector?.('a[title], span[title*="."]');
 				const docTitle = docTitleEl?.getAttribute?.("title")?.trim();
 				mediaTag = docTitle ? `[Document: ${docTitle}]` : "[Document]";
 			} else if (hasSticker) {
@@ -921,48 +963,169 @@ async function scrapeMainChatMessages(
 
 			const text = (selectable || rawInner).replace(/\n{3,}/g, "\n").trim();
 			if (!text && !mediaTag && !quotedRaw) continue;
-			extracted.push({ idx, fromMe, prePlain, ...(quotedRaw ? { quoteText: quotedRaw } : {}), text, mediaTag, imageDataUrl });
+			const dedupKey =
+				dataId || `${currentDay}|${prePlain}|${text.slice(0, 120)}|imgs:${imageDataUrls.length}|${mediaTag ?? ""}`;
+			extracted.push({
+				dedupKey,
+				idx,
+				fromMe,
+				dayLabel: currentDay,
+				prePlain,
+				...(quotedRaw ? { quoteText: quotedRaw } : {}),
+				text,
+				mediaTag,
+				imageDataUrls,
+			});
 		}
-		return extracted.slice(-limit);
-	}, maxCount);
+		return extracted;
+	});
+}
 
-	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
-	return rawMessages
-		.filter(m => m.text.trim().length > 0 || Boolean(m.mediaTag) || Boolean(m.quoteText))
-		.map(m => {
-			const parsed = parseWhatsAppWebPrePlainText(m.prePlain);
-			let mediaPrefix = m.mediaTag ?? "";
-			if (m.imageDataUrl) {
-				try {
-					const match = m.imageDataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
-					if (match) {
-						fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
-						const ext = match[1] === "jpeg" ? "jpg" : match[1]!.replace(/[^a-z0-9]/gi, "") || "jpg";
-						const filePath = path.join(mediaDir, `wa-${Date.now()}-${m.idx}.${ext}`);
-						fs.writeFileSync(filePath, Buffer.from(match[2]!, "base64"), { mode: 0o600 });
-						mediaPrefix = `[Image saved to ${filePath} - use read tool to view/OCR it]`;
-					}
-				} catch {
-					// Keep fallback [Image] tag
+function materializeScrapedMessages(
+	rawMessages: RawScrapedWhatsAppMessage[],
+	matchedName: string,
+	mediaDir: string,
+): WhatsAppCachedMessage[] {
+	return rawMessages.map(m => {
+		const parsed = parseWhatsAppWebPrePlainText(m.prePlain);
+		const savedPaths: string[] = [];
+		for (let imgIdx = 0; imgIdx < m.imageDataUrls.length; imgIdx++) {
+			const dataUrl = m.imageDataUrls[imgIdx]!;
+			try {
+				const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
+				if (match) {
+					fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+					const ext = match[1] === "jpeg" ? "jpg" : match[1]!.replace(/[^a-z0-9]/gi, "") || "jpg";
+					const filePath = path.join(mediaDir, `wa-${Date.now()}-${m.idx}-${imgIdx}.${ext}`);
+					fs.writeFileSync(filePath, Buffer.from(match[2]!, "base64"), { mode: 0o600 });
+					savedPaths.push(filePath);
 				}
+			} catch {
+				// Keep fallback [Image] tag
 			}
-			const quotePrefix = m.quoteText ? `[Replying to: "${m.quoteText}"]` : "";
-			const combinedBody = [quotePrefix, mediaPrefix, m.text].filter(Boolean).join(" ").trim();
-			return {
-				id: `wa-web-${Date.now()}-${m.idx}`,
-				jid: matchedName,
-				sender: m.fromMe ? "You" : parsed.sender || matchedName,
-				fromMe: m.fromMe,
-				text: parsed.timeLabel ? `[${parsed.timeLabel}] ${combinedBody}` : combinedBody,
-				timestamp: Date.now(),
-			};
+		}
+
+		const mediaPrefix =
+			savedPaths.length > 0
+				? savedPaths.map(p => `[Image saved to ${p} - use read tool to view/OCR it]`).join(" ")
+				: (m.mediaTag ?? "");
+		const quotePrefix = m.quoteText ? `[Replying to: "${m.quoteText}"]` : "";
+		const combinedBody = [quotePrefix, mediaPrefix, m.text].filter(Boolean).join(" ").trim();
+		const timeOrDay = parsed.timeLabel || m.dayLabel;
+		return {
+			id: `wa-web-${Date.now()}-${m.idx}`,
+			jid: matchedName,
+			sender: m.fromMe ? "You" : parsed.sender || matchedName,
+			fromMe: m.fromMe,
+			text: timeOrDay ? `[${timeOrDay}] ${combinedBody}` : combinedBody,
+			timestamp: Date.now(),
+		};
+	});
+}
+
+async function waitForVisibleImagesToHydrate(page: Page, timeoutMs = 4_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let clickedAny = false;
+
+	while (Date.now() < deadline) {
+		const status = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const main = doc.querySelector("#main");
+				if (!main) return { pendingCount: 0, triggeredDownload: false };
+
+				const rows = Array.from(main.querySelectorAll('[role="row"]') as Iterable<any>);
+				let pendingCount = 0;
+				let triggeredDownload = false;
+
+				for (const row of rows) {
+					const hasMediaOtherThanPhoto = Boolean(
+						row.querySelector?.(
+							'[aria-label*="Voice message" i], [data-icon="audio-play"], audio, [aria-label*="Play video" i], [data-icon="media-play"], video, [data-icon*="document" i]',
+						),
+					);
+					if (hasMediaOtherThanPhoto) continue;
+
+					const hasLargeBlobImg = (Array.from(row.querySelectorAll?.('img[src^="blob:"]') ?? []) as any[]).some(
+						im => (im.naturalWidth || im.width) >= 80 && (im.naturalHeight || im.height) >= 80,
+					);
+					if (hasLargeBlobImg) continue;
+
+					const dlTarget =
+						row.querySelector?.('[data-icon*="download" i], [aria-label*="Download" i]') ??
+						Array.from(row.querySelectorAll?.('button, [role="button"], span, div') ?? []).find((el: any) => {
+							const txt = String(el.textContent ?? "").trim();
+							const r = el.getBoundingClientRect?.();
+							return r && r.width > 0 && r.height > 0 && /^\d+(?:\.\d+)?\s*(?:kB|MB)$/i.test(txt);
+						});
+
+					if (dlTarget && !row.getAttribute?.("data-aery-dl-clicked")) {
+						row.setAttribute?.("data-aery-dl-clicked", "1");
+						const clickable = dlTarget.closest?.('button, [role="button"]') ?? dlTarget;
+						if (typeof clickable.click === "function") {
+							clickable.click();
+							triggeredDownload = true;
+							pendingCount += 1;
+							continue;
+						}
+					}
+
+					if (
+						row.querySelector?.('[aria-label*="Open picture" i]') ||
+						row.getAttribute?.("data-aery-dl-clicked") === "1"
+					) {
+						pendingCount += 1;
+					}
+				}
+
+				return { pendingCount, triggeredDownload };
+			})
+			.catch(() => ({ pendingCount: 0, triggeredDownload: false }));
+
+		if (status.triggeredDownload) clickedAny = true;
+		if (status.pendingCount === 0 && !clickedAny) return;
+		if (status.pendingCount === 0 && clickedAny) return;
+		await new Promise(r => setTimeout(r, 400));
+	}
+}
+
+async function readMainChatHistoryIncremental(
+	page: Page,
+	matchedName: string,
+	maxCount: number,
+): Promise<WhatsAppCachedMessage[]> {
+	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
+	const seenKeys = new Set<string>();
+	let collected: WhatsAppCachedMessage[] = [];
+	const maxScrollSteps = maxCount <= 15 ? 1 : 8;
+
+	for (let step = 0; step <= maxScrollSteps; step++) {
+		await waitForVisibleImagesToHydrate(page, 4_000);
+		const rawBatch = await scrapeVisibleMainChatMessages(page);
+		const unseen = rawBatch.filter(item => {
+			if (seenKeys.has(item.dedupKey)) return false;
+			seenKeys.add(item.dedupKey);
+			return true;
 		});
+		if (unseen.length > 0) {
+			const converted = materializeScrapedMessages(unseen, matchedName, mediaDir);
+			collected = step === 0 ? converted : [...converted, ...collected];
+		}
+		if (collected.length >= maxCount || step === maxScrollSteps) break;
+		const moved = await scrollMainChatUpOneStep(page);
+		if (!moved) break;
+		await new Promise(r => setTimeout(r, 650));
+	}
+
+	return collected.slice(-maxCount);
 }
 
 async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Promise<void> {
 	const startedAt = Date.now();
 	const deadline = startedAt + timeoutMs;
 	let clickedOlder = false;
+	let prevCount = -1;
+	let stableReads = 0;
 
 	while (Date.now() < deadline) {
 		const state = await page
@@ -975,7 +1138,7 @@ async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Prom
 				const mainText = String(main.innerText ?? "");
 				const syncing = /syncing older messages|loading|older messages/i.test(mainText);
 				let clicked = false;
-				if (allowClick && msgCount === 0) {
+				if (allowClick && msgCount <= 2) {
 					const btn = Array.from(main.querySelectorAll("button, a, [role='button'], div") as Iterable<any>).find(
 						(el: any) => {
 							const txt = String(el.textContent ?? "").trim();
@@ -999,10 +1162,21 @@ async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Prom
 			}, !clickedOlder)
 			.catch(() => ({ count: 0, syncing: false, clicked: false }));
 
-		if (state.count > 0) return;
 		if (state.clicked) clickedOlder = true;
-		if (!state.syncing && Date.now() - startedAt >= 4_000) return;
-		await new Promise(r => setTimeout(r, 1_200));
+		if (state.count > 0) {
+			stableReads = state.count === prevCount ? stableReads + 1 : 0;
+			prevCount = state.count;
+			if (
+				(state.count >= 8 && stableReads >= 1) ||
+				(!state.syncing && stableReads >= 1) ||
+				stableReads >= 3
+			) {
+				return;
+			}
+		} else if (!state.syncing && Date.now() - startedAt >= 4_000) {
+			return;
+		}
+		await new Promise(r => setTimeout(r, 900));
 	}
 }
 
@@ -1025,8 +1199,7 @@ export async function readWhatsAppWebMessages(options: {
 	return withWhatsAppWebPage(options.profileDir, async page => {
 		const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
 		await waitForMainChatMessagesSync(page, 25_000);
-		await scrollMainChatUpForHistory(page, maxCount);
-		const messages = await scrapeMainChatMessages(page, matchedName, maxCount);
+		const messages = await readMainChatHistoryIncremental(page, matchedName, maxCount);
 
 		const syncingOlderMessages =
 			messages.length === 0 &&
@@ -1068,8 +1241,8 @@ export async function searchWhatsAppWebMessages(options: {
 		if (options.chat?.trim()) {
 			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
 			const scanLimit = Math.min(Math.max(maxCount * 4, 80), 150);
-			await scrollMainChatUpForHistory(page, scanLimit);
-			const all = await scrapeMainChatMessages(page, chatName, scanLimit);
+			await waitForMainChatMessagesSync(page, 25_000);
+			const all = await readMainChatHistoryIncremental(page, chatName, scanLimit);
 			const matches = all
 				.filter(m => m.text.toLowerCase().includes(lowerNeedle) || m.sender.toLowerCase().includes(lowerNeedle))
 				.slice(-maxCount)
