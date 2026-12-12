@@ -321,7 +321,7 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 		doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]'),
 	) as any[];
 	const skipRe =
-		/^(chats|messages|contacts|groups|unread|favorites|archived|locked chats|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?)$|\bis also in this group$/i;
+		/^(chats|messages|contacts|groups|unread|favorites|archived|locked chats|pinned|muted|\d+\s+unread\s+messages?|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?)$|\bis also in this group$/i;
 	const rowsWithRect = rowEls
 		.map(el => ({ el, rect: el.getBoundingClientRect() }))
 		.filter(item => item.rect.width > 0 && item.rect.height >= 24)
@@ -345,11 +345,14 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 		const spanInfos: Array<{ text: string; hasTitleAttr: boolean; top: number; left: number }> = [];
 		const seenTexts = new Set<string>();
 		for (const sp of rawSpans) {
+			if (sp.closest?.('[aria-label*="unread" i], [aria-label*="pinned" i], [aria-label*="muted" i]')) {
+				continue;
+			}
 			const hasTitleAttr = Boolean(sp.getAttribute?.("title"));
 			const isLeaf = !sp.querySelector?.("span");
 			if (!hasTitleAttr && !isLeaf) continue;
 			const r = sp.getBoundingClientRect();
-			if (r.width <= 0 || r.height <= 0) continue;
+			if (r.width <= 4 || r.height <= 4) continue;
 			const text = ((hasTitleAttr ? sp.getAttribute("title") : null) ?? sp.textContent ?? "")
 				.replace(/\s+/g, " ")
 				.trim();
@@ -427,18 +430,32 @@ async function typeIntoWhatsAppWebSearchBox(page: Page, queryText: string): Prom
 }
 
 async function waitAndLoadWhatsAppWebReady(page: Page): Promise<void> {
-	const deadline = Date.now() + 35_000;
+	const startedAt = Date.now();
+	const baseDeadline = startedAt + 35_000;
+	const maxDeadline = startedAt + 80_000;
 	let ready = false;
-	while (Date.now() < deadline) {
+	while (Date.now() < maxDeadline) {
 		if (await isWhatsAppWebChatListReady(page)) {
 			ready = true;
 			break;
 		}
-		const hasQr = await page
-			.evaluate(() => Boolean((document as any).querySelector('canvas[aria-label*="Scan"]')))
-			.catch(() => false);
-		if (hasQr) {
+		const state = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const hasQr =
+					Boolean(doc.querySelector('canvas[aria-label*="Scan"]')) ||
+					Boolean(doc.querySelector("[data-ref] canvas"));
+				const isLoading =
+					Boolean(doc.querySelector('progress, [role="progressbar"]')) ||
+					/loading your chats/i.test(String(doc.body?.innerText ?? ""));
+				return { hasQr, isLoading };
+			})
+			.catch(() => ({ hasQr: false, isLoading: false }));
+		if (state.hasQr) {
 			throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
+		}
+		if (Date.now() >= baseDeadline && !state.isLoading) {
+			break;
 		}
 		await new Promise(r => setTimeout(r, 600));
 	}
