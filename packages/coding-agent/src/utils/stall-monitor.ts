@@ -23,7 +23,7 @@ export interface EventLoopStallSnapshot {
 const NS_PER_MS = 1_000_000;
 
 function roundMs(ns: number): number {
-	if (!Number.isFinite(ns) || ns <= 0) return 0;
+	if (!Number.isFinite(ns) || ns <= 0 || ns > 1e14) return 0;
 	return Math.round((ns / NS_PER_MS) * 100) / 100;
 }
 

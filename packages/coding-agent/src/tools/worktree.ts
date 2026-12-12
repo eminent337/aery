@@ -35,7 +35,7 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 		_toolCallId: string,
 		params: z.infer<typeof enterWorktreeSchema>,
 	): Promise<AgentToolResult<EnterWorktreeDetails>> {
-		const cwd = process.cwd();
+		const cwd = this.session.cwd || process.cwd();
 		let repo: git.GitRepository | null = null;
 		try {
 			repo = await git.resolveRepository(cwd);
@@ -82,11 +82,14 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 			);
 		}
 
-		// Switch current process cwd and update session if available
+		// Switch current process cwd and update session if writable
 		process.chdir(targetPath);
-		if ((this.session as unknown as { cwd?: string }).cwd !== undefined) {
-			(this.session as unknown as { cwd: string }).cwd = targetPath;
-		}
+		try {
+			const desc = Object.getOwnPropertyDescriptor(this.session, "cwd");
+			if (desc && (desc.writable || desc.set)) {
+				(this.session as unknown as { cwd: string }).cwd = targetPath;
+			}
+		} catch {}
 
 		const message = `Successfully entered isolated git worktree.\nIsolated working directory: ${targetPath}\nParent repository: ${repo.repoRoot}\nAll edits and commands will execute in isolation from the main workspace.`;
 
@@ -144,7 +147,7 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 		_toolCallId: string,
 		params: z.infer<typeof exitWorktreeSchema>,
 	): Promise<AgentToolResult<ExitWorktreeDetails>> {
-		const currentPath = process.cwd();
+		const currentPath = this.session.cwd || process.cwd();
 		let repo: git.GitRepository | null = null;
 		try {
 			repo = await git.resolveRepository(currentPath);
@@ -185,9 +188,12 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 
 		// Change directory back to parent
 		process.chdir(parentRepo);
-		if ((this.session as unknown as { cwd?: string }).cwd !== undefined) {
-			(this.session as unknown as { cwd: string }).cwd = parentRepo;
-		}
+		try {
+			const desc = Object.getOwnPropertyDescriptor(this.session, "cwd");
+			if (desc && (desc.writable || desc.set)) {
+				(this.session as unknown as { cwd: string }).cwd = parentRepo;
+			}
+		} catch {}
 
 		let cleanedUp = false;
 		if (params.cleanup) {
