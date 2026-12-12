@@ -88,6 +88,7 @@ describe("ColabTool remote workspace action dispatch & validation", () => {
 			mountDrive: async opts => ({
 				url: "https://colab.research.google.com/drive/abc",
 				mountPoint: opts.mountPoint ?? "/content/drive",
+				mounted: true,
 				workspacePath: `/content/drive/MyDrive/aery-workspaces/${opts.workspaceName}`,
 				output: "AERY_DRIVE_MOUNTED: total_gb=5120.0 free_gb=4980.0",
 			}),

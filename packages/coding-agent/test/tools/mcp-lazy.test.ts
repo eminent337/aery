@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import type { MCPManager } from "../../src/mcp/manager";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { MCPManager } from "../../src/mcp/manager";
 import { CallMcpTool, ListMcpResourcesTool, ReadMcpResourceTool } from "../../src/tools/mcp-lazy";
 
 function createFakeManager() {
@@ -138,5 +141,120 @@ describe("Lazy MCP tools (call_mcp_tool, list_resources, read_resource)", () => 
 		});
 		const readText = readRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
 		expect(readText).toContain("Ship Option 2");
+	});
+
+	it("connects to a live spawned stdio MCP server and runs list, describe, call, list_resources, and read_resource end-to-end", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-live-mcp-"));
+		const serverScript = path.join(tmpDir, "echo-mcp-server.ts");
+		fs.writeFileSync(
+			serverScript,
+			`import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", line => {
+	const trimmed = line.trim();
+	if (!trimmed) return;
+	const msg = JSON.parse(trimmed);
+	if (msg.id === undefined || msg.id === null) return;
+	let result: unknown = {};
+	switch (msg.method) {
+		case "initialize":
+			result = {
+				protocolVersion: "2024-11-05",
+				capabilities: { tools: {}, resources: {} },
+				serverInfo: { name: "live-echo-mcp", version: "1.0.0" },
+			};
+			break;
+		case "tools/list":
+			result = {
+				tools: [
+					{
+						name: "add_numbers",
+						description: "Add two numbers on the live stdio server",
+						inputSchema: {
+							type: "object",
+							properties: { a: { type: "number" }, b: { type: "number" } },
+							required: ["a", "b"],
+						},
+					},
+				],
+			};
+			break;
+		case "tools/call": {
+			const args = msg.params?.arguments ?? {};
+			if (msg.params?.name === "add_numbers") {
+				result = {
+					content: [{ type: "text", text: "sum=" + String(Number(args.a) + Number(args.b)) }],
+				};
+			}
+			break;
+		}
+		case "resources/list":
+			result = {
+				resources: [{ uri: "memo://status", name: "Server Status" }],
+			};
+			break;
+		case "resources/templates/list":
+			result = { resourceTemplates: [] };
+			break;
+		case "resources/read":
+			result = {
+				contents: [{ uri: msg.params?.uri, text: "LIVE_MCP_RESOURCE_OK" }],
+			};
+			break;
+	}
+	process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
+});
+`,
+		);
+
+		const manager = new MCPManager(tmpDir, null);
+		try {
+			const loadRes = await manager.connectServers(
+				{
+					echo_live: {
+						type: "stdio",
+						command: process.execPath,
+						args: ["run", serverScript],
+						cwd: tmpDir,
+					},
+				},
+				{},
+			);
+			expect(loadRes.errors.size).toBe(0);
+			expect(loadRes.connectedServers).toContain("echo_live");
+
+			const callTool = new CallMcpTool(undefined, { getMcpManager: () => manager });
+			const listRes = await callTool.execute("live1", { action: "list", server_name: "echo_live" });
+			expect(listRes.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("add_numbers");
+
+			const descRes = await callTool.execute("live2", {
+				action: "describe",
+				server_name: "echo_live",
+				tool_name: "add_numbers",
+			});
+			expect(descRes.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain('"a"');
+
+			const execRes = await callTool.execute("live3", {
+				action: "call",
+				server_name: "echo_live",
+				tool_name: "add_numbers",
+				arguments: { a: 17, b: 25 },
+			});
+			expect(execRes.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("sum=42");
+
+			const resListTool = new ListMcpResourcesTool(undefined, { getMcpManager: () => manager });
+			const resList = await resListTool.execute("live4", { server_name: "echo_live" });
+			expect(resList.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("memo://status");
+
+			const resReadTool = new ReadMcpResourceTool(undefined, { getMcpManager: () => manager });
+			const resRead = await resReadTool.execute("live5", {
+				server_name: "echo_live",
+				uri: "memo://status",
+			});
+			expect(resRead.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("LIVE_MCP_RESOURCE_OK");
+		} finally {
+			await manager.disconnectAll().catch(() => {});
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

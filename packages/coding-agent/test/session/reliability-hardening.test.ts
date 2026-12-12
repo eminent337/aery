@@ -2,9 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBundledModel } from "@aryee337/aery-ai";
+import { createMockModel } from "@aryee337/aery-ai/providers/mock";
+import { Agent } from "@aryee337/aery-core";
 import { Snowflake } from "@aryee337/aery-utils";
-import { isNonRetryableQuotaOrAccountError } from "../../src/session/agent-session";
-import { loadEntriesFromFile, quarantineCorruptSessionFile } from "../../src/session/session-manager";
+import { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
+import { AgentSession, type AgentSessionEvent, isNonRetryableQuotaOrAccountError } from "../../src/session/agent-session";
+import { AuthStorage } from "../../src/session/auth-storage";
+import { loadEntriesFromFile, quarantineCorruptSessionFile, SessionManager } from "../../src/session/session-manager";
 import { MemorySessionStorage } from "../../src/session/session-storage";
 
 describe("Session auto-quarantine and retry fast-fail", () => {
@@ -77,4 +83,88 @@ describe("Session auto-quarantine and retry fast-fail", () => {
 		expect(isNonRetryableQuotaOrAccountError("HTTP 503 Service Unavailable - try again")).toBe(false);
 		expect(isNonRetryableQuotaOrAccountError("ECONNRESET socket hang up")).toBe(false);
 	});
+});
+
+describe("AgentSession fast-fail end-to-end on non-retryable quota/403 errors", () => {
+	let tempDir: string;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let session: AgentSession | undefined;
+
+	beforeEach(async () => {
+		tempDir = path.join(os.tmpdir(), `aery-fastfail-e2e-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
+		modelRegistry = new ModelRegistry(authStorage);
+	});
+
+	afterEach(async () => {
+		if (session) {
+			await session.dispose();
+			session = undefined;
+		}
+		authStorage.close();
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	for (const errorText of [
+		"Cloud Code Assist API error (403): PERMISSION_DENIED - This service has been disabled in this account",
+		"NON_RETRYABLE_QUOTA_EXCEEDED: 5-hour rolling limit exhausted",
+	]) {
+		it(`fast-fails immediately without backoff sleep for: ${errorText.slice(0, 48)}`, async () => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic model");
+
+			const mock = createMockModel({ handler: () => ({ throw: errorText }) });
+			const requestedModels: string[] = [];
+			const agent = new Agent({
+				getApiKey: provider => `${provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (requestedModel, context, options) => {
+					requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+					return mock.stream(requestedModel, context, options);
+				},
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": true,
+				"retry.maxRetries": 3,
+				"retry.baseDelayMs": 5000,
+				"retry.maxDelayMs": 60000,
+			});
+			settings.setModelRole("default", `${model.provider}/${model.id}`);
+			// Ensure zero fallback models exist in registry (true "no fallback credential or model" case)
+			const origGetAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			modelRegistry.getAvailable = () => origGetAvailable().filter(m => m.provider === model.provider && m.id === model.id);
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+			});
+
+			const retryStartEvents: AgentSessionEvent[] = [];
+			const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+			session.subscribe(ev => {
+				if (ev.type === "auto_retry_start") retryStartEvents.push(ev);
+				if (ev.type === "auto_retry_end") retryEndEvents.push(ev);
+			});
+
+			const t0 = Date.now();
+			await session.prompt("Trigger non-retryable error");
+			await session.waitForIdle();
+			const elapsedMs = Date.now() - t0;
+
+			expect(requestedModels).toHaveLength(1);
+			expect(retryStartEvents).toHaveLength(0);
+			expect(retryEndEvents).toHaveLength(1);
+			expect(retryEndEvents[0]?.success).toBe(false);
+			expect(retryEndEvents[0]?.finalError).toContain("Non-retryable quota/account error");
+			expect(elapsedMs).toBeLessThan(1500);
+			expect(session.isRetrying).toBe(false);
+		});
+	}
 });

@@ -530,8 +530,11 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 				url: params.url,
 				waitMs: params.wait_ms,
 			});
+			const summaryText = res.mounted
+				? res.output
+				: `Drive mount cell submitted for ${res.mountPoint}${res.workspacePath ? ` (${res.workspacePath})` : ""}, awaiting Drive OAuth / permission approval in Colab UI (check Browsercast /projector).\n${res.output}`;
 			return toolResult<Record<string, unknown>>({ ...res })
-				.text(wrapUntrustedData(`colab-drive:${res.url}`, res.output || `Mounted Drive at ${res.mountPoint}.`))
+				.text(wrapUntrustedData(`colab-drive:${res.url}`, summaryText))
 				.done();
 		}
 

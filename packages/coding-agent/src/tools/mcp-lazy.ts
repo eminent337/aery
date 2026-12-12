@@ -270,7 +270,8 @@ export class ListMcpResourcesTool implements AgentTool<typeof listResourcesSchem
 
 		const items: Array<{ serverName: string; kind: "resource" | "template"; uri: string; name?: string; description?: string }> = [];
 		for (const srv of targetServers) {
-			if (params.refresh) {
+			const conn = typeof manager.getConnection === "function" ? manager.getConnection(srv) : undefined;
+			if (params.refresh || (conn && conn.resources === undefined)) {
 				await manager.refreshServerResources(srv);
 			}
 			const data = manager.getServerResources(srv);

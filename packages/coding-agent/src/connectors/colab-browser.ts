@@ -339,14 +339,47 @@ async function waitForColabNotebookLoaded(page: Page, timeoutMs = 25_000): Promi
 	}
 }
 
+function normalizeColabUrlKey(rawUrl: string): string {
+	try {
+		const parsed = new URL(rawUrl);
+		return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+	} catch {
+		return rawUrl.split("#")[0]!.split("?")[0]!.replace(/\/+$/, "");
+	}
+}
+
+async function ensureColabNotebookPage(
+	page: Page,
+	targetUrl?: string,
+	options: { createIfMissing?: boolean } = {},
+): Promise<void> {
+	const trimmed = targetUrl?.trim();
+	const current = page.url();
+	if (trimmed) {
+		if (!current || normalizeColabUrlKey(current) !== normalizeColabUrlKey(trimmed)) {
+			await page.goto(trimmed, { waitUntil: "domcontentloaded", timeout: 60_000 });
+		}
+		await waitForColabNotebookLoaded(page);
+		return;
+	}
+	if (!/colab\.research\.google\.com/i.test(current)) {
+		if (!options.createIfMissing) return;
+		await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+	}
+	await waitForColabNotebookLoaded(page);
+}
+
 export async function openColabNotebook(options: {
 	profileDir: string;
 	url?: string;
 }): Promise<{ url: string; title: string }> {
-	const targetUrl = options.url?.trim() || COLAB_NEW_URL;
 	return withColabPage(options.profileDir, async page => {
-		await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await waitForColabNotebookLoaded(page);
+		if (options.url?.trim()) {
+			await ensureColabNotebookPage(page, options.url);
+		} else {
+			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await waitForColabNotebookLoaded(page);
+		}
 		return {
 			url: page.url(),
 			title: (await page.title().catch(() => "")) || "Google Colab Notebook",
@@ -396,12 +429,7 @@ export async function setColabRuntime(options: {
 	url?: string;
 }): Promise<{ accelerator: ColabAccelerator; highRam?: boolean; applied: boolean; message: string }> {
 	return withColabPage(options.profileDir, async page => {
-		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
-			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
 
 		// Open Runtime -> Change runtime type using real mouse clicks
 		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
@@ -687,12 +715,7 @@ export async function addAndRunColabCell(options: {
 	expectedMarker?: string;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
-		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
-			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
 		const priorOutputs = await scrapeColabCellOutputs(page);
 		const priorCount = priorOutputs.length;
 
@@ -777,10 +800,7 @@ export async function runAllColabCells(options: {
 	waitMs?: number;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
-		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, options.url);
 		const clickedRunAll = await page.evaluate(() => {
 			const doc = document as any;
 			const btn = Array.from(doc.querySelectorAll("button, md-text-button, colab-toolbar-button") as Iterable<any>).find(
@@ -817,8 +837,7 @@ export async function getColabOutputs(options: {
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const outputs = await scrapeColabCellOutputs(page);
 		return { url: page.url(), outputs };
@@ -873,8 +892,7 @@ export async function getColabRuntimeStats(options: {
 }): Promise<ColabRuntimeStats> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const executing = await isColabExecuting(page);
 		const info = await page.evaluate(() => {
@@ -903,8 +921,7 @@ export async function interruptColabExecution(options: {
 }): Promise<{ interrupted: boolean; message: string }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
 		if (runtimePos) {
@@ -933,8 +950,7 @@ export async function restartColabRuntime(options: {
 }): Promise<{ restarted: boolean; message: string }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const runtimePos = await findCenterMatching(page, "div, button, span", "^Runtime$");
 		if (!runtimePos) {
@@ -968,8 +984,7 @@ export async function listColabCells(options: {
 }): Promise<{ url: string; cells: ColabCellSummary[] }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const cells: ColabCellSummary[] = await page.evaluate(() => {
 			const doc = document as any;
@@ -1028,8 +1043,7 @@ export async function editColabCell(options: {
 }): Promise<{ url: string; cellIndex: number; outputs: ColabCellOutput[] }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const targetPos = await page.evaluate((idx: number) => {
 			const doc = document as any;
@@ -1072,8 +1086,7 @@ export async function deleteColabCell(options: {
 }): Promise<{ deleted: boolean; remainingCells: number }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const cellPos = await page.evaluate((idx: number) => {
 			const doc = document as any;
@@ -1105,8 +1118,7 @@ export async function clearColabOutputs(options: {
 }): Promise<{ cleared: boolean }> {
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const editPos = await findCenterMatching(page, "div, button, span", "^Edit$");
 		if (editPos) {
@@ -1218,8 +1230,7 @@ export async function uploadColabFile(options: {
 	// Larger files: use Colab's Files sidebar native upload via Puppeteer file chooser.
 	return withColabPage(options.profileDir, async page => {
 		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitForColabNotebookLoaded(page);
+			await ensureColabNotebookPage(page, options.url);
 		}
 		const folderPos = await findCenterMatching(page, "button, md-icon-button, colab-left-pane-button", "^files$|folder");
 		if (folderPos) {
@@ -1303,10 +1314,7 @@ export async function uploadColabNotebook(options: {
 		throw new Error(`Notebook file not found: ${options.localPath}`);
 	}
 	return withColabPage(options.profileDir, async page => {
-		if (!/colab\.research\.google\.com/i.test(page.url())) {
-			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, undefined, { createIfMissing: true });
 		const filePos = await findCenterMatching(page, "div, button, span", "^File$");
 		if (!filePos) throw new Error("Could not locate 'File' menu.");
 		await page.mouse.click(filePos.x, filePos.y);
@@ -1341,8 +1349,7 @@ export async function downloadColabNotebook(options: {
 	try {
 		return await withColabPage(options.profileDir, async page => {
 			if (options.url?.trim()) {
-				await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-				await waitForColabNotebookLoaded(page);
+				await ensureColabNotebookPage(page, options.url);
 			}
 			const cdp = await page.browser().target().createCDPSession();
 			await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: tmpDir });
@@ -1421,12 +1428,7 @@ export async function runColabCommandPalette(options: {
 	url?: string;
 }): Promise<{ url: string; executed: boolean; matches: string[]; selected?: string }> {
 	return withColabPage(options.profileDir, async page => {
-		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
-			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
 		const res = await openCommandPaletteOnPage(page, options.query, options.execute !== false);
 		return { url: page.url(), ...res };
 	});
@@ -1534,12 +1536,7 @@ export async function runColabTerminal(options: {
 	screen: string;
 }> {
 	return withColabPage(options.profileDir, async page => {
-		if (options.url?.trim()) {
-			await page.goto(options.url.trim(), { waitUntil: "domcontentloaded", timeout: 45_000 });
-		} else if (!/colab\.research\.google\.com/i.test(page.url())) {
-			await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		}
-		await waitForColabNotebookLoaded(page);
+		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
 
 		// Ensure the Colab Pro native terminal drawer is open
 		let state = await readColabTerminalScreen(page);
@@ -1800,7 +1797,7 @@ export async function mountColabDrive(options: {
 	workspaceName?: string;
 	url?: string;
 	waitMs?: number;
-}): Promise<{ url: string; mountPoint: string; workspacePath?: string; output: string }> {
+}): Promise<{ url: string; mountPoint: string; mounted: boolean; workspacePath?: string; output: string }> {
 	const mountPoint = options.mountPoint?.trim() || COLAB_DEFAULT_DRIVE_MOUNT;
 	const workspacePath = options.workspaceName?.trim()
 		? `${mountPoint.replace(/\/+$/, "")}/MyDrive/aery-workspaces/${sanitizeColabWorkspaceName(options.workspaceName)}`
@@ -1815,7 +1812,8 @@ export async function mountColabDrive(options: {
 		expectedMarker: "AERY_DRIVE_MOUNTED:",
 	});
 	const output = res.outputs.map(o => o.text).filter(Boolean).join("\n");
-	return { url: res.url, mountPoint, workspacePath, output };
+	const mounted = output.includes("AERY_DRIVE_MOUNTED:");
+	return { url: res.url, mountPoint, mounted, workspacePath, output };
 }
 
 export async function syncPushToColab(options: {
@@ -2011,24 +2009,28 @@ export async function getColabBackgroundJobStatus(options: {
 }> {
 	const jobId = sanitizeColabJobId(options.jobId);
 	const base = `${COLAB_JOBS_DIR}/${jobId}`;
-	const pyCheck = `python3 -c ${JSON.stringify(
-		`import json, os, subprocess
-base=${JSON.stringify(base)}
-pid = int(open(base+".pid").read().strip()) if os.path.exists(base+".pid") else None
-exit_code = int(open(base+".exit").read().strip()) if os.path.exists(base+".exit") else None
-running = False
-if pid is not None and exit_code is None:
-    try:
-        os.kill(pid, 0)
-        running = True
-    except OSError:
-        running = False
-log_path = base + ".log"
-log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-tail_lines = open(log_path, errors="replace").read().splitlines()[-20:] if log_bytes > 0 else []
-status = "running" if running else ("exited" if exit_code is not None else "unknown")
-print(json.dumps({"status": status, "pid": pid, "exitCode": exit_code, "logBytes": log_bytes, "tail": "\\n".join(tail_lines)}))`,
-	)}`;
+	const pySource = [
+		"import json, os",
+		`base = ${JSON.stringify(base)}`,
+		'pid_file = base + ".pid"',
+		'exit_file = base + ".exit"',
+		'log_path = base + ".log"',
+		'pid = int(open(pid_file).read().strip()) if os.path.exists(pid_file) else None',
+		'exit_code = int(open(exit_file).read().strip()) if os.path.exists(exit_file) else None',
+		"running = False",
+		"if pid is not None and exit_code is None:",
+		"    try:",
+		"        os.kill(pid, 0)",
+		"        running = True",
+		"    except OSError:",
+		"        running = False",
+		"log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0",
+		'tail_lines = open(log_path, errors="replace").read().splitlines()[-20:] if log_bytes > 0 else []',
+		'status = "running" if running else ("exited" if exit_code is not None else "unknown")',
+		'print(json.dumps({"status": status, "pid": pid, "exitCode": exit_code, "logBytes": log_bytes, "tail": "\\n".join(tail_lines)}))',
+	].join("\n");
+	const pyB64 = Buffer.from(pySource, "utf8").toString("base64");
+	const pyCheck = `python3 -c "$(printf %s ${shellSingleQuote(pyB64)} | base64 -d)"`;
 	const res = await runColabShell({
 		profileDir: options.profileDir,
 		command: pyCheck,
