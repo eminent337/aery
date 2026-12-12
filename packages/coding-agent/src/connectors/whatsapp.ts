@@ -318,6 +318,15 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 	#sock: {
 		sendMessage?: (jid: string, content: Record<string, unknown>) => Promise<unknown>;
 		groupFetchAllParticipating?: () => Promise<Record<string, { id: string; subject?: string }>>;
+		groupMetadata?: (jid: string) => Promise<{
+			id: string;
+			subject?: string;
+			desc?: string;
+			owner?: string;
+			creation?: number;
+			participants?: Array<{ id: string; admin?: string | null }>;
+		}>;
+		onWhatsApp?: (...jids: string[]) => Promise<Array<{ exists?: boolean; jid?: string }>>;
 		end?: (err?: Error) => void;
 	} | null = null;
 	#callbacks: {
@@ -434,6 +443,15 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			ev: { on: (event: string, handler: (...args: unknown[]) => void) => void };
 			sendMessage: (jid: string, content: Record<string, unknown>) => Promise<unknown>;
 			groupFetchAllParticipating?: () => Promise<Record<string, { id: string; subject?: string }>>;
+			groupMetadata?: (jid: string) => Promise<{
+				id: string;
+				subject?: string;
+				desc?: string;
+				owner?: string;
+				creation?: number;
+				participants?: Array<{ id: string; admin?: string | null }>;
+			}>;
+			onWhatsApp?: (...jids: string[]) => Promise<Array<{ exists?: boolean; jid?: string }>>;
 			end?: (err?: Error) => void;
 		};
 		const useMultiFileAuthState = mod.useMultiFileAuthState as (dir: string) => Promise<{
@@ -844,6 +862,29 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		} catch {
 			return [];
 		}
+	}
+
+	async getGroupMetadata(jid: string): Promise<{
+		id: string;
+		subject?: string;
+		desc?: string;
+		owner?: string;
+		creation?: number;
+		participants?: Array<{ id: string; admin?: string | null }>;
+	}> {
+		if (!this.#sock?.groupMetadata) {
+			throw new Error("WhatsApp socket does not support group metadata queries.");
+		}
+		return this.#sock.groupMetadata(jid);
+	}
+
+	async checkNumbersOnWhatsApp(inputs: string[]): Promise<Array<{ exists?: boolean; jid?: string }>> {
+		if (!this.#sock?.onWhatsApp) {
+			throw new Error("WhatsApp socket does not support number verification.");
+		}
+		const clean = inputs.map(n => n.replace(/[^\d]/g, "")).filter(Boolean);
+		if (clean.length === 0) return [];
+		return this.#sock.onWhatsApp(...clean);
 	}
 
 	async disconnect(): Promise<void> {
@@ -1803,4 +1844,174 @@ export async function readWhatsAppMessages(options: {
 		chatName,
 		messages: msgs.slice(-maxCount),
 	};
+}
+
+export async function reactWhatsAppMessage(options: {
+	authDir: string;
+	to: string;
+	messageId: string;
+	emoji: string;
+	fromMe?: boolean;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; messageId: string; emoji: string }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const cleanId = options.messageId.trim();
+	if (!cleanId) {
+		throw new Error("Missing message_id for WhatsApp reaction.");
+	}
+	await withWhatsAppAdapter(options, adapter =>
+		adapter.sendRawContent(jid, {
+			react: {
+				text: options.emoji,
+				key: { remoteJid: jid, id: cleanId, fromMe: Boolean(options.fromMe) },
+			},
+		}),
+	);
+	return { jid, messageId: cleanId, emoji: options.emoji };
+}
+
+export async function sendWhatsAppPoll(options: {
+	authDir: string;
+	to: string;
+	question: string;
+	options: string[];
+	selectableCount?: number;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<{ jid: string; messageId: string; question: string; optionCount: number }> {
+	const jid = normalizeWhatsAppJid(options.to);
+	const question = options.question.trim();
+	if (!question) {
+		throw new Error("Missing poll question ('text').");
+	}
+	const cleanOptions = options.options.map(o => o.trim()).filter(Boolean);
+	if (cleanOptions.length < 2 || cleanOptions.length > 12) {
+		throw new Error("WhatsApp polls require between 2 and 12 non-empty 'poll_options'.");
+	}
+	const selectableCount = Math.min(Math.max(options.selectableCount ?? 1, 1), cleanOptions.length);
+	const messageId = await withWhatsAppAdapter(options, adapter =>
+		adapter.sendRawContent(jid, {
+			poll: {
+				name: question,
+				values: cleanOptions,
+				selectableCount,
+			},
+		}),
+	);
+	return { jid, messageId, question, optionCount: cleanOptions.length };
+}
+
+export interface WhatsAppGroupInfoResult {
+	jid: string;
+	subject: string;
+	description: string;
+	owner?: string;
+	createdAt?: string;
+	participantCount: number;
+	admins: string[];
+	participants: Array<{ jid: string; name: string; role: "superadmin" | "admin" | "member" }>;
+}
+
+export async function getWhatsAppGroupInfo(options: {
+	authDir: string;
+	chat: string;
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<WhatsAppGroupInfoResult> {
+	const resolved = resolveWhatsAppChatTarget(options.authDir, options.chat);
+	const jid = resolved?.jid ?? normalizeWhatsAppJid(options.chat);
+	if (!jid.endsWith("@g.us")) {
+		throw new Error(`"${options.chat}" (${jid}) is not a WhatsApp group JID (@g.us).`);
+	}
+	const meta = await withWhatsAppAdapter(options, adapter => adapter.getGroupMetadata(jid));
+	const cache = loadWhatsAppChatCache(options.authDir);
+	const nameByJid = new Map<string, string>();
+	for (const entry of cache) {
+		if (entry.name) {
+			nameByJid.set(normalizeJidNoDevice(entry.jid).toLowerCase(), entry.name);
+		}
+		if (entry.altJid && entry.name) {
+			nameByJid.set(normalizeJidNoDevice(entry.altJid).toLowerCase(), entry.name);
+		}
+	}
+	const participants = (meta.participants ?? []).map(p => {
+		const pJid = normalizeJidNoDevice(p.id);
+		const role: "superadmin" | "admin" | "member" =
+			p.admin === "superadmin" ? "superadmin" : p.admin === "admin" ? "admin" : "member";
+		const resolvedName = nameByJid.get(pJid.toLowerCase()) ?? pJid.split("@")[0] ?? pJid;
+		return { jid: pJid, name: resolvedName, role };
+	});
+	const admins = participants.filter(p => p.role !== "member").map(p => `${p.name} (${p.jid})`);
+	const creationMs = toUnixTimestampMs(meta.creation);
+	return {
+		jid,
+		subject: meta.subject || resolved?.chatName || jid,
+		description: meta.desc?.trim() ?? "",
+		...(meta.owner ? { owner: normalizeJidNoDevice(meta.owner) } : {}),
+		...(creationMs ? { createdAt: new Date(creationMs).toISOString() } : {}),
+		participantCount: participants.length,
+		admins,
+		participants,
+	};
+}
+
+export async function checkWhatsAppNumbers(options: {
+	authDir: string;
+	numbers: string[];
+	moduleLoader?: () => Promise<unknown>;
+}): Promise<Array<{ input: string; exists: boolean; jid?: string }>> {
+	const cleanInputs = options.numbers.map(n => n.trim()).filter(Boolean);
+	if (cleanInputs.length === 0) {
+		throw new Error("Provide at least one phone number to check.");
+	}
+	const rawResults = await withWhatsAppAdapter(options, adapter => adapter.checkNumbersOnWhatsApp(cleanInputs));
+	return cleanInputs.map((input, idx) => {
+		const inputDigits = input.replace(/[^\d]/g, "");
+		const hit =
+			rawResults.find(r => r.jid && inputDigits && extractWhatsAppPhoneDigits(r.jid) === inputDigits) ??
+			rawResults[idx];
+		return {
+			input,
+			exists: Boolean(hit?.exists),
+			...(hit?.jid ? { jid: normalizeJidNoDevice(hit.jid) } : {}),
+		};
+	});
+}
+
+export function searchCachedWhatsAppMessages(options: {
+	authDir: string;
+	query: string;
+	chat?: string;
+	limit?: number;
+}): Array<{ jid: string; chatName: string; sender: string; fromMe: boolean; text: string; timestamp: number }> {
+	const needle = options.query.trim().toLowerCase();
+	if (!needle) {
+		throw new Error("Missing search 'query'.");
+	}
+	const chats = loadWhatsAppChatCache(options.authDir);
+	const nameMap = new Map(chats.map(c => [normalizeJidNoDevice(c.jid), c.name]));
+	let filterJid: string | undefined;
+	if (options.chat?.trim()) {
+		const resolved = resolveWhatsAppChatTarget(options.authDir, options.chat.trim());
+		filterJid = resolved?.jid;
+	}
+	const store = loadWhatsAppMessageCache(options.authDir);
+	const hits: Array<{ jid: string; chatName: string; sender: string; fromMe: boolean; text: string; timestamp: number }> = [];
+	for (const [jid, msgs] of Object.entries(store)) {
+		if (filterJid && jid !== filterJid) continue;
+		const chatName = nameMap.get(jid) ?? jid;
+		for (const msg of msgs) {
+			if (msg.text.toLowerCase().includes(needle) || msg.sender.toLowerCase().includes(needle)) {
+				hits.push({
+					jid,
+					chatName,
+					sender: msg.fromMe ? "You" : msg.sender,
+					fromMe: msg.fromMe,
+					text: msg.text,
+					timestamp: msg.timestamp,
+				});
+			}
+		}
+	}
+	hits.sort((a, b) => b.timestamp - a.timestamp);
+	const max = Math.min(Math.max(options.limit ?? 25, 1), 100);
+	return hits.slice(0, max);
 }

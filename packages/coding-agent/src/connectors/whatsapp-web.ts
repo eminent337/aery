@@ -690,7 +690,7 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 		return null;
 	};
 
-	let matchedRow = await pollForMatchedRow(4_500);
+	let matchedRow: WhatsAppWebScrapedRow | null = await pollForMatchedRow(4_500);
 	const qDigits = extractWhatsAppPhoneDigits(rawTarget);
 	if (!matchedRow && qDigits.length >= 10) {
 		const tail9 = qDigits.slice(-9);
@@ -773,6 +773,187 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
  * requested chat/group/`@username`, scrape its visible previous message history,
  * and close without caching any other chat.
  */
+async function withWhatsAppWebPage<T>(profileDir: string, fn: (page: Page) => Promise<T>): Promise<T> {
+	return withWhatsAppWebLock(profileDir, async () => {
+		const browser = await launchWhatsAppChromium({ profileDir, headless: true });
+		try {
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
+			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitAndLoadWhatsAppWebReady(page);
+			return await fn(page);
+		} finally {
+			ProjectorBridge.getInstance().unregisterPage("whatsapp");
+			await browser.close().catch(() => {});
+		}
+	});
+}
+
+async function scrollMainChatUpForHistory(page: Page, targetCount: number): Promise<void> {
+	if (targetCount <= 15) return;
+	for (let step = 0; step < 6; step++) {
+		const state = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const main = doc.querySelector("#main");
+				if (!main) return { done: true };
+				const rows = main.querySelectorAll('div.message-in, div.message-out, [role="row"]').length;
+				const scrollers = Array.from(main.querySelectorAll("div")).filter(
+					(d: any) => d.scrollHeight > d.clientHeight + 40 && d.clientHeight > 150,
+				) as any[];
+				scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+				const scroller = scrollers[0];
+				if (!scroller || scroller.scrollTop <= 0) {
+					return { rows, moved: false };
+				}
+				const prev = scroller.scrollTop;
+				scroller.scrollTop = Math.max(0, prev - Math.max(600, Math.round(scroller.clientHeight * 0.9)));
+				return { rows, moved: scroller.scrollTop < prev };
+			})
+			.catch(() => ({ done: true, rows: 0, moved: false }));
+		if ("done" in state && state.done) break;
+		if ((state.rows ?? 0) >= targetCount || !state.moved) break;
+		await new Promise(r => setTimeout(r, 650));
+	}
+}
+
+async function scrapeMainChatMessages(
+	page: Page,
+	matchedName: string,
+	maxCount: number,
+): Promise<WhatsAppCachedMessage[]> {
+	const rawMessages = await page.evaluate(async (limit: number) => {
+		const doc = document as any;
+		const main = doc.querySelector("#main");
+		if (!main) return [];
+		const legacyNodes = Array.from(main.querySelectorAll("div.message-in, div.message-out")) as any[];
+		const nodes = legacyNodes.length > 0 ? legacyNodes : (Array.from(main.querySelectorAll('[role="row"]')) as any[]);
+		const skipRe = /^(today|yesterday|syncing older messages\.?|messages and calls are end-to-end encrypted)/i;
+
+		const blobToDataUrl = async (src: string): Promise<string | null> => {
+			try {
+				if (src.startsWith("data:image/")) return src;
+				if (!src.startsWith("blob:")) return null;
+				const resp = await fetch(src);
+				const blob = await resp.blob();
+				return await new Promise<string | null>(resolve => {
+					const reader = new (globalThis as any).FileReader();
+					reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+					reader.onerror = () => resolve(null);
+					reader.readAsDataURL(blob);
+				});
+			} catch {
+				return null;
+			}
+		};
+
+		const extracted: Array<{
+			idx: number;
+			fromMe: boolean;
+			prePlain: string;
+			quoteText?: string;
+			text: string;
+			mediaTag?: string;
+			imageDataUrl?: string | null;
+		}> = [];
+		const startIdx = Math.max(0, nodes.length - limit);
+		for (let idx = startIdx; idx < nodes.length; idx++) {
+			const node = nodes[idx]!;
+			const fromMe =
+				node.classList.contains("message-out") ||
+				Boolean(node.querySelector('[data-icon="msg-dblcheck"], [data-icon="msg-check"]'));
+			const metaEl = node.querySelector("[data-pre-plain-text]");
+			const prePlain = metaEl?.getAttribute("data-pre-plain-text") ?? "";
+			const rawInner = (node.innerText ?? "").trim();
+			if (!rawInner || skipRe.test(rawInner)) continue;
+
+			const quotedEl = node.querySelector('[aria-label*="Quoted message" i], [data-testid="quoted-message"]');
+			const quotedRaw = quotedEl ? String(quotedEl.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 140) : "";
+
+			const textNodes = Array.from(node.querySelectorAll("span.selectable-text")) as any[];
+			const selectable = textNodes
+				.map(n => n.innerText?.trim() ?? n.textContent?.trim() ?? "")
+				.filter(Boolean)
+				.join("\n");
+
+			// Detect media attachments (images, voice notes, videos, documents, stickers)
+			const hasOpenPic = Boolean(node.querySelector('[aria-label*="Open picture" i]'));
+			const imgs = (Array.from(node.querySelectorAll("img")) as any[]).filter(
+				im => (im.naturalWidth || im.width) >= 80 && (im.naturalHeight || im.height) >= 80,
+			);
+			const blobImg = imgs.find(im => im.src?.startsWith("blob:")) ?? imgs.find(im => im.src?.startsWith("data:image/"));
+			const hasVoice = Boolean(
+				node.querySelector('[aria-label*="Voice message" i], [data-icon="audio-play"], audio'),
+			);
+			const hasVideo = Boolean(node.querySelector('[aria-label*="Play video" i], [data-icon="media-play"], video'));
+			const hasDoc = Boolean(node.querySelector('[data-icon*="document" i]'));
+			const hasSticker = Boolean(node.querySelector('[aria-label*="Sticker" i]'));
+
+			let mediaTag: string | undefined;
+			let imageDataUrl: string | null = null;
+			if (hasOpenPic || blobImg) {
+				mediaTag = "[Image]";
+				if (blobImg?.src) {
+					imageDataUrl = await blobToDataUrl(blobImg.src);
+				}
+			} else if (hasVoice) {
+				mediaTag = "[Voice message]";
+			} else if (hasVideo) {
+				mediaTag = "[Video]";
+			} else if (hasDoc) {
+				const docTitleEl = node.querySelector('a[title], span[title*="."]');
+				const docTitle = docTitleEl?.getAttribute?.("title")?.trim();
+				mediaTag = docTitle ? `[Document: ${docTitle}]` : "[Document]";
+			} else if (hasSticker) {
+				mediaTag = "[Sticker]";
+			}
+
+			const text = (selectable || rawInner).replace(/\n{3,}/g, "\n").trim();
+			if (!text && !mediaTag && !quotedRaw) continue;
+			extracted.push({ idx, fromMe, prePlain, ...(quotedRaw ? { quoteText: quotedRaw } : {}), text, mediaTag, imageDataUrl });
+		}
+		return extracted.slice(-limit);
+	}, maxCount);
+
+	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
+	return rawMessages
+		.filter(m => m.text.trim().length > 0 || Boolean(m.mediaTag) || Boolean(m.quoteText))
+		.map(m => {
+			const parsed = parseWhatsAppWebPrePlainText(m.prePlain);
+			let mediaPrefix = m.mediaTag ?? "";
+			if (m.imageDataUrl) {
+				try {
+					const match = m.imageDataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
+					if (match) {
+						fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+						const ext = match[1] === "jpeg" ? "jpg" : match[1]!.replace(/[^a-z0-9]/gi, "") || "jpg";
+						const filePath = path.join(mediaDir, `wa-${Date.now()}-${m.idx}.${ext}`);
+						fs.writeFileSync(filePath, Buffer.from(match[2]!, "base64"), { mode: 0o600 });
+						mediaPrefix = `[Image saved to ${filePath} - use read tool to view/OCR it]`;
+					}
+				} catch {
+					// Keep fallback [Image] tag
+				}
+			}
+			const quotePrefix = m.quoteText ? `[Replying to: "${m.quoteText}"]` : "";
+			const combinedBody = [quotePrefix, mediaPrefix, m.text].filter(Boolean).join(" ").trim();
+			return {
+				id: `wa-web-${Date.now()}-${m.idx}`,
+				jid: matchedName,
+				sender: m.fromMe ? "You" : parsed.sender || matchedName,
+				fromMe: m.fromMe,
+				text: parsed.timeLabel ? `[${parsed.timeLabel}] ${combinedBody}` : combinedBody,
+				timestamp: Date.now(),
+			};
+		});
+}
+
+/**
+ * Open `web.whatsapp.com` in headless Chromium, search and open ONLY the
+ * requested chat/group/`@username`, scrape its visible previous message history
+ * (scrolling up automatically when `limit > 15`), and close without caching any other chat.
+ */
 export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
 	chat: string;
@@ -784,144 +965,114 @@ export async function readWhatsAppWebMessages(options: {
 		);
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
-	return withWhatsAppWebLock(options.profileDir, async () => {
-	const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
-	try {
-		const pages = await browser.pages();
-		const page = pages[0] ?? (await browser.newPage());
-		ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
-		await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-
-		await waitAndLoadWhatsAppWebReady(page);
+	return withWhatsAppWebPage(options.profileDir, async page => {
 		const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-
-		const rawMessages = await page.evaluate(async (limit: number) => {
-			const main = document.querySelector("#main");
-			if (!main) return [];
-			const legacyNodes = Array.from(main.querySelectorAll("div.message-in, div.message-out"));
-			const nodes = legacyNodes.length > 0 ? legacyNodes : Array.from(main.querySelectorAll('[role="row"]'));
-			const skipRe = /^(today|yesterday|syncing older messages\.?|messages and calls are end-to-end encrypted)/i;
-
-			const blobToDataUrl = async (src: string): Promise<string | null> => {
-				try {
-					if (src.startsWith("data:image/")) return src;
-					if (!src.startsWith("blob:")) return null;
-					const resp = await fetch(src);
-					const blob = await resp.blob();
-					return await new Promise<string | null>(resolve => {
-						const reader = new FileReader();
-						reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
-						reader.onerror = () => resolve(null);
-						reader.readAsDataURL(blob);
-					});
-				} catch {
-					return null;
-				}
-			};
-
-			const extracted: Array<{
-				idx: number;
-				fromMe: boolean;
-				prePlain: string;
-				text: string;
-				mediaTag?: string;
-				imageDataUrl?: string | null;
-			}> = [];
-			const startIdx = Math.max(0, nodes.length - limit);
-			for (let idx = startIdx; idx < nodes.length; idx++) {
-				const node = nodes[idx]!;
-				const fromMe =
-					node.classList.contains("message-out") ||
-					Boolean(node.querySelector('[data-icon="msg-dblcheck"], [data-icon="msg-check"]'));
-				const metaEl = node.querySelector("[data-pre-plain-text]");
-				const prePlain = metaEl?.getAttribute("data-pre-plain-text") ?? "";
-				const rawInner = ((node as HTMLElement).innerText ?? "").trim();
-				if (!rawInner || skipRe.test(rawInner)) continue;
-				const textNodes = Array.from(node.querySelectorAll("span.selectable-text"));
-				const selectable = textNodes
-					.map(n => (n as HTMLElement).innerText?.trim() ?? n.textContent?.trim() ?? "")
-					.filter(Boolean)
-					.join("\n");
-
-				// Detect media attachments (images, voice notes, videos, documents, stickers)
-				const hasOpenPic = Boolean(node.querySelector('[aria-label*="Open picture" i]'));
-				const imgs = Array.from(node.querySelectorAll("img")).filter(
-					im => (im.naturalWidth || im.width) >= 80 && (im.naturalHeight || im.height) >= 80,
-				);
-				const blobImg = imgs.find(im => im.src?.startsWith("blob:")) ?? imgs.find(im => im.src?.startsWith("data:image/"));
-				const hasVoice = Boolean(
-					node.querySelector('[aria-label*="Voice message" i], [data-icon="audio-play"], audio'),
-				);
-				const hasVideo = Boolean(node.querySelector('[aria-label*="Play video" i], [data-icon="media-play"], video'));
-				const hasDoc = Boolean(node.querySelector('[data-icon*="document" i]'));
-				const hasSticker = Boolean(node.querySelector('[aria-label*="Sticker" i]'));
-
-				let mediaTag: string | undefined;
-				let imageDataUrl: string | null = null;
-				if (hasOpenPic || blobImg) {
-					mediaTag = "[Image]";
-					if (blobImg?.src) {
-						imageDataUrl = await blobToDataUrl(blobImg.src);
-					}
-				} else if (hasVoice) {
-					mediaTag = "[Voice message]";
-				} else if (hasVideo) {
-					mediaTag = "[Video]";
-				} else if (hasDoc) {
-					mediaTag = "[Document]";
-				} else if (hasSticker) {
-					mediaTag = "[Sticker]";
-				}
-
-				const text = (selectable || rawInner).replace(/\n{3,}/g, "\n").trim();
-				if (!text && !mediaTag) continue;
-				extracted.push({ idx, fromMe, prePlain, text, mediaTag, imageDataUrl });
-			}
-			return extracted.slice(-limit);
-		}, maxCount);
-
-		const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
-		const messages: WhatsAppCachedMessage[] = rawMessages
-			.filter(m => m.text.trim().length > 0 || Boolean(m.mediaTag))
-			.map(m => {
-				const parsed = parseWhatsAppWebPrePlainText(m.prePlain);
-				let mediaPrefix = m.mediaTag ?? "";
-				if (m.imageDataUrl) {
-					try {
-						const match = m.imageDataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
-						if (match) {
-							fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
-							const ext = match[1] === "jpeg" ? "jpg" : match[1]!.replace(/[^a-z0-9]/gi, "") || "jpg";
-							const filePath = path.join(mediaDir, `wa-${Date.now()}-${m.idx}.${ext}`);
-							fs.writeFileSync(filePath, Buffer.from(match[2]!, "base64"), { mode: 0o600 });
-							mediaPrefix = `[Image saved to ${filePath} - use read tool to view/OCR it]`;
-						}
-					} catch {
-						// Keep fallback [Image] tag
-					}
-				}
-				const combinedBody = [mediaPrefix, m.text].filter(Boolean).join(" ").trim();
-				return {
-					id: `wa-web-${Date.now()}-${m.idx}`,
-					jid: matchedName,
-					sender: m.fromMe ? "You" : parsed.sender || matchedName,
-					fromMe: m.fromMe,
-					text: parsed.timeLabel ? `[${parsed.timeLabel}] ${combinedBody}` : combinedBody,
-					timestamp: Date.now(),
-				};
-			});
+		await scrollMainChatUpForHistory(page, maxCount);
+		const messages = await scrapeMainChatMessages(page, matchedName, maxCount);
 
 		const syncingOlderMessages =
 			messages.length === 0 &&
 			(await page
-				.evaluate(() => /syncing older messages/i.test((document.querySelector("#main") as HTMLElement)?.innerText ?? ""))
+				.evaluate(() => /syncing older messages/i.test(String((document as any).querySelector("#main")?.innerText ?? "")))
 				.catch(() => false));
 
 		return { chatName: matchedName, messages, ...(syncingOlderMessages ? { syncingOlderMessages: true } : {}) };
-	} finally {
-		ProjectorBridge.getInstance().unregisterPage("whatsapp");
-		await browser.close().catch(() => {});
+	});
+}
+
+/**
+ * Search WhatsApp messages either inside a specific `chat` (opening it and scanning
+ * history up to depth) or globally via WhatsApp Web's `#side` search results.
+ */
+export async function searchWhatsAppWebMessages(options: {
+	profileDir: string;
+	query: string;
+	chat?: string;
+	limit?: number;
+}): Promise<{
+	scope: "chat" | "global";
+	chatName?: string;
+	matches: Array<{ chatName: string; sender: string; text: string }>;
+}> {
+	if (!isWhatsAppWebLinked(options.profileDir)) {
+		throw new Error(
+			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
+		);
 	}
+	const needle = options.query.trim();
+	if (!needle) {
+		throw new Error("Missing search 'query'.");
+	}
+	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
+	const lowerNeedle = needle.toLowerCase();
+
+	return withWhatsAppWebPage(options.profileDir, async page => {
+		if (options.chat?.trim()) {
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			const scanLimit = Math.min(Math.max(maxCount * 4, 80), 150);
+			await scrollMainChatUpForHistory(page, scanLimit);
+			const all = await scrapeMainChatMessages(page, chatName, scanLimit);
+			const matches = all
+				.filter(m => m.text.toLowerCase().includes(lowerNeedle) || m.sender.toLowerCase().includes(lowerNeedle))
+				.slice(-maxCount)
+				.map(m => ({
+					chatName,
+					sender: m.fromMe ? "You" : m.sender,
+					text: m.text,
+				}));
+			return { scope: "chat", chatName, matches };
+		}
+
+		if (!(await typeIntoWhatsAppWebSearchBox(page, needle))) {
+			throw new Error("Could not find WhatsApp Web search input.");
+		}
+		await new Promise(r => setTimeout(r, 3_500));
+
+		const globalRows = await page
+			.evaluate((limit: number) => {
+				const doc = document as any;
+				const rowEls = Array.from(doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]')) as any[];
+				const skipRe = /^(chats|messages|contacts|groups|unread|favorites|archived)$/i;
+				const results: Array<{ chatName: string; snippet: string }> = [];
+				for (const el of rowEls) {
+					const r = el.getBoundingClientRect();
+					if (r.width <= 120 || r.height < 42) continue;
+					const spans = Array.from(el.querySelectorAll("span")) as any[];
+					const leafTexts: Array<{ text: string; top: number; left: number }> = [];
+					const seen = new Set<string>();
+					for (const sp of spans) {
+						if (sp.closest?.('[aria-hidden="true"], [data-icon], svg, [aria-label*="unread" i]')) continue;
+						const hasTitle = Boolean(sp.getAttribute?.("title"));
+						if (!hasTitle && sp.querySelector?.("span")) continue;
+						const sr = sp.getBoundingClientRect();
+						if (sr.width <= 4 || sr.height <= 4) continue;
+						const t = ((hasTitle ? sp.getAttribute("title") : null) ?? sp.textContent ?? "").replace(/\s+/g, " ").trim();
+						if (!t || /^(wds-ic-|ic-)/i.test(t) || skipRe.test(t)) continue;
+						const key = `${Math.round(sr.top / 4)}:${t}`;
+						if (seen.has(key)) continue;
+						seen.add(key);
+						leafTexts.push({ text: t, top: sr.top, left: sr.left });
+					}
+					leafTexts.sort((a, b) => Math.round(a.top / 6) - Math.round(b.top / 6) || a.left - b.left);
+					if (leafTexts.length === 0) continue;
+					const chatName = leafTexts[0]!.text;
+					const snippet = leafTexts.slice(1).map(s => s.text).join(" | ").trim();
+					if (!snippet) continue;
+					results.push({ chatName, snippet });
+					if (results.length >= limit) break;
+				}
+				return results;
+			}, maxCount)
+			.catch(() => [] as Array<{ chatName: string; snippet: string }>);
+
+		return {
+			scope: "global",
+			matches: globalRows.map(r => ({
+				chatName: r.chatName,
+				sender: r.chatName,
+				text: r.snippet,
+			})),
+		};
 	});
 }
 
@@ -943,41 +1094,124 @@ export async function sendWhatsAppWebMessage(options: {
 	if (!messageText) {
 		throw new Error("Missing message text to send via WhatsApp Web.");
 	}
-	return withWhatsAppWebLock(options.profileDir, async () => {
-		const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
-		try {
-			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
-			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitAndLoadWhatsAppWebReady(page);
-
-			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-			const composer =
-				(await page.$('#main footer [contenteditable="true"][role="textbox"]')) ??
-				(await page.$('#main [contenteditable="true"][data-tab="10"]')) ??
-				(await page.$('#main footer div[contenteditable="true"]'));
-			if (!composer) {
-				throw new Error(`Could not find message composer box for WhatsApp chat "${chatName}".`);
-			}
-			await composer.click();
-			const lines = messageText.split(/\r?\n/);
-			for (let i = 0; i < lines.length; i++) {
-				if (lines[i]) {
-					await page.keyboard.type(lines[i]!, { delay: 10 });
-				}
-				if (i < lines.length - 1) {
-					await page.keyboard.down("Shift");
-					await page.keyboard.press("Enter");
-					await page.keyboard.up("Shift");
-				}
-			}
-			await page.keyboard.press("Enter");
-			await new Promise(r => setTimeout(r, 1_500));
-			return { chatName, sent: true };
-		} finally {
-			ProjectorBridge.getInstance().unregisterPage("whatsapp");
-			await browser.close().catch(() => {});
+	return withWhatsAppWebPage(options.profileDir, async page => {
+		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+		const composer =
+			(await page.$('#main footer [contenteditable="true"][role="textbox"]')) ??
+			(await page.$('#main [contenteditable="true"][data-tab="10"]')) ??
+			(await page.$('#main footer div[contenteditable="true"]'));
+		if (!composer) {
+			throw new Error(`Could not find message composer box for WhatsApp chat "${chatName}".`);
 		}
+		await composer.click();
+		const lines = messageText.split(/\r?\n/);
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i]) {
+				await page.keyboard.type(lines[i]!, { delay: 10 });
+			}
+			if (i < lines.length - 1) {
+				await page.keyboard.down("Shift");
+				await page.keyboard.press("Enter");
+				await page.keyboard.up("Shift");
+			}
+		}
+		await page.keyboard.press("Enter");
+		await new Promise(r => setTimeout(r, 1_500));
+		return { chatName, sent: true };
+	});
+}
+
+/**
+ * Send an image, video, audio, or document file via WhatsApp Web (supports
+ * `@username`, chat names, and unsaved phone numbers).
+ */
+export async function sendWhatsAppWebFile(options: {
+	profileDir: string;
+	chat: string;
+	filePath: string;
+	caption?: string;
+}): Promise<{ chatName: string; fileName: string; sent: boolean }> {
+	if (!isWhatsAppWebLinked(options.profileDir)) {
+		throw new Error(
+			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
+		);
+	}
+	if (!fs.existsSync(options.filePath)) {
+		throw new Error(`File not found: ${options.filePath}`);
+	}
+	const fileName = path.basename(options.filePath);
+	const isMedia = /\.(png|jpe?g|webp|gif|mp4|mov)$/i.test(fileName);
+
+	return withWhatsAppWebPage(options.profileDir, async page => {
+		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+		const attachBtn =
+			(await page.$('#main footer button[aria-label*="Attach" i]')) ??
+			(await page.$('#main footer [title="Attach"]')) ??
+			(await page.$('#main footer [data-icon="plus"]')) ??
+			(await page.$('#main footer [data-icon="clip"]'));
+		if (!attachBtn) {
+			throw new Error(`Could not find Attach button in WhatsApp chat "${chatName}".`);
+		}
+		await attachBtn.click();
+		await page.waitForSelector('input[type="file"]', { timeout: 6_000 });
+
+		const fileInputs = await page.$$('input[type="file"]');
+		if (fileInputs.length === 0) {
+			throw new Error("Could not find file upload input in WhatsApp Web.");
+		}
+		let chosenInput = fileInputs[0]!;
+		if (fileInputs.length > 1) {
+			for (const inp of fileInputs) {
+				const accept = await page.evaluate(el => (el.getAttribute("accept") ?? "").toLowerCase(), inp);
+				if (isMedia && accept.includes("image")) {
+					chosenInput = inp;
+					break;
+				}
+				if (!isMedia && (accept === "*" || !accept || !accept.includes("image"))) {
+					chosenInput = inp;
+					break;
+				}
+			}
+		}
+		await (chosenInput as { uploadFile: (p: string) => Promise<void> }).uploadFile(options.filePath);
+
+		const sendBtn = await page
+			.waitForSelector(
+				'button[aria-label="Send" i], [role="button"][aria-label="Send" i], [data-icon="send"], [data-icon="wds-ic-send-filled"]',
+				{ timeout: 12_000 },
+			)
+			.catch(() => null);
+		if (!sendBtn) {
+			throw new Error(`Timed out waiting for WhatsApp Web send preview for "${fileName}".`);
+		}
+		if (options.caption?.trim()) {
+			const capBox = await page.$('div[aria-label*="Add a caption" i], div[aria-placeholder*="caption" i], div[contenteditable="true"]');
+			if (capBox) {
+				await capBox.click().catch(() => {});
+				await page.keyboard.type(options.caption.trim(), { delay: 10 });
+			}
+		}
+		await sendBtn.click();
+		await new Promise(r => setTimeout(r, 2_500));
+		return { chatName, fileName, sent: true };
+	});
+}
+
+/**
+ * Open a WhatsApp chat in WhatsApp Web briefly so unread messages are marked as read.
+ */
+export async function markWhatsAppWebChatRead(options: {
+	profileDir: string;
+	chat: string;
+}): Promise<{ chatName: string; markedRead: boolean }> {
+	if (!isWhatsAppWebLinked(options.profileDir)) {
+		throw new Error(
+			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
+		);
+	}
+	return withWhatsAppWebPage(options.profileDir, async page => {
+		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+		await new Promise(r => setTimeout(r, 1_500));
+		return { chatName, markedRead: true };
 	});
 }

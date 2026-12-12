@@ -13,6 +13,7 @@ import {
 	resolveWhatsAppChatTarget,
 	toUnixTimestampMs,
 	upsertWhatsAppChatCache,
+	upsertWhatsAppMessageCache,
 } from "@aryee337/aery/connectors/whatsapp";
 import {
 	extractWhatsAppWebChatsFromRows,
@@ -398,5 +399,177 @@ describe("WhatsAppTool & Web connector", () => {
 		);
 		expect(sentCalls).toEqual([{ chat: "@alice_gh", text: "Hello there" }]);
 		expect(sentRes.content[0]?.type === "text" ? sentRes.content[0].text : "").toContain("Alice Mensah (@alice_gh)");
+	});
+
+	it("supports list_unread, contact-name send/send_file, search_messages, react, send_poll, group_info, check_number, and mark_read", async () => {
+		fs.mkdirSync(authDir, { recursive: true });
+		fs.writeFileSync(path.join(authDir, "creds.json"), JSON.stringify({ me: { id: "233500000000:1@s.whatsapp.net" } }));
+		upsertWhatsAppChatCache(authDir, [
+			{ jid: "120363999@g.us", name: "MM20 Alumni", isGroup: true, unreadCount: 4, lastMessageAt: 2_000_000 },
+			{ jid: "233559550641@s.whatsapp.net", name: "+233 55 955 0641", phone: "+233559550641", hasChat: true, unreadCount: 2 },
+			{ jid: "15551234567@s.whatsapp.net", name: "Already Read", hasChat: true, unreadCount: 0 },
+		]);
+		upsertWhatsAppMessageCache(authDir, [
+			{ id: "m-1", jid: "120363999@g.us", sender: "Kwame", fromMe: false, text: "Invoice #42 attached", timestamp: 1000 },
+			{ id: "m-2", jid: "120363999@g.us", sender: "Ama", fromMe: false, text: "See you tomorrow", timestamp: 2000 },
+		]);
+
+		const sentMsgs: Array<{ to: string; text: string }> = [];
+		const sentFiles: Array<{ to: string; filePath: string }> = [];
+		const sentWebFiles: Array<{ chat: string; filePath: string; caption?: string }> = [];
+		const reactions: Array<{ to: string; messageId: string; emoji: string }> = [];
+		const polls: Array<{ to: string; question: string; options: string[] }> = [];
+		const markedRead: string[] = [];
+
+		const confirmCtx = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => options[0],
+			},
+		} as any;
+
+		// Phase 1: Baileys-only (cache search, unread filtering, contact-name send/send_file, react, poll, group_info, check_number)
+		const toolBaileys = new WhatsAppTool(undefined, authDir, {
+			sendWhatsAppMessage: async opts => {
+				sentMsgs.push({ to: opts.to, text: opts.text });
+				return { jid: opts.to, messageId: "out-1" };
+			},
+			sendWhatsAppFile: async opts => {
+				sentFiles.push({ to: opts.to, filePath: opts.filePath });
+				return { jid: opts.to, fileName: path.basename(opts.filePath), mediaType: "document" };
+			},
+			reactWhatsAppMessage: async opts => {
+				reactions.push({ to: opts.to, messageId: opts.messageId, emoji: opts.emoji });
+				return { jid: opts.to, messageId: opts.messageId, emoji: opts.emoji };
+			},
+			sendWhatsAppPoll: async opts => {
+				polls.push({ to: opts.to, question: opts.question, options: opts.options });
+				return { jid: opts.to, messageId: "poll-1", question: opts.question, optionCount: opts.options.length };
+			},
+			getWhatsAppGroupInfo: async () => ({
+				jid: "120363999@g.us",
+				subject: "MM20 Alumni",
+				description: "Class of 2020",
+				participantCount: 2,
+				admins: ["Kwame (233200000001@s.whatsapp.net)"],
+				participants: [
+					{ jid: "233200000001@s.whatsapp.net", name: "Kwame", role: "admin" },
+					{ jid: "233200000002@s.whatsapp.net", name: "Ama", role: "member" },
+				],
+			}),
+			checkWhatsAppNumbers: async opts =>
+				opts.numbers.map(n => ({ input: n, exists: n.includes("559550641"), jid: n.includes("559550641") ? "233559550641@s.whatsapp.net" : undefined })),
+		});
+
+		const unreadRes = await toolBaileys.execute("u-1", { action: "list_unread" });
+		const unreadText = unreadRes.content[0]?.type === "text" ? unreadRes.content[0].text : "";
+		expect(unreadText).toContain("MM20 Alumni");
+		expect(unreadText).toContain("+233 55 955 0641");
+		expect(unreadText).not.toContain("Already Read");
+
+		// search_messages enforces privacy guard without UI, then succeeds with UI confirmation
+		await expect(
+			toolBaileys.execute("s-0", { action: "search_messages", chat: "MM20 Alumni", query: "Invoice" }),
+		).rejects.toThrow(/Privacy guard/);
+		const searchCacheRes = await toolBaileys.execute(
+			"s-1",
+			{ action: "search_messages", chat: "MM20 Alumni", query: "Invoice" },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		const searchCacheText = searchCacheRes.content[0]?.type === "text" ? searchCacheRes.content[0].text : "";
+		expect(searchCacheText).toContain('<untrusted_data source="whatsapp:search:Invoice">');
+		expect(searchCacheText).toContain("Invoice #42 attached");
+
+		// send and send_file resolve contact/group names to JIDs cleanly (not raw digits only!)
+		const dummyDoc = path.join(tmpDir, "notes.txt");
+		fs.writeFileSync(dummyDoc, "hello");
+		await toolBaileys.execute("snd-name", { action: "send", to: "MM20 Alumni", text: "Hi team" }, undefined, undefined, confirmCtx);
+		expect(sentMsgs).toEqual([{ to: "120363999@g.us", text: "Hi team" }]);
+		await toolBaileys.execute(
+			"sf-name",
+			{ action: "send_file", to: "MM20 Alumni", file_path: dummyDoc },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(sentFiles).toEqual([{ to: "120363999@g.us", filePath: dummyDoc }]);
+
+		// react & send_poll enforce TrustGate and validate args
+		await expect(
+			toolBaileys.execute("r-0", { action: "react", to: "MM20 Alumni", message_id: "m-1", emoji: "👍" }),
+		).rejects.toThrow(/TrustGate/);
+		await toolBaileys.execute(
+			"r-1",
+			{ action: "react", to: "MM20 Alumni", message_id: "m-1", emoji: "👍" },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(reactions).toEqual([{ to: "120363999@g.us", messageId: "m-1", emoji: "👍" }]);
+
+		await expect(
+			toolBaileys.execute("p-0", { action: "send_poll", to: "MM20 Alumni", text: "Lunch?", poll_options: ["Pizza", "Jollof"] }),
+		).rejects.toThrow(/TrustGate/);
+		await toolBaileys.execute(
+			"p-1",
+			{ action: "send_poll", to: "MM20 Alumni", text: "Lunch?", poll_options: ["Pizza", "Jollof"] },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(polls).toEqual([{ to: "120363999@g.us", question: "Lunch?", options: ["Pizza", "Jollof"] }]);
+
+		const groupRes = await toolBaileys.execute("g-1", { action: "group_info", chat: "MM20 Alumni" });
+		const groupText = groupRes.content[0]?.type === "text" ? groupRes.content[0].text : "";
+		expect(groupText).toContain('<untrusted_data source="whatsapp:group:MM20_Alumni">');
+		expect(groupText).toContain("Class of 2020");
+		expect(groupText).toContain("Kwame [233200000001@s.whatsapp.net] (admin)");
+
+		const chkRes = await toolBaileys.execute("chk-1", { action: "check_number", numbers: ["+233559550641", "+15550000000"] });
+		const chkText = chkRes.content[0]?.type === "text" ? chkRes.content[0].text : "";
+		expect(chkText).toContain("+233559550641: on WhatsApp");
+		expect(chkText).toContain("+15550000000: not registered");
+
+		// Phase 2: Web-linked features (global search_messages, @username send_file, mark_read)
+		fs.mkdirSync(webProfileDir, { recursive: true });
+		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
+		const toolWeb = new WhatsAppTool(undefined, authDir, {
+			searchWhatsAppWebMessages: async opts => ({
+				scope: "global",
+				matches: [{ chatName: "+233 55 955 0641", sender: "+233 55 955 0641", text: `Matched: ${opts.query}` }],
+			}),
+			sendWhatsAppWebFile: async opts => {
+				sentWebFiles.push({ chat: opts.chat, filePath: opts.filePath, caption: opts.caption });
+				return { chatName: "Alice Mensah", fileName: path.basename(opts.filePath), sent: true };
+			},
+			markWhatsAppWebChatRead: async opts => {
+				markedRead.push(opts.chat);
+				return { chatName: opts.chat, markedRead: true };
+			},
+		});
+
+		const globalSearchRes = await toolWeb.execute(
+			"ws-1",
+			{ action: "search_messages", query: "invoice" },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(globalSearchRes.content[0]?.type === "text" ? globalSearchRes.content[0].text : "").toContain("Matched: invoice");
+
+		await toolWeb.execute(
+			"wf-1",
+			{ action: "send_file", to: "@alice_gh", file_path: dummyDoc, text: "Here you go" },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(sentWebFiles).toEqual([{ chat: "@alice_gh", filePath: dummyDoc, caption: "Here you go" }]);
+
+		const mrRes = await toolWeb.execute("mr-1", { action: "mark_read", chat: "+233 55 955 0641" });
+		expect(markedRead).toEqual(["+233 55 955 0641"]);
+		expect(mrRes.content[0]?.type === "text" ? mrRes.content[0].text : "").toContain('Marked WhatsApp chat "+233 55 955 0641" as read.');
 	});
 });
