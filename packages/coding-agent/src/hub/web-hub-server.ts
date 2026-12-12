@@ -16,6 +16,7 @@ import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
 import { buildSwarmView } from "./swarm-narrator";
 import {
+	dispatchMcpAppToolCall,
 	listMcpAppBundles,
 	MCP_APP_CSP,
 	readMcpAppBundle,
@@ -64,6 +65,7 @@ export class WebHubServer {
 			agentDir: config?.agentDir,
 			sessionId: config?.sessionId,
 			sessionLabel: config?.sessionLabel,
+			getMcpManager: config?.getMcpManager,
 		};
 		this.localSessionId = config?.sessionId?.trim() || `session-${process.pid}-${Date.now().toString(36)}`;
 		this.localSessionLabel = config?.sessionLabel?.trim() || path.basename(cwd) || "Session";
@@ -350,6 +352,33 @@ export class WebHubServer {
 					});
 				}
 
+				if (req.method === "POST" && url.pathname.startsWith("/api/mcp-apps/") && url.pathname.endsWith("/tools/call")) {
+					const rawSlug = decodeURIComponent(
+						url.pathname.slice("/api/mcp-apps/".length, -"/tools/call".length).replace(/\/+$/, ""),
+					);
+					try {
+						const body = (await req.json()) as {
+							toolName?: unknown;
+							args?: unknown;
+							approved?: unknown;
+						};
+						const res = await dispatchMcpAppToolCall({
+							appId: rawSlug,
+							toolName: typeof body.toolName === "string" ? body.toolName : "",
+							args:
+								body.args && typeof body.args === "object" && !Array.isArray(body.args)
+									? (body.args as Record<string, unknown>)
+									: {},
+							approved: Boolean(body.approved),
+							agentDir: this.config.agentDir ?? getAgentDir(),
+							getMcpManager: this.config.getMcpManager,
+						});
+						return Response.json(res, { status: res.ok ? 200 : 400 });
+					} catch {
+						return Response.json({ ok: false, code: "INVALID_JSON", error: "Invalid JSON body" }, { status: 400 });
+					}
+				}
+
 				// Dashboard HTML
 				if (url.pathname === "/" || url.pathname === "/index.html") {
 					return new Response(this.renderDashboardHtml(), {
@@ -408,6 +437,7 @@ export class WebHubServer {
 							if (cachedFrame) {
 								ws.send(JSON.stringify({ type: "projector_frame", payload: cachedFrame, timestamp: Date.now() }));
 							}
+							ws.send(JSON.stringify({ type: "projector_cursor", payload: bridge.getAgentCursor(), timestamp: Date.now() }));
 							ws.send(
 								JSON.stringify({
 									type: "projector_activity",
@@ -431,6 +461,26 @@ export class WebHubServer {
 							await bridge.dispatchInput(parsed.event as ProjectorInputEvent);
 						} else if (parsed.type === "refresh_diff") {
 							await bridge.refreshChanges();
+						} else if (parsed.type === "mcp_app_tool_call") {
+							const res = await dispatchMcpAppToolCall({
+								appId: typeof parsed.appId === "string" ? parsed.appId : "",
+								toolName: typeof parsed.toolName === "string" ? parsed.toolName : "",
+								args:
+									parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
+										? (parsed.args as Record<string, unknown>)
+										: {},
+								approved: Boolean(parsed.approved),
+								agentDir: this.config.agentDir ?? getAgentDir(),
+								getMcpManager: this.config.getMcpManager,
+							});
+							ws.send(
+								JSON.stringify({
+									type: "mcp_app_tool_result",
+									requestId: parsed.requestId,
+									...res,
+									timestamp: Date.now(),
+								}),
+							);
 						}
 					} catch {}
 				},

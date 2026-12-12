@@ -41,6 +41,77 @@ export type ProjectorInputEvent =
 
 export type ProjectorListener = (type: string, payload: unknown) => void;
 
+export type ProjectorAgentActionState =
+	| "idle"
+	| "browsing"
+	| "clicking"
+	| "scrolling"
+	| "typing"
+	| "thinking"
+	| "loading"
+	| "done";
+
+export interface ProjectorAgentCursor {
+	state: ProjectorAgentActionState;
+	label?: string;
+	x?: number;
+	y?: number;
+	viewportWidth?: number;
+	viewportHeight?: number;
+	toolName?: string;
+	timestamp: number;
+}
+
+/** Infer Browsercast agent cursor state, label, and optional coordinates from a tool call. */
+export function inferAgentCursorFromTool(
+	toolName: string,
+	args: unknown,
+): Omit<ProjectorAgentCursor, "timestamp"> {
+	const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+	const action = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+	const rawX = typeof rec.x === "number" && Number.isFinite(rec.x) ? rec.x : undefined;
+	const rawY = typeof rec.y === "number" && Number.isFinite(rec.y) ? rec.y : undefined;
+	const coords = rawX !== undefined && rawY !== undefined ? { x: rawX, y: rawY } : {};
+
+	if (toolName === "browser") {
+		if (action === "click_element") {
+			return { state: "clicking", label: `Click element #${String(rec.index ?? "")}`, ...coords };
+		}
+		if (action === "open") {
+			return { state: "loading", label: typeof rec.url === "string" ? `Open ${rec.url}` : "Open browser tab" };
+		}
+		if (action === "run_script" || action === "run") {
+			return { state: "browsing", label: action === "run_script" ? "Running bounded script" : "Running browser script" };
+		}
+		if (action === "webmcp_call_tool" || action === "webmcp_list_tools") {
+			return { state: "browsing", label: typeof rec.tool_name === "string" ? `WebMCP: ${rec.tool_name}` : "WebMCP bridge" };
+		}
+		if (action === "vault_fill" || action === "import_cookies" || action === "human_login") {
+			return { state: "typing", label: `Browser auth (${action})` };
+		}
+		return { state: "browsing", label: action ? `Browser: ${action}` : "Browser" };
+	}
+
+	if (toolName === "desktop_control" || toolName === "desktop_accessibility") {
+		if (action.includes("click")) {
+			return { state: "clicking", label: typeof rec.ref === "string" ? `Click ${rec.ref}` : "Desktop click", ...coords };
+		}
+		if (action === "type" || action === "set_value" || action === "press" || action === "press_key") {
+			return { state: "typing", label: typeof rec.ref === "string" ? `Type in ${rec.ref}` : "Desktop typing", ...coords };
+		}
+		if (action.includes("scroll")) {
+			return { state: "scrolling", label: "Desktop scroll", ...coords };
+		}
+		return { state: "browsing", label: action ? `${toolName}: ${action}` : toolName, ...coords };
+	}
+
+	if (toolName === "colab" || toolName === "whatsapp" || toolName === "gmail") {
+		return { state: "browsing", label: action ? `${toolName}: ${action}` : toolName };
+	}
+
+	return { state: "thinking", label: action ? `${toolName}: ${action}` : `Running ${toolName}` };
+}
+
 type RegisteredSource =
 	| { kind: "browser"; id: string; label: string; page: Page; title: string }
 	| { kind: "xvfb"; id: string; label: string; display: string; width: number; height: number; fps: number; title: string };
@@ -173,9 +244,23 @@ export class ProjectorBridge {
 	#lastFrameByPage = new Map<string, { pageId: string; url: string; title: string; data: string; timestamp: number }>();
 	#activity: ProjectorActivityItem[] = [];
 	#changes: ProjectorFileChange[] = [];
+	#cursor: ProjectorAgentCursor = { state: "idle", label: "Idle", timestamp: Date.now() };
 	#cwd = process.cwd();
 	#sessionUnsubscribe: (() => void) | undefined;
 	#boundSession: unknown;
+
+	getAgentCursor(): ProjectorAgentCursor {
+		return { ...this.#cursor };
+	}
+
+	setAgentCursor(update: Partial<ProjectorAgentCursor> & { state: ProjectorAgentActionState }): void {
+		this.#cursor = {
+			...update,
+			state: update.state,
+			timestamp: Date.now(),
+		};
+		this.#emit("projector_cursor", this.#cursor);
+	}
 
 	setCwd(cwd: string): void {
 		this.#cwd = cwd;
@@ -569,12 +654,18 @@ export class ProjectorBridge {
 		if (!event || typeof event !== "object") return;
 		const now = Date.now();
 		if (event.type === "agent_start") {
+			this.setAgentCursor({ state: "thinking", label: "Thinking..." });
 			this.#pushActivity({ id: `agent-${now}`, kind: "agent", title: "Agent turn started", status: "running", timestamp: now });
 		} else if (event.type === "agent_end") {
+			this.setAgentCursor({ state: "done", label: "Done" });
 			this.#pushActivity({ id: `agent-${now}`, kind: "agent", title: "Agent turn finished", status: "done", timestamp: now });
 			void this.refreshChanges();
 		} else if (event.type === "tool_execution_start") {
 			const toolName = String(event.toolName ?? "tool");
+			this.setAgentCursor({
+				...inferAgentCursorFromTool(toolName, event.args),
+				toolName,
+			});
 			this.#pushActivity({
 				id: String(event.toolCallId ?? `tool-${now}`),
 				kind: "tool",
@@ -586,6 +677,11 @@ export class ProjectorBridge {
 		} else if (event.type === "tool_execution_end") {
 			const toolName = String(event.toolName ?? "tool");
 			const isError = Boolean(event.isError);
+			this.setAgentCursor({
+				state: "thinking",
+				label: `${toolName} ${isError ? "failed" : "completed"}`,
+				toolName,
+			});
 			this.#pushActivity({
 				id: `${String(event.toolCallId ?? now)}-end`,
 				kind: "tool",

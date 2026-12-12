@@ -2,6 +2,8 @@
  * Interactive Web Hub Types.
  */
 
+import type { MCPManager } from "../mcp/manager";
+
 export interface HubConfig {
 	port: number;
 	host: string;
@@ -9,6 +11,7 @@ export interface HubConfig {
 	agentDir?: string;
 	sessionId?: string;
 	sessionLabel?: string;
+	getMcpManager?: () => MCPManager | undefined;
 }
 
 export interface BrowsercastSessionInfo {
@@ -33,8 +36,10 @@ export interface HubEventMessage {
 		| "projector_sessions"
 		| "projector_pages"
 		| "projector_frame"
+		| "projector_cursor"
 		| "projector_activity"
-		| "projector_changes";
+		| "projector_changes"
+		| "mcp_app_tool_result";
 	payload: unknown;
 	timestamp: number;
 }

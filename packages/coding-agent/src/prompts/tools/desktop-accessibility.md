@@ -3,7 +3,8 @@ OS-Native Desktop Accessibility Tool powered by agent-desktop (AT-SPI on Linux, 
 <instruction>
 - Provides sub-15ms deterministic UI tree inspection and headless semantic interactions without moving the physical mouse cursor.
 - Actions:
-  - `snapshot`: Inspect the accessibility tree of active windows or a target app/window title (`target`). Returns hierarchical element nodes with ref IDs (`@<snapshot_id>:e<N>`), roles, names, values, states, and available actions.
+  - `snapshot`: Inspect the accessibility tree of active windows or a target app/window title (`target`). Pass `diff: true` on subsequent calls for the same app/window to return only added, removed, and changed nodes instead of the full tree. Returns hierarchical element nodes with ref IDs (`@<snapshot_id>:e<N>`), roles, names, values, states, and available actions.
+  - `app_policy`: View or manage persisted per-app consent policies (`policy_action: "list" | "get" | "set" | "remove"`, `app`, `policy_decision: "allow" | "ask" | "deny"`). Sensitive apps default to `"ask"` before mutating actions.
   - `click`: Headless click on element ref ID (`ref: "@s1:e5"`). Does not move the mouse pointer.
   - `type`: Type text into an element ref ID (`ref: "@s1:e5"`, `text: "hello"`).
   - `set_value`: Set an input, slider, or combobox value directly.

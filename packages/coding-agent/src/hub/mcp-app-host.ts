@@ -12,6 +12,10 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@aryee337/aery-utils";
+import { MCPManager } from "../mcp/manager";
+import { createMCPToolName } from "../mcp/tool-bridge";
+
+export const MAX_MCP_APP_TOOL_ARGS_BYTES = 64 * 1024;
 
 export const MCP_APP_CSP =
 	"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
@@ -201,6 +205,31 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
     }
     .mcp-title { font-weight: 600; font-size: 15px; }
     .mcp-meta { color: #8b949e; font-family: monospace; font-size: 12px; }
+    .mcp-approval-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: rgba(251, 191, 36, 0.12);
+      border-bottom: 1px solid #d29922;
+      font-size: 13px;
+    }
+    .mcp-approval-bar.open { display: flex; }
+    .mcp-approval-text { font-family: monospace; word-break: break-word; }
+    .mcp-approval-actions { display: flex; gap: 8px; flex-shrink: 0; }
+    .mcp-btn {
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #e6edf3;
+      background: #21262d;
+    }
+    .mcp-btn.allow { border-color: #3fb950; color: #3fb950; }
+    .mcp-btn.deny { border-color: #f85149; color: #f85149; }
     iframe {
       display: block;
       width: 100%;
@@ -223,6 +252,14 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
       <div class="mcp-title">${safeTitle}</div>
       <div class="mcp-meta">server=${safeServer} | partition=${safePartition}</div>
     </div>
+    <div id="mcp-approval-bar" class="mcp-approval-bar" role="dialog" aria-label="MCP Tool Approval">
+      <div id="mcp-approval-text" class="mcp-approval-text"></div>
+      <div class="mcp-approval-actions">
+        <button id="mcp-approve-once" class="mcp-btn allow" type="button">Allow Once</button>
+        <button id="mcp-approve-session" class="mcp-btn allow" type="button">Allow for Session</button>
+        <button id="mcp-deny" class="mcp-btn deny" type="button">Deny</button>
+      </div>
+    </div>
     <iframe
       id="mcp-app-frame"
       sandbox="allow-scripts"
@@ -236,7 +273,97 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
       const cfg = ${bridgeConfigJson};
       const frame = document.getElementById("mcp-app-frame");
       const status = document.getElementById("mcp-status");
+      const approvalBar = document.getElementById("mcp-approval-bar");
+      const approvalText = document.getElementById("mcp-approval-text");
+      const approveOnceBtn = document.getElementById("mcp-approve-once");
+      const approveSessionBtn = document.getElementById("mcp-approve-session");
+      const denyBtn = document.getElementById("mcp-deny");
       const storageKey = "aery:" + cfg.storagePartition + ":state";
+
+      let ws = null;
+      let sessionApproved = false;
+      let nextReqSeq = 1;
+      const pendingRpc = new Map();
+      const approvalQueue = [];
+      let activeApproval = null;
+
+      function ensureWs(onReady) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          onReady();
+          return;
+        }
+        if (ws && ws.readyState === WebSocket.CONNECTING) {
+          ws.addEventListener("open", onReady, { once: true });
+          return;
+        }
+        const proto = location.protocol === "https:" ? "wss://" : "ws://";
+        ws = new WebSocket(proto + location.host + "/ws");
+        ws.addEventListener("open", onReady, { once: true });
+        ws.addEventListener("message", function (ev) {
+          let msg = null;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (!msg || msg.type !== "mcp_app_tool_result") return;
+          const entry = pendingRpc.get(msg.requestId);
+          if (!entry) return;
+          pendingRpc.delete(msg.requestId);
+          if (msg.ok) {
+            if (status) status.textContent = "Executed " + cfg.mcpServer + "." + msg.tool;
+            reply(entry.origId, { ok: true, server: msg.server, tool: msg.tool, text: msg.text, result: msg.result });
+          } else {
+            if (status) status.textContent = "MCP tool error [" + (msg.code || "ERR") + "]: " + (msg.error || "failed");
+            reply(entry.origId, undefined, { code: -32000, message: String(msg.error || "MCP tool failed") });
+          }
+        });
+      }
+
+      function dispatchToolCall(origId, toolName, args) {
+        const requestId = "mcp-req-" + (nextReqSeq++);
+        pendingRpc.set(requestId, { origId: origId });
+        ensureWs(function () {
+          try {
+            ws.send(JSON.stringify({
+              type: "mcp_app_tool_call",
+              requestId: requestId,
+              appId: cfg.id,
+              toolName: toolName,
+              args: args,
+              approved: true
+            }));
+          } catch (err) {
+            pendingRpc.delete(requestId);
+            reply(origId, undefined, { code: -32000, message: String(err) });
+          }
+        });
+      }
+
+      function showNextApproval() {
+        if (activeApproval || approvalQueue.length === 0) return;
+        activeApproval = approvalQueue.shift();
+        const preview = JSON.stringify(activeApproval.args || {}).slice(0, 120);
+        if (approvalText) {
+          approvalText.textContent = "Allow " + cfg.mcpServer + "." + activeApproval.toolName + "(" + preview + ")?";
+        }
+        if (approvalBar) approvalBar.classList.add("open");
+      }
+
+      function finishApproval(action) {
+        const current = activeApproval;
+        activeApproval = null;
+        if (approvalBar) approvalBar.classList.remove("open");
+        if (!current) return;
+        if (action === "session") sessionApproved = true;
+        if (action === "once" || action === "session") {
+          dispatchToolCall(current.origId, current.toolName, current.args);
+        } else {
+          if (status) status.textContent = "Denied MCP tool call: " + current.toolName;
+          reply(current.origId, undefined, { code: -32001, message: "User denied MCP tool call." });
+        }
+        showNextApproval();
+      }
+
+      approveOnceBtn && approveOnceBtn.addEventListener("click", function () { finishApproval("once"); });
+      approveSessionBtn && approveSessionBtn.addEventListener("click", function () { finishApproval("session"); });
+      denyBtn && denyBtn.addEventListener("click", function () { finishApproval("deny"); });
 
       function reply(id, result, error) {
         if (!frame || !frame.contentWindow || id === undefined) return;
@@ -252,12 +379,13 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
         if (!data || typeof data !== "object" || data.jsonrpc !== "2.0") return;
 
         if (data.method === "ui/initialize") {
+          ensureWs(function () {});
           reply(data.id, {
             protocolVersion: "2026-01-26",
             hostInfo: { name: "Aery WebHub", version: "1.0.0" },
             hostCapabilities: {
               openLinks: false,
-              serverTools: false,
+              serverTools: true,
               storagePartition: cfg.storagePartition
             },
             appInfo: {
@@ -295,9 +423,26 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
           return;
         }
 
-        if (data.method === "ui/message" || data.method === "tools/call") {
+        if (data.method === "tools/call") {
+          const p = (data.params && typeof data.params === "object") ? data.params : {};
+          const toolName = typeof p.name === "string" ? p.name : (typeof p.toolName === "string" ? p.toolName : "");
+          const toolArgs = (p.arguments && typeof p.arguments === "object" && !Array.isArray(p.arguments)) ? p.arguments : {};
+          if (!toolName) {
+            reply(data.id, undefined, { code: -32602, message: "Missing params.name for tools/call" });
+            return;
+          }
+          if (sessionApproved) {
+            dispatchToolCall(data.id, toolName, toolArgs);
+          } else {
+            approvalQueue.push({ origId: data.id, toolName: toolName, args: toolArgs });
+            showNextApproval();
+          }
+          return;
+        }
+
+        if (data.method === "ui/message") {
           if (status) {
-            status.textContent = "Relayed " + data.method + " (" + cfg.mcpServer + ")";
+            status.textContent = "Relayed ui/message (" + cfg.mcpServer + ")";
           }
           reply(data.id, { acknowledged: true, queued: true });
           return;
@@ -312,4 +457,132 @@ export function renderMcpAppHostShell(meta: McpAppMeta): string {
 </body>
 </html>
 `;
+}
+
+export type McpAppToolRelayResult =
+	| { ok: true; server: string; tool: string; result: unknown; text: string }
+	| { ok: false; code: string; error: string };
+
+interface RelayMcpToolRecord {
+	name: string;
+	mcpToolName?: string;
+	mcpServerName?: string;
+	execute(
+		toolCallId: string,
+		params: unknown,
+		onUpdate: undefined,
+		ctx: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<{ content?: Array<{ type: string; text?: string }>; details?: unknown }>;
+}
+
+/**
+ * Dispatch a sandboxed MCP App `tools/call` strictly scoped to the app's own
+ * bound `mcpServer` and guarded by explicit host approval + argument size cap.
+ */
+export async function dispatchMcpAppToolCall(input: {
+	appId: string;
+	toolName: string;
+	args?: Record<string, unknown>;
+	approved?: boolean;
+	agentDir?: string;
+	getMcpManager?: () => MCPManager | undefined;
+}): Promise<McpAppToolRelayResult> {
+	const bundle = readMcpAppBundle(input.appId, input.agentDir);
+	if (!bundle) {
+		return { ok: false, code: "APP_NOT_FOUND", error: `MCP App ${JSON.stringify(input.appId)} not found.` };
+	}
+
+	const toolName = (input.toolName ?? "").trim();
+	if (!toolName || toolName.length > 128) {
+		return { ok: false, code: "INVALID_TOOL_NAME", error: "MCP tool name must be 1-128 characters." };
+	}
+
+	const args = input.args ?? {};
+	if (typeof args !== "object" || Array.isArray(args)) {
+		return { ok: false, code: "INVALID_ARGS", error: "MCP tool arguments must be a plain object." };
+	}
+	let argsBytes = 0;
+	try {
+		argsBytes = Buffer.byteLength(JSON.stringify(args), "utf8");
+	} catch {
+		return { ok: false, code: "INVALID_ARGS", error: "MCP tool arguments must be JSON-serializable." };
+	}
+	if (argsBytes > MAX_MCP_APP_TOOL_ARGS_BYTES) {
+		return {
+			ok: false,
+			code: "ARGS_TOO_LARGE",
+			error: `MCP tool arguments (${argsBytes} bytes) exceed ${MAX_MCP_APP_TOOL_ARGS_BYTES} bytes.`,
+		};
+	}
+
+	// Reject cross-server prefixed calls (`mcp__otherServer__tool`)
+	const boundServer = bundle.meta.mcpServer;
+	const prefixMatch = /^mcp__([^_]+(?:_[^_]+)*)__/.exec(toolName);
+	if (prefixMatch && prefixMatch[1].toLowerCase() !== boundServer.toLowerCase()) {
+		return {
+			ok: false,
+			code: "CROSS_SERVER_DENIED",
+			error: `MCP App "${bundle.meta.id}" is bound to server "${boundServer}" and cannot call tools on "${prefixMatch[1]}".`,
+		};
+	}
+
+	if (!input.approved) {
+		return {
+			ok: false,
+			code: "APPROVAL_REQUIRED",
+			error: "User approval required in MCP App host before executing MCP tool calls.",
+		};
+	}
+
+	const manager = input.getMcpManager?.() ?? MCPManager.instance();
+	if (!manager) {
+		return {
+			ok: false,
+			code: "MCP_UNAVAILABLE",
+			error: "MCPManager is not initialized in this session.",
+		};
+	}
+
+	const managedTools = manager.getTools() as unknown as RelayMcpToolRecord[];
+	const expectedPrefixed = createMCPToolName(boundServer, toolName);
+	const found = managedTools.find(t => {
+		const srv = (t.mcpServerName ?? "").trim();
+		if (srv.toLowerCase() !== boundServer.toLowerCase()) return false;
+		return (
+			t.mcpToolName === toolName ||
+			t.name === toolName ||
+			t.name === expectedPrefixed ||
+			(t.mcpToolName ?? "").toLowerCase() === toolName.toLowerCase()
+		);
+	});
+
+	if (!found) {
+		return {
+			ok: false,
+			code: "TOOL_NOT_FOUND",
+			error: `Tool "${toolName}" is not registered on MCP server "${boundServer}".`,
+		};
+	}
+
+	try {
+		const execRes = await found.execute(`mcp-app-${Date.now()}`, args, undefined, {});
+		const text = (execRes?.content ?? [])
+			.filter(c => c.type === "text" && typeof c.text === "string")
+			.map(c => c.text)
+			.join("\n");
+		return {
+			ok: true,
+			server: boundServer,
+			tool: found.mcpToolName || found.name,
+			result: execRes,
+			text,
+		};
+	} catch (err) {
+		return {
+			ok: false,
+			code: "EXECUTION_ERROR",
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
 }

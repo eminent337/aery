@@ -136,6 +136,65 @@ export function renderProjectorHtml(): string {
     outline: none;
   }
   #screen.interactive { cursor: pointer; border-color: var(--warn); }
+  .agent-pill {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 20;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.3rem 0.65rem;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 0.76rem;
+    font-weight: 600;
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+  }
+  .agent-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .agent-pill.state-idle .agent-dot { background: var(--muted); }
+  .agent-pill.state-done .agent-dot { background: var(--ok); }
+  .agent-pill.state-thinking .agent-dot { background: #a78bfa; }
+  .agent-pill.state-browsing .agent-dot,
+  .agent-pill.state-loading .agent-dot { background: var(--accent); }
+  .agent-pill.state-clicking .agent-dot,
+  .agent-pill.state-typing .agent-dot,
+  .agent-pill.state-scrolling .agent-dot { background: var(--warn); }
+  .agent-cursor {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 21;
+    pointer-events: none;
+    display: none;
+    transition: transform 0.14s ease-out;
+  }
+  .agent-cursor-ring {
+    position: absolute;
+    top: -10px;
+    left: -10px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid var(--warn);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .agent-cursor.clicking .agent-cursor-ring {
+    animation: agent-click-pulse 0.55s ease-out;
+  }
+  @keyframes agent-click-pulse {
+    0% { transform: scale(0.4); opacity: 0.95; }
+    100% { transform: scale(1.7); opacity: 0; }
+  }
   #empty-screen {
     color: var(--muted);
     text-align: center;
@@ -284,6 +343,13 @@ export function renderProjectorHtml(): string {
 </header>
 <main id="layout">
   <section id="stage" class="stage">
+    <div id="agent-status-pill" class="agent-pill state-idle"><span class="agent-dot"></span><span id="agent-status-text">Idle</span></div>
+    <div id="agent-cursor" class="agent-cursor" aria-hidden="true">
+      <div class="agent-cursor-ring"></div>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="#38bdf8" stroke="#0f172a" stroke-width="1.8">
+        <path d="M4 3l15 9-6.5 1.8L10 20.5z" />
+      </svg>
+    </div>
     <img id="screen" tabindex="0" draggable="false" alt="Agent Viewport" />
     <div id="empty-screen">Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.</div>
   </section>
@@ -321,6 +387,9 @@ export function renderProjectorHtml(): string {
   const changesEl = document.getElementById('changes-list');
   const layoutEl = document.getElementById('layout');
   const stageEl = document.getElementById('stage');
+  const agentStatusPill = document.getElementById('agent-status-pill');
+  const agentStatusText = document.getElementById('agent-status-text');
+  const agentCursorEl = document.getElementById('agent-cursor');
   const sidebarEl = document.getElementById('sidebar');
   const collapseBtn = document.getElementById('collapse-btn');
   const collapseStrip = document.getElementById('collapse-strip');
@@ -444,7 +513,40 @@ export function renderProjectorHtml(): string {
         if (msg.payload.url) urlBar.textContent = msg.payload.url;
       } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
       else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
+      else if (msg.type === 'projector_cursor') renderAgentCursor(msg.payload || {});
     });
+  }
+
+  function renderAgentCursor(cursor) {
+    if (!agentStatusPill || !agentStatusText || !agentCursorEl) return;
+    const state = String((cursor && cursor.state) || 'idle');
+    const prettyState = state.charAt(0).toUpperCase() + state.slice(1);
+    const label = cursor && cursor.label ? String(cursor.label) : '';
+    agentStatusPill.className = 'agent-pill state-' + state;
+    agentStatusText.textContent = label && label.toLowerCase() !== state ? (prettyState + ' - ' + label) : prettyState;
+
+    const hasCoords = cursor && typeof cursor.x === 'number' && typeof cursor.y === 'number' && isFinite(cursor.x) && isFinite(cursor.y);
+    if (!hasCoords || state === 'idle' || state === 'done') {
+      agentCursorEl.style.display = 'none';
+      agentCursorEl.classList.remove('clicking');
+      return;
+    }
+
+    const refEl = (screen && screen.style.display !== 'none' && screen.clientWidth > 0) ? screen : stageEl;
+    const stageRect = stageEl.getBoundingClientRect();
+    const refRect = refEl.getBoundingClientRect();
+    const normX = (cursor.x >= 0 && cursor.x <= 1) ? cursor.x : (cursor.x / (cursor.viewportWidth || refRect.width || 1280));
+    const normY = (cursor.y >= 0 && cursor.y <= 1) ? cursor.y : (cursor.y / (cursor.viewportHeight || refRect.height || 720));
+    const px = Math.max(0, Math.min(stageRect.width - 12, (refRect.left - stageRect.left) + normX * refRect.width));
+    const py = Math.max(0, Math.min(stageRect.height - 12, (refRect.top - stageRect.top) + normY * refRect.height));
+
+    agentCursorEl.style.display = 'block';
+    agentCursorEl.style.transform = 'translate(' + Math.round(px) + 'px, ' + Math.round(py) + 'px)';
+    agentCursorEl.classList.remove('clicking');
+    if (state === 'clicking') {
+      void agentCursorEl.offsetWidth;
+      agentCursorEl.classList.add('clicking');
+    }
   }
 
   function applyControlUi(enabled) {

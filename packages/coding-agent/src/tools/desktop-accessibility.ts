@@ -21,6 +21,12 @@ import type {
 	ToolApprovalDecision,
 } from "@aryee337/aery-core";
 import * as z from "zod/v4";
+import {
+	type AxTreeNodeLike,
+	DesktopAppPolicyStore,
+	diffAccessibilityTrees,
+	formatAccessibilityDiffMarkdown,
+} from "./desktop-policy";
 
 const execFileAsync = promisify(execFile);
 
@@ -79,6 +85,7 @@ export const desktopAccessibilitySchema = z.object({
 			"list_windows",
 			"list_apps",
 			"wait",
+			"app_policy",
 		])
 		.describe("Accessibility action to execute via native OS accessibility tree."),
 
@@ -161,6 +168,21 @@ export const desktopAccessibilitySchema = z.object({
 		.number()
 		.optional()
 		.describe("Timeout in milliseconds for the operation (default: 10000)."),
+
+	diff: z
+		.boolean()
+		.optional()
+		.describe("For snapshot: return compact accessibility tree diff against previous snapshot for the same app/window (default: false)."),
+
+	policy_action: z
+		.enum(["list", "get", "set", "remove"] as const)
+		.optional()
+		.describe("Operation for action='app_policy'."),
+
+	policy_decision: z
+		.enum(["allow", "ask", "deny"] as const)
+		.optional()
+		.describe("Decision for action='app_policy' with policy_action='set'."),
 });
 
 export type DesktopAccessibilityParams = z.infer<typeof desktopAccessibilitySchema>;
@@ -306,9 +328,12 @@ export class DesktopAccessibilityTool implements AgentTool<typeof desktopAccessi
 	readonly loadMode = "discoverable" as const;
 
 	private readonly session?: any;
+	readonly #policyStore: DesktopAppPolicyStore;
+	readonly #lastSnapshots = new Map<string, AxTreeNodeLike>();
 
-	constructor(session?: any) {
+	constructor(session?: any, policyFilePath?: string) {
 		this.session = session;
+		this.#policyStore = new DesktopAppPolicyStore(policyFilePath);
 	}
 
 	static createIf(session?: any): DesktopAccessibilityTool | null {
@@ -322,6 +347,22 @@ export class DesktopAccessibilityTool implements AgentTool<typeof desktopAccessi
 		_onUpdate?: AgentToolUpdateCallback,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult> {
+		if (params.action === "app_policy") {
+			return this.#handleAppPolicy(params);
+		}
+
+		const targetApp = params.app || params.target;
+		const policyCheck = await this.#policyStore.checkAction(targetApp, params.action, {
+			ui: _context?.ui,
+			signal,
+		});
+		if (!policyCheck.allowed) {
+			return {
+				content: [{ type: "text", text: policyCheck.reason || `Blocked by desktop app policy (${policyCheck.decision}).` }],
+				isError: true,
+			};
+		}
+
 		const binary = resolveAgentDesktopBinary();
 		if (!binary) {
 			return {
@@ -340,7 +381,6 @@ export class DesktopAccessibilityTool implements AgentTool<typeof desktopAccessi
 			args.push("--headed");
 		}
 
-		const targetApp = params.app || params.target;
 		let resolvedWindowId = params.window_id;
 		if (!resolvedWindowId && targetApp) {
 			resolvedWindowId = (await resolveAccessibilityTarget(binary, targetApp)) ?? undefined;
@@ -660,9 +700,18 @@ export class DesktopAccessibilityTool implements AgentTool<typeof desktopAccessi
 			if (params.action === "snapshot" && envelope.data?.tree) {
 				const snapshotId = envelope.data.snapshot_id;
 				const refCount = envelope.data.ref_count ?? 0;
-				const app = envelope.data.app || "Desktop";
-				const treeMd = formatTreeMarkdown(compactAccessibilityTree(envelope.data.tree));
-				displayText = `### Accessibility Tree: ${app} (Snapshot: \`${snapshotId}\`, ${refCount} interactive elements)\n\n${treeMd}`;
+				const app = envelope.data.app || targetApp || "Desktop";
+				const compacted = compactAccessibilityTree(envelope.data.tree) as AxTreeNodeLike;
+				const cacheKey = String(resolvedWindowId || targetApp || app || "desktop").trim().toLowerCase();
+				const prevTree = this.#lastSnapshots.get(cacheKey);
+				this.#lastSnapshots.set(cacheKey, compacted);
+				if (params.diff && prevTree) {
+					const diff = diffAccessibilityTrees(prevTree, compacted);
+					displayText = formatAccessibilityDiffMarkdown(diff, { app, snapshotId });
+				} else {
+					const treeMd = formatTreeMarkdown(compacted);
+					displayText = `### Accessibility Tree: ${app} (Snapshot: \`${snapshotId}\`, ${refCount} interactive elements)\n\n${treeMd}`;
+				}
 			} else if (params.action === "list_windows" && Array.isArray(envelope.data)) {
 				const list = envelope.data
 					.map(
@@ -706,5 +755,54 @@ export class DesktopAccessibilityTool implements AgentTool<typeof desktopAccessi
 				isError: true,
 			};
 		}
+	}
+
+	#handleAppPolicy(params: DesktopAccessibilityParams): AgentToolResult {
+		const sub = params.policy_action ?? "list";
+		const target = (params.app || params.target || "").trim();
+		if (sub === "list") {
+			const entries = this.#policyStore.listPolicies();
+			return {
+				content: [{ type: "text", text: JSON.stringify({ policies: entries }, null, 2) }],
+				isError: false,
+			};
+		}
+		if (!target) {
+			return {
+				content: [{ type: "text", text: `Error: 'app' or 'target' is required for policy_action='${sub}'.` }],
+				isError: true,
+			};
+		}
+		if (sub === "get") {
+			const policy = this.#policyStore.getPolicy(target);
+			return {
+				content: [{ type: "text", text: JSON.stringify(policy, null, 2) }],
+				isError: false,
+			};
+		}
+		if (sub === "set") {
+			if (!params.policy_decision) {
+				return {
+					content: [{ type: "text", text: "Error: 'policy_decision' ('allow' | 'ask' | 'deny') is required for policy_action='set'." }],
+					isError: true,
+				};
+			}
+			const saved = this.#policyStore.setPolicy(target, params.policy_decision);
+			return {
+				content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
+				isError: false,
+			};
+		}
+		if (sub === "remove") {
+			const removed = this.#policyStore.removePolicy(target);
+			return {
+				content: [{ type: "text", text: JSON.stringify({ app: target.toLowerCase(), removed }, null, 2) }],
+				isError: false,
+			};
+		}
+		return {
+			content: [{ type: "text", text: `Unsupported policy_action: ${String(sub)}` }],
+			isError: true,
+		};
 	}
 }

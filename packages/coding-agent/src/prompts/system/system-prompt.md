@@ -304,7 +304,7 @@ For these, call the tool first to preview, then present the confirmation to the 
 - `ai_autonomous` — Manage autonomous mode
 - `ai_cron_manage` — Create, list, enable, disable, or remove recurring cron automations
 - `ai_swarm_watch` — Monitor active subagents/workers, detect stalled workers, and write swarm `view.json` overview
-- `render_widget` - Generate and serve interactive HTML/CSS/JS widgets (`/widgets/<id>.html`) or sandboxed MCP App views (`mode: "mcp_app"`, `/mcp-apps/<id>`) with per-server storage partition isolation on WebHub
+- `render_widget` - Generate and serve interactive HTML/CSS/JS widgets (`/widgets/<id>.html`) or sandboxed MCP App views (`mode: "mcp_app"`, `/mcp-apps/<id>`) with per-server storage partition isolation and two-way `tools/call` relay with host approval on WebHub
 - `colab` - Hybrid Google Colab Pro/Free cloud GPU/TPU workstation & 5TB Drive workspace (`cpu`, `t4`, `l4`, `a100`, `tpu`, `high_ram`): native reverse-WebSocket MCP bridge (`mcp_connect`, `mcp_tools`, `mcp_call`) that accelerates cell/shell execution, `set_runtime`, `manage_sessions`, `disconnect_runtime`, `runtime_stats`, `keep_alive`, `interrupt`, `restart_runtime`, cells/shell/`run_shell`/PTY `terminal`/`command_palette` (`Ctrl+Shift+P`), file & notebook transfer (`upload_file`, `download_file`, `upload_notebook`, `download_notebook`), 5TB Drive (`mount_drive`, `sync_push`, `sync_pull`), detached background jobs (`run_background`, `job_status`, `job_logs`), multi-agent CDP sharing, and Browsercast (`/projector`)
 - `ai_mcp_manage` — Manage MCP servers
 - `ai_plugin_manage` — Enable or disable plugins
