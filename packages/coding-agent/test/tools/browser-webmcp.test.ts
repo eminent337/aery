@@ -204,4 +204,103 @@ describe("browser webmcp guest bridge", () => {
 			toolArgs: { text: "hello" },
 		});
 	});
+
+	test("supports Chromium 145+ native WebMCP.enable / toolsAdded / Page.getFrameTree / toolResponded flow", async () => {
+		const listeners = new Map<string, Array<(payload: unknown) => void>>();
+		const cdpCalls: Array<{ method: string; params?: unknown }> = [];
+		const emit = (ev: string, payload: unknown) => {
+			for (const cb of listeners.get(ev) ?? []) cb(payload);
+		};
+
+		const page: WebMcpPageLike = {
+			url: () => "https://modern.example.com/app",
+			frames: () => [{ url: () => "https://modern.example.com/app" }],
+			createCDPSession: async () => ({
+				on: (ev: string, cb: (payload: unknown) => void) => {
+					const list = listeners.get(ev) ?? [];
+					list.push(cb);
+					listeners.set(ev, list);
+				},
+				off: (ev: string, cb: (payload: unknown) => void) => {
+					const list = listeners.get(ev) ?? [];
+					listeners.set(
+						ev,
+						list.filter(item => item !== cb),
+					);
+				},
+				send: async (method: string, params?: unknown) => {
+					cdpCalls.push({ method, params });
+					if (method === "WebMCP.enable") {
+						queueMicrotask(() => {
+							emit("WebMCP.toolsAdded", {
+								tools: [{ name: "sum_items", description: "Sum items" }],
+							});
+						});
+						return {};
+					}
+					if (method === "Page.getFrameTree") {
+						return { frameTree: { frame: { id: "FRAME-145" } } };
+					}
+					if (method === "WebMCP.invokeTool") {
+						queueMicrotask(() => {
+							emit("WebMCP.toolResponded", {
+								callId: "call-145",
+								output: { total: 99 },
+							});
+						});
+						return { callId: "call-145" };
+					}
+					throw new Error(`'${method}' wasn't found`);
+				},
+				detach: async () => undefined,
+			}),
+			evaluate: async () => {
+				throw new Error("Should not hit page fallback when Chromium 145+ CDP succeeds");
+			},
+		};
+
+		const listed = await listPageWebMcpTools(page);
+		expect(listed.source).toBe("cdp");
+		expect(listed.tools.map(t => t.name)).toEqual(["sum_items"]);
+
+		const called = await callPageWebMcpTool(page, "sum_items", { values: [40, 59] });
+		expect(called.source).toBe("cdp");
+		expect(called.result).toEqual({ total: 99 });
+		expect(cdpCalls.some(c => c.method === "WebMCP.invokeTool" && (c.params as { frameId?: string })?.frameId === "FRAME-145")).toBe(true);
+	});
+
+	test("falls back cleanly from Chromium 145+ WebMCP 'Tool not found' error to page controller", async () => {
+		const page: WebMcpPageLike = {
+			url: () => "http://127.0.0.1:4123/app",
+			frames: () => [{ url: () => "http://127.0.0.1:4123/app" }],
+			createCDPSession: async () => ({
+				on: () => undefined,
+				off: () => undefined,
+				send: async (method: string) => {
+					if (method === "WebMCP.enable") return {};
+					if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "MAIN" } } };
+					if (method === "WebMCP.invokeTool") {
+						throw new Error("Protocol error (WebMCP.invokeTool): Tool not found");
+					}
+					throw new Error(`'${method}' wasn't found`);
+				},
+				detach: async () => undefined,
+			}),
+			evaluate: async (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => {
+				const prevWin = (globalThis as { __webmcp__?: unknown }).__webmcp__;
+				(globalThis as { __webmcp__?: unknown }).__webmcp__ = {
+					callTool: async (name: string, a: Record<string, unknown>) => ({ via: "window.__webmcp__", name, a }),
+				};
+				try {
+					return await fn(...args);
+				} finally {
+					(globalThis as { __webmcp__?: unknown }).__webmcp__ = prevWin;
+				}
+			},
+		};
+
+		const res = await callPageWebMcpTool(page, "custom_js_tool", { x: 1 });
+		expect(res.source).toBe("page");
+		expect(res.result).toEqual({ via: "window.__webmcp__", name: "custom_js_tool", a: { x: 1 } });
+	});
 });

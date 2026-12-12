@@ -70,6 +70,10 @@ export interface WebMcpToolDef {
 export interface WebMcpCdpSessionLike {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	send(method: any, params?: any): Promise<any>;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	on?(event: any, listener: (payload: any) => void): unknown;
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	off?(event: any, listener: (payload: any) => void): unknown;
 	detach?: () => Promise<void>;
 }
 
@@ -288,10 +292,12 @@ function sanitizeToolList(rawTools: unknown): WebMcpToolDef[] {
 
 function isUnsupportedCdpError(err: unknown): boolean {
 	const msg = err instanceof Error ? err.message : String(err);
-	return /wasn't found|not found|unsupported|unknown method|not supported|not implemented/i.test(msg);
+	return /wasn't found|not found|unsupported|unknown method|not supported|not implemented|domain is not enabled|invalid parameters/i.test(
+		msg,
+	);
 }
 
-/** Discover WebMCP tools registered on the active page via CDP `WebMCP.listTools` or `navigator.modelContext`. */
+/** Discover WebMCP tools registered on the active page via Chromium 145+ CDP `WebMCP.enable` (`toolsAdded`), legacy `WebMCP.listTools`, or `navigator.modelContext`. */
 export async function listPageWebMcpTools(page: WebMcpPageLike): Promise<WebMcpListResult> {
 	const urls = collectFrameUrls(page);
 	assertWebMcpAllowedUrls(urls);
@@ -301,10 +307,53 @@ export async function listPageWebMcpTools(page: WebMcpPageLike): Promise<WebMcpL
 		let cdp: WebMcpCdpSessionLike | undefined;
 		try {
 			cdp = await page.createCDPSession();
-			const res = (await cdp.send("WebMCP.listTools")) as Record<string, unknown> | undefined;
-			const tools = sanitizeToolList(res?.tools ?? res);
-			validateWebMcpPayload(tools);
-			return { origin, source: tools.length ? "cdp" : "none", tools };
+			const collectedCdpTools: unknown[] = [];
+			const onToolsAdded = (payload: { tools?: unknown } | undefined) => {
+				if (Array.isArray(payload?.tools)) {
+					collectedCdpTools.push(...payload.tools);
+				}
+			};
+
+			let enableSucceeded = false;
+			if (typeof cdp.on === "function") {
+				cdp.on("WebMCP.toolsAdded", onToolsAdded);
+			}
+			try {
+				const enableRes = await cdp.send("WebMCP.enable");
+				if (enableRes !== undefined && enableRes !== null) {
+					enableSucceeded = true;
+				}
+				if (enableSucceeded && typeof cdp.on === "function") {
+					await new Promise(resolve => setTimeout(resolve, 120));
+				}
+			} catch (enableErr) {
+				if (!isUnsupportedCdpError(enableErr)) {
+					throw enableErr;
+				}
+			} finally {
+				if (typeof cdp.off === "function") {
+					cdp.off("WebMCP.toolsAdded", onToolsAdded);
+				}
+			}
+
+			if (collectedCdpTools.length > 0) {
+				const tools = sanitizeToolList(collectedCdpTools);
+				validateWebMcpPayload(tools);
+				return { origin, source: "cdp", tools };
+			}
+
+			try {
+				const res = (await cdp.send("WebMCP.listTools")) as Record<string, unknown> | undefined;
+				const tools = sanitizeToolList(res?.tools ?? res);
+				if (tools.length > 0) {
+					validateWebMcpPayload(tools);
+					return { origin, source: "cdp", tools };
+				}
+			} catch (listErr) {
+				if (!isUnsupportedCdpError(listErr)) {
+					throw listErr;
+				}
+			}
 		} catch (err) {
 			if (!isUnsupportedCdpError(err)) {
 				throw err;
@@ -390,11 +439,86 @@ export async function callPageWebMcpTool(
 		let cdp: WebMcpCdpSessionLike | undefined;
 		try {
 			cdp = await page.createCDPSession();
-			const cdpResult = await withTimeout(
-				cdp.send("WebMCP.invokeTool", { name, arguments: args }),
-			);
-			validateWebMcpPayload(cdpResult);
-			return { origin, toolName: name, source: "cdp", result: cdpResult };
+			try {
+				await cdp.send("WebMCP.enable");
+			} catch (enableErr) {
+				if (!isUnsupportedCdpError(enableErr)) {
+					throw enableErr;
+				}
+			}
+
+			let frameId: string | undefined;
+			try {
+				const tree = (await cdp.send("Page.getFrameTree")) as
+					| { frameTree?: { frame?: { id?: unknown } } }
+					| undefined;
+				if (typeof tree?.frameTree?.frame?.id === "string" && tree.frameTree.frame.id) {
+					frameId = tree.frameTree.frame.id;
+				}
+			} catch {
+				// Optional on non-Chromium mock CDP sessions
+			}
+
+			const respondedEvents: Array<Record<string, unknown>> = [];
+			let resolveWaiter: ((ev: Record<string, unknown>) => void) | undefined;
+			let pendingCallId: string | undefined;
+			const onToolResponded = (payload: Record<string, unknown>) => {
+				if (!payload || typeof payload !== "object") return;
+				if (pendingCallId && payload.callId === pendingCallId && resolveWaiter) {
+					const fn = resolveWaiter;
+					resolveWaiter = undefined;
+					fn(payload);
+					return;
+				}
+				respondedEvents.push(payload);
+			};
+
+			if (typeof cdp.on === "function") {
+				cdp.on("WebMCP.toolResponded", onToolResponded);
+			}
+			try {
+				const invokeParams = frameId
+					? { frameId, toolName: name, input: args }
+					: { name, arguments: args };
+				const rawCdpResult = await withTimeout(cdp.send("WebMCP.invokeTool", invokeParams));
+
+				let finalResult: unknown = rawCdpResult;
+				if (
+					rawCdpResult &&
+					typeof rawCdpResult === "object" &&
+					typeof (rawCdpResult as { callId?: unknown }).callId === "string" &&
+					(rawCdpResult as { output?: unknown }).output === undefined &&
+					(rawCdpResult as { result?: unknown }).result === undefined &&
+					typeof cdp.on === "function"
+				) {
+					const callId = String((rawCdpResult as { callId: string }).callId);
+					pendingCallId = callId;
+					const buffered = respondedEvents.find(ev => ev.callId === callId);
+					const ev =
+						buffered ??
+						(await withTimeout(
+							new Promise<Record<string, unknown>>(resolve => {
+								resolveWaiter = resolve;
+							}),
+						).catch(async err => {
+							await cdp?.send("WebMCP.cancelInvocation", { callId }).catch(() => undefined);
+							throw err;
+						}));
+					if (ev.errorText || ev.exception) {
+						throw new Error(
+							`WebMCP tool "${name}" failed: ${String(ev.errorText ?? JSON.stringify(ev.exception))}`,
+						);
+					}
+					finalResult = ev.output ?? ev.result ?? ev;
+				}
+
+				validateWebMcpPayload(finalResult);
+				return { origin, toolName: name, source: "cdp", result: finalResult };
+			} finally {
+				if (typeof cdp.off === "function") {
+					cdp.off("WebMCP.toolResponded", onToolResponded);
+				}
+			}
 		} catch (err) {
 			if (!isUnsupportedCdpError(err)) {
 				throw err;
