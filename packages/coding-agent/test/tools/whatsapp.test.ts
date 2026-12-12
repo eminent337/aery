@@ -4,9 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	extractWhatsAppPhoneDigits,
+	isWhatsAppJid,
+	isWhatsAppUsername,
 	listWhatsAppChats,
 	loadReadableWhatsAppChats,
 	matchesWhatsAppQuery,
+	normalizeWhatsAppJid,
 	resolveWhatsAppChatTarget,
 	toUnixTimestampMs,
 	upsertWhatsAppChatCache,
@@ -326,5 +329,74 @@ describe("WhatsAppTool & Web connector", () => {
 		expect(resolveBrowserProfileDirForUrl("https://web.whatsapp.com/", defaultOnlyAgentDir)).toBe(
 			path.join(defaultOnlyAgentDir, "whatsapp-web-profile"),
 		);
+	});
+
+	it("supports @username handles across normalization, search matching, row extraction, and WhatsAppTool send", async () => {
+		expect(isWhatsAppUsername("@alice_1")).toBe(true);
+		expect(isWhatsAppUsername("  @Stennis1  ")).toBe(true);
+		expect(isWhatsAppUsername("@ab")).toBe(false);
+		expect(isWhatsAppUsername("233559550641@s.whatsapp.net")).toBe(false);
+		expect(isWhatsAppJid("233559550641@s.whatsapp.net")).toBe(true);
+		expect(isWhatsAppJid("120363001@g.us")).toBe(true);
+		expect(isWhatsAppJid("@alice")).toBe(false);
+
+		expect(() => normalizeWhatsAppJid("@alice")).toThrow(/WhatsApp Web/);
+
+		fs.mkdirSync(authDir, { recursive: true });
+		fs.mkdirSync(webProfileDir, { recursive: true });
+		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
+
+		expect(resolveWhatsAppChatTarget(authDir, "@alice")).toEqual({
+			jid: "@alice",
+			chatName: "@alice",
+		});
+
+		expect(matchesWhatsAppQuery({ jid: "@alice_gh", name: "Alice Mensah (@alice_gh)" }, "@alice_gh")).toBe(true);
+		expect(matchesWhatsAppWebLabel("Alice Mensah", "@alice")).toBe(true);
+		expect(matchesWhatsAppWebLabel("@Stennis1", "stennis1")).toBe(true);
+
+		const rows = [
+			{ title: "Alice Mensah", subtitle: "@alice_gh", x: 120, y: 200 },
+			{ title: "@stennis1", x: 120, y: 280 },
+		];
+		const extracted = extractWhatsAppWebChatsFromRows(rows, "@alice_gh");
+		expect(extracted).toHaveLength(1);
+		expect(extracted[0]).toEqual({
+			jid: "@alice_gh",
+			name: "Alice Mensah (@alice_gh)",
+			isGroup: false,
+			hasChat: true,
+		});
+		expect(pickBestWhatsAppWebRow(rows, "@alice_gh")?.title).toBe("Alice Mensah");
+		expect(pickBestWhatsAppWebRow(rows, "@stennis1")?.title).toBe("@stennis1");
+
+		const sentCalls: Array<{ chat: string; text: string }> = [];
+		const tool = new WhatsAppTool(undefined, authDir, {
+			sendWhatsAppWebMessage: async opts => {
+				sentCalls.push({ chat: opts.chat, text: opts.text });
+				return { chatName: "Alice Mensah", sent: true };
+			},
+		});
+
+		// External send to @username must still be TrustGate-gated when no UI confirmation
+		await expect(
+			tool.execute("wu-1", { action: "send", to: "@alice_gh", text: "Hello there" }),
+		).rejects.toThrow(/TrustGate/);
+
+		const confirmCtx = {
+			hasUI: true,
+			ui: {
+				select: async (_title: string, options: string[]) => options[0],
+			},
+		} as any;
+		const sentRes = await tool.execute(
+			"wu-2",
+			{ action: "send", to: "@alice_gh", text: "Hello there" },
+			undefined,
+			undefined,
+			confirmCtx,
+		);
+		expect(sentCalls).toEqual([{ chat: "@alice_gh", text: "Hello there" }]);
+		expect(sentRes.content[0]?.type === "text" ? sentRes.content[0].text : "").toContain("Alice Mensah (@alice_gh)");
 	});
 });

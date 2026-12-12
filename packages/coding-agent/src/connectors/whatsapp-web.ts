@@ -15,6 +15,7 @@ import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch
 import { dropHeadlessTabsForProfile } from "../tools/browser/tab-supervisor";
 import {
 	extractWhatsAppPhoneDigits,
+	isWhatsAppUsername,
 	matchesPhoneDigits,
 	type WhatsAppCachedMessage,
 	type WhatsAppChatSummary,
@@ -218,7 +219,8 @@ export function toWhatsAppWebSearchQuery(target: string): string {
 
 /**
  * Match a rendered WhatsApp Web chat row title/subtitle against a query,
- * normalizing phone formatting (`+233 55 955 0641`, `0559550641`, `233559550641@s.whatsapp.net`).
+ * normalizing phone formatting (`+233 55 955 0641`, `0559550641`, `233559550641@s.whatsapp.net`)
+ * and `@username` handles (`@Alice`, `alice`).
  */
 export function matchesWhatsAppWebLabel(label: string, target: string): boolean {
 	const l = label.trim();
@@ -228,6 +230,7 @@ export function matchesWhatsAppWebLabel(label: string, target: string): boolean 
 	const lowerL = l.toLowerCase();
 	const lowerT = t.toLowerCase();
 	if (lowerL.includes(lowerT)) return true;
+	if (isWhatsAppUsername(t) && lowerL.includes(lowerT.slice(1))) return true;
 	const targetClean = toWhatsAppWebSearchQuery(t);
 	if (targetClean && lowerL.includes(targetClean.toLowerCase())) return true;
 	const qDigits = extractWhatsAppPhoneDigits(t);
@@ -244,9 +247,16 @@ export interface WhatsAppWebScrapedRow {
 	top?: number;
 }
 
+function extractUsernameToken(text?: string): string | undefined {
+	if (!text) return undefined;
+	const m = text.match(/@[a-z0-9._]{3,35}/i);
+	return m ? m[0] : undefined;
+}
+
 /**
- * Deduplicate and filter scraped WhatsApp Web `#pane-side` chat rows into
- * `WhatsAppChatSummary` entries, preserving unsaved phone numbers with `@s.whatsapp.net` JIDs.
+ * Deduplicate and filter scraped WhatsApp Web `#pane-side` / New Chat drawer rows into
+ * `WhatsAppChatSummary` entries, preserving unsaved phone numbers (`@s.whatsapp.net`)
+ * and `@username` handles cleanly.
  */
 export function extractWhatsAppWebChatsFromRows(
 	rows: WhatsAppWebScrapedRow[],
@@ -264,13 +274,16 @@ export function extractWhatsAppWebChatsFromRows(
 			continue;
 		}
 		const digits = extractWhatsAppPhoneDigits(title);
-		const dedupeKey = digits.length >= 7 ? digits : title.toLowerCase();
+		const handle = isWhatsAppUsername(title) ? title : extractUsernameToken(subtitle);
+		const dedupeKey = digits.length >= 7 ? digits : handle ? handle.toLowerCase() : title.toLowerCase();
 		if (seen.has(dedupeKey)) continue;
 		seen.add(dedupeKey);
-		const jid = digits.length >= 7 ? `${digits}@s.whatsapp.net` : title;
+		const jid = digits.length >= 7 ? `${digits}@s.whatsapp.net` : handle ? handle.toLowerCase() : title;
+		const displayName =
+			handle && !title.toLowerCase().includes(handle.toLowerCase()) ? `${title} (${handle})` : title;
 		out.push({
 			jid,
-			name: title,
+			name: displayName,
 			...(digits.length >= 7 ? { phone: `+${digits}` } : {}),
 			isGroup: false,
 			hasChat: true,
@@ -291,6 +304,14 @@ export function pickBestWhatsAppWebRow<T extends WhatsAppWebScrapedRow>(rows: T[
 	const exactTitle = rows.find(r => r.title.trim().toLowerCase() === lower);
 	if (exactTitle) return exactTitle;
 
+	if (isWhatsAppUsername(trimmed)) {
+		const exactHandle = rows.find(r => {
+			const h = isWhatsAppUsername(r.title) ? r.title : extractUsernameToken(r.subtitle);
+			return Boolean(h && h.toLowerCase() === lower);
+		});
+		if (exactHandle) return exactHandle;
+	}
+
 	if (qDigits.length >= 7) {
 		const exactDigits = rows.find(r => {
 			const rDigits = extractWhatsAppPhoneDigits(r.title);
@@ -307,10 +328,10 @@ export function pickBestWhatsAppWebRow<T extends WhatsAppWebScrapedRow>(rows: T[
 
 /**
  * Self-contained DOM extractor executed inside `page.evaluate(...)` on WhatsApp Web
- * `#pane-side`. Groups spans by chat row (`[role="listitem"]` / `[role="row"]`),
- * ignoring section dividers, timestamps, unread badges, and lower-band previews.
+ * `#pane-side` or the New Chat drawer (`mode = "drawer"`).
+ * Groups spans by chat row, ignoring section dividers, timestamps, icons, unread badges, and lower-band previews.
  */
-export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
+export function scrapeVisibleWhatsAppRowsInBrowser(mode: string = "pane-side"): Array<{
 	title: string;
 	subtitle?: string;
 	unreadCount?: number;
@@ -319,14 +340,15 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 	top: number;
 }> {
 	const doc = document as any;
-	const rowEls = Array.from(
-		doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]'),
-	) as any[];
+	const rowEls =
+		mode === "drawer"
+			? (Array.from(doc.querySelectorAll('[role="listitem"]')) as any[]).filter(el => !el.closest?.("#pane-side"))
+			: (Array.from(doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]')) as any[]);
 	const skipRe =
-		/^(chats|messages|contacts|groups|unread|favorites|archived|locked chats|pinned|muted|\d+\s+unread\s+messages?|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?)$|\bis also in this group$/i;
+		/^(chats|messages|contacts|groups|unread|favorites|archived|locked chats|pinned|muted|new chat|new group|new contact|new community|contacts on whatsapp|frequently contacted|other people( on whatsapp)?|people|looking for.*|no results.*|\d+\s+unread\s+messages?|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?|[a-z#])$|\bis also in this group$/i;
 	const rowsWithRect = rowEls
 		.map(el => ({ el, rect: el.getBoundingClientRect() }))
-		.filter(item => item.rect.width > 0 && item.rect.height >= 24)
+		.filter(item => item.rect.width > 120 && item.rect.height >= 24 && (mode !== "drawer" || item.rect.top > 90))
 		.sort((a, b) => a.rect.top - b.rect.top);
 
 	const out: Array<{
@@ -341,13 +363,13 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 
 	for (const { el, rect } of rowsWithRect) {
 		const rowText = (el.innerText ?? "").replace(/\s+/g, " ").trim();
-		if (!rowText || (rect.height < 42 && skipRe.test(rowText))) continue;
+		if (!rowText || skipRe.test(rowText)) continue;
 
 		const rawSpans = Array.from(el.querySelectorAll("span")) as any[];
 		const spanInfos: Array<{ text: string; hasTitleAttr: boolean; top: number; left: number }> = [];
 		const seenTexts = new Set<string>();
 		for (const sp of rawSpans) {
-			if (sp.closest?.('[aria-label*="unread" i], [aria-label*="pinned" i], [aria-label*="muted" i]')) {
+			if (sp.closest?.('[aria-hidden="true"], [data-icon], svg, [aria-label*="unread" i], [aria-label*="pinned" i], [aria-label*="muted" i]')) {
 				continue;
 			}
 			const hasTitleAttr = Boolean(sp.getAttribute?.("title"));
@@ -358,7 +380,7 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 			const text = ((hasTitleAttr ? sp.getAttribute("title") : null) ?? sp.textContent ?? "")
 				.replace(/\s+/g, " ")
 				.trim();
-			if (!text || text.length > 100) continue;
+			if (!text || text.length > 100 || /^(wds-ic-|ic-)/i.test(text)) continue;
 			const key = `${Math.round(r.top / 4)}:${text}`;
 			if (seenTexts.has(key)) continue;
 			seenTexts.add(key);
@@ -383,7 +405,9 @@ export function scrapeVisibleWhatsAppRowsInBrowser(): Array<{
 		let subtitle: string | undefined;
 		for (let i = 1; i < filtered.length; i++) {
 			const cand = filtered[i]!;
-			if (Math.abs(cand.top - primary.top) <= 12 && cand.text.startsWith("~")) {
+			const isHandle = /^@[a-z0-9._]{3,35}$/i.test(cand.text);
+			const isPushName = Math.abs(cand.top - primary.top) <= 12 && cand.text.startsWith("~");
+			if ((isHandle && cand.text.toLowerCase() !== primary.text.toLowerCase()) || isPushName) {
 				subtitle = cand.text;
 				break;
 			}
@@ -436,6 +460,7 @@ async function waitAndLoadWhatsAppWebReady(page: Page): Promise<void> {
 	const baseDeadline = startedAt + 35_000;
 	const maxDeadline = startedAt + 80_000;
 	let ready = false;
+	let lastStatus = "loading";
 	while (Date.now() < maxDeadline) {
 		if (await isWhatsAppWebChatListReady(page)) {
 			ready = true;
@@ -447,12 +472,33 @@ async function waitAndLoadWhatsAppWebReady(page: Page): Promise<void> {
 				const hasQr =
 					Boolean(doc.querySelector('canvas[aria-label*="Scan"]')) ||
 					Boolean(doc.querySelector("[data-ref] canvas"));
+				const useHereBtn = Array.from(doc.querySelectorAll('button, [role="button"]')).find((el: any) => {
+					const r = el.getBoundingClientRect();
+					return r.width > 0 && r.height > 0 && /^use here$/i.test(String(el.textContent ?? "").trim());
+				}) as any;
+				if (useHereBtn) {
+					useHereBtn.click();
+				}
+				const bodyText = String(doc.body?.innerText ?? "");
 				const isLoading =
+					Boolean(useHereBtn) ||
 					Boolean(doc.querySelector('progress, [role="progressbar"]')) ||
-					/loading your chats/i.test(String(doc.body?.innerText ?? ""));
-				return { hasQr, isLoading };
+					/loading your chats|end-to-end encrypted|connecting|organizing/i.test(bodyText);
+				const status = hasQr
+					? "qr"
+					: useHereBtn
+						? "use_here"
+						: /computer not connected|offline/i.test(bodyText)
+							? "offline"
+							: isLoading
+								? "loading"
+								: bodyText.trim().length > 0
+									? "splash"
+									: "blank";
+				return { hasQr, isLoading, status };
 			})
-			.catch(() => ({ hasQr: false, isLoading: false }));
+			.catch(() => ({ hasQr: false, isLoading: false, status: "eval_error" }));
+		lastStatus = state.status;
 		if (state.hasQr) {
 			throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
 		}
@@ -462,7 +508,7 @@ async function waitAndLoadWhatsAppWebReady(page: Page): Promise<void> {
 		await new Promise(r => setTimeout(r, 600));
 	}
 	if (!ready) {
-		throw new Error("Timed out loading WhatsApp Web chat list.");
+		throw new Error(`Timed out loading WhatsApp Web chat list (status: ${lastStatus}).`);
 	}
 	await waitForWhatsAppWebSync(page);
 }
@@ -485,7 +531,7 @@ async function collectScrolledPaneSideRows(
 	};
 
 	for (let step = 0; step <= maxScrollSteps; step++) {
-		const batch = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser).catch(() => []);
+		const batch = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser, "pane-side").catch(() => []);
 		addBatch(batch);
 		if (collected.length >= maxRows || step === maxScrollSteps) break;
 
@@ -510,8 +556,63 @@ async function collectScrolledPaneSideRows(
 }
 
 /**
+ * Search WhatsApp Web's `New chat` drawer (`Search name, number or @username`)
+ * to discover contacts and global `@username` accounts not yet in your chat list.
+ */
+async function searchWhatsAppWebNewChatDrawer(
+	page: Page,
+	queryText: string,
+	rawTarget: string,
+): Promise<WhatsAppWebScrapedRow[]> {
+	await typeIntoWhatsAppWebSearchBox(page, "").catch(() => {});
+	const newChatBtn =
+		(await page.$('button[aria-label*="New chat" i]')) ??
+		(await page.$('[role="button"][aria-label*="New chat" i]')) ??
+		(await page.$('[title*="New chat" i]'));
+	if (!newChatBtn) return [];
+	await newChatBtn.click();
+
+	const inputSelector = 'input[aria-label*="@username" i], input[placeholder*="@username" i]';
+	const drawerInput = await page.waitForSelector(inputSelector, { timeout: 6_000 }).catch(() => null);
+	if (!drawerInput) return [];
+
+	await drawerInput.click();
+	await page.keyboard.down("Control");
+	await page.keyboard.press("a");
+	await page.keyboard.up("Control");
+	await page.keyboard.press("Backspace");
+	await drawerInput.type(queryText, { delay: 25 });
+
+	const deadline = Date.now() + 6_000;
+	let latestRows: WhatsAppWebScrapedRow[] = [];
+	while (Date.now() < deadline) {
+		const snap = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const noResults = Array.from(doc.querySelectorAll("span, div")).some((el: any) => {
+					if (el.children.length > 0 || el.closest?.("#pane-side")) return false;
+					const r = el.getBoundingClientRect();
+					return r.x < 500 && r.y > 100 && /^no results found/i.test((el.textContent ?? "").trim());
+				});
+				return { noResults };
+			})
+			.catch(() => ({ noResults: false }));
+		latestRows = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser, "drawer").catch(() => []);
+		if (pickBestWhatsAppWebRow(latestRows, rawTarget)) {
+			return latestRows;
+		}
+		if (snap.noResults) {
+			return [];
+		}
+		await new Promise(r => setTimeout(r, 350));
+	}
+	return latestRows;
+}
+
+/**
  * Open `web.whatsapp.com` in headless Chromium and list chats/contacts from
- * `#pane-side` (optionally filtered by `query`, including unsaved phone numbers).
+ * `#pane-side` (plus `New chat` drawer global `@username` discovery when searching `@username`
+ * or when `#pane-side` has no direct match).
  */
 export async function listWhatsAppWebChats(options: {
 	profileDir: string;
@@ -552,7 +653,19 @@ export async function listWhatsAppWebChats(options: {
 				}
 			}
 
-			return chats;
+			if (rawQuery && (isWhatsAppUsername(rawQuery) || chats.length === 0)) {
+				const drawerRows = await searchWhatsAppWebNewChatDrawer(page, searchQuery || rawQuery, rawQuery);
+				const drawerChats = extractWhatsAppWebChatsFromRows(drawerRows, rawQuery, maxCount);
+				const seen = new Set(chats.map(c => c.jid.toLowerCase()));
+				for (const dc of drawerChats) {
+					if (!seen.has(dc.jid.toLowerCase())) {
+						seen.add(dc.jid.toLowerCase());
+						chats.push(dc);
+					}
+				}
+			}
+
+			return chats.slice(0, maxCount);
 		} finally {
 			ProjectorBridge.getInstance().unregisterPage("whatsapp");
 			await browser.close().catch(() => {});
@@ -560,10 +673,105 @@ export async function listWhatsAppWebChats(options: {
 	});
 }
 
+async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise<string> {
+	const primarySearch = toWhatsAppWebSearchQuery(rawTarget);
+	if (!(await typeIntoWhatsAppWebSearchBox(page, primarySearch))) {
+		throw new Error("Could not find WhatsApp Web search input.");
+	}
+
+	const pollForMatchedRow = async (timeoutMs: number) => {
+		const searchDeadline = Date.now() + timeoutMs;
+		while (Date.now() < searchDeadline) {
+			const rows = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser, "pane-side").catch(() => []);
+			const best = pickBestWhatsAppWebRow(rows, rawTarget);
+			if (best) return best;
+			await new Promise(r => setTimeout(r, 300));
+		}
+		return null;
+	};
+
+	let matchedRow = await pollForMatchedRow(4_500);
+	const qDigits = extractWhatsAppPhoneDigits(rawTarget);
+	if (!matchedRow && qDigits.length >= 10) {
+		const tail9 = qDigits.slice(-9);
+		if (tail9 !== primarySearch && (await typeIntoWhatsAppWebSearchBox(page, tail9))) {
+			matchedRow = await pollForMatchedRow(3_500);
+		}
+	}
+
+	if (!matchedRow) {
+		const drawerRows = await searchWhatsAppWebNewChatDrawer(page, primarySearch || rawTarget, rawTarget);
+		matchedRow = pickBestWhatsAppWebRow(drawerRows, rawTarget);
+	}
+
+	let matchedName = matchedRow?.title || (qDigits ? `+${qDigits}` : rawTarget);
+
+	if (matchedRow) {
+		await page.mouse.click(matchedRow.x!, matchedRow.y!);
+	} else {
+		const isIntlPhone =
+			qDigits.length >= 10 &&
+			(rawTarget.startsWith("+") ||
+				rawTarget.toLowerCase().includes("@s.whatsapp.net") ||
+				rawTarget.toLowerCase().includes("@c.us") ||
+				(!rawTarget.startsWith("0") && qDigits.length >= 11));
+		if (!isIntlPhone) {
+			throw new Error(`Could not find WhatsApp chat "${rawTarget}" in WhatsApp Web.`);
+		}
+		await page.goto(`${WHATSAPP_WEB_URL}send?phone=${encodeURIComponent(qDigits)}`, {
+			waitUntil: "domcontentloaded",
+			timeout: 45_000,
+		});
+		const openDeadline = Date.now() + 25_000;
+		let mainReady = false;
+		while (Date.now() < openDeadline) {
+			const state = await page
+				.evaluate(() => {
+					const doc = document as any;
+					if (doc.querySelector("#main header") || doc.querySelector('#main [role="row"]')) return "ready";
+					if (doc.querySelector('canvas[aria-label*="Scan"]')) return "qr";
+					const bodyText = (doc.body?.innerText ?? "").toLowerCase();
+					if (bodyText.includes("phone number shared via url is invalid")) return "invalid";
+					return "waiting";
+				})
+				.catch(() => "waiting");
+			if (state === "ready") {
+				mainReady = true;
+				break;
+			}
+			if (state === "qr") {
+				throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
+			}
+			if (state === "invalid") {
+				throw new Error(`WhatsApp could not open +${qDigits}: phone number is not registered on WhatsApp.`);
+			}
+			await new Promise(r => setTimeout(r, 500));
+		}
+		if (!mainReady) {
+			throw new Error(`Could not find or open WhatsApp chat "${rawTarget}" in WhatsApp Web.`);
+		}
+	}
+
+	await page.waitForSelector('#main header, #main [role="row"]', { timeout: 15_000 }).catch(() => {});
+	await new Promise(r => setTimeout(r, 1_500));
+
+	const headerTitle = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const el = doc.querySelector("#main header span[title]") ?? doc.querySelector('#main header span[dir="auto"]');
+			return ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
+		})
+		.catch(() => "");
+	if (headerTitle) {
+		matchedName = headerTitle;
+	}
+	return matchedName;
+}
+
 /**
  * Open `web.whatsapp.com` in headless Chromium, search and open ONLY the
- * requested chat/group, scrape its visible previous message history, and close
- * without caching any other chat.
+ * requested chat/group/`@username`, scrape its visible previous message history,
+ * and close without caching any other chat.
  */
 export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
@@ -585,95 +793,7 @@ export async function readWhatsAppWebMessages(options: {
 		await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
 
 		await waitAndLoadWhatsAppWebReady(page);
-
-		const rawTarget = options.chat.trim();
-		const primarySearch = toWhatsAppWebSearchQuery(rawTarget);
-		if (!(await typeIntoWhatsAppWebSearchBox(page, primarySearch))) {
-			throw new Error("Could not find WhatsApp Web search input.");
-		}
-
-		const pollForMatchedRow = async (timeoutMs: number) => {
-			const searchDeadline = Date.now() + timeoutMs;
-			while (Date.now() < searchDeadline) {
-				const rows = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser).catch(() => []);
-				const best = pickBestWhatsAppWebRow(rows, rawTarget);
-				if (best) return best;
-				await new Promise(r => setTimeout(r, 300));
-			}
-			return null;
-		};
-
-		let matchedRow = await pollForMatchedRow(4_500);
-		const qDigits = extractWhatsAppPhoneDigits(rawTarget);
-		if (!matchedRow && qDigits.length >= 10) {
-			const tail9 = qDigits.slice(-9);
-			if (tail9 !== primarySearch && (await typeIntoWhatsAppWebSearchBox(page, tail9))) {
-				matchedRow = await pollForMatchedRow(3_500);
-			}
-		}
-
-		let matchedName = matchedRow?.title || (qDigits ? `+${qDigits}` : rawTarget);
-
-		if (matchedRow) {
-			await page.mouse.click(matchedRow.x, matchedRow.y);
-		} else {
-			const isIntlPhone =
-				qDigits.length >= 10 &&
-				(rawTarget.startsWith("+") ||
-					rawTarget.toLowerCase().includes("@s.whatsapp.net") ||
-					rawTarget.toLowerCase().includes("@c.us") ||
-					(!rawTarget.startsWith("0") && qDigits.length >= 11));
-			if (!isIntlPhone) {
-				throw new Error(`Could not find WhatsApp chat "${options.chat}" in WhatsApp Web.`);
-			}
-			await page.goto(`${WHATSAPP_WEB_URL}send?phone=${encodeURIComponent(qDigits)}`, {
-				waitUntil: "domcontentloaded",
-				timeout: 45_000,
-			});
-			const openDeadline = Date.now() + 25_000;
-			let mainReady = false;
-			while (Date.now() < openDeadline) {
-				const state = await page
-					.evaluate(() => {
-						const doc = document as any;
-						if (doc.querySelector("#main header") || doc.querySelector('#main [role="row"]')) return "ready";
-						if (doc.querySelector('canvas[aria-label*="Scan"]')) return "qr";
-						const bodyText = (doc.body?.innerText ?? "").toLowerCase();
-						if (bodyText.includes("phone number shared via url is invalid")) return "invalid";
-						return "waiting";
-					})
-					.catch(() => "waiting");
-				if (state === "ready") {
-					mainReady = true;
-					break;
-				}
-				if (state === "qr") {
-					throw new Error("WhatsApp Web session expired. Re-link via whatsapp(action='connect_web').");
-				}
-				if (state === "invalid") {
-					throw new Error(`WhatsApp could not open +${qDigits}: phone number is not registered on WhatsApp.`);
-				}
-				await new Promise(r => setTimeout(r, 500));
-			}
-			if (!mainReady) {
-				throw new Error(`Could not find or open WhatsApp chat "${options.chat}" in WhatsApp Web.`);
-			}
-		}
-
-		// Wait specifically for #main chat pane rows (never scrape the sidebar)
-		await page.waitForSelector('#main [role="row"]', { timeout: 15_000 }).catch(() => {});
-		await new Promise(r => setTimeout(r, 1_500));
-
-		const headerTitle = await page
-			.evaluate(() => {
-				const doc = document as any;
-				const el = doc.querySelector("#main header span[title]") ?? doc.querySelector('#main header span[dir="auto"]');
-				return ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
-			})
-			.catch(() => "");
-		if (headerTitle) {
-			matchedName = headerTitle;
-		}
+		const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
 
 		const rawMessages = await page.evaluate(async (limit: number) => {
 			const main = document.querySelector("#main");
@@ -802,5 +922,62 @@ export async function readWhatsAppWebMessages(options: {
 		ProjectorBridge.getInstance().unregisterPage("whatsapp");
 		await browser.close().catch(() => {});
 	}
+	});
+}
+
+/**
+ * Send a WhatsApp text message via WhatsApp Web (supports `@username` handles
+ * as well as chat names or unsaved phone numbers).
+ */
+export async function sendWhatsAppWebMessage(options: {
+	profileDir: string;
+	chat: string;
+	text: string;
+}): Promise<{ chatName: string; sent: boolean }> {
+	if (!isWhatsAppWebLinked(options.profileDir)) {
+		throw new Error(
+			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
+		);
+	}
+	const messageText = options.text.trim();
+	if (!messageText) {
+		throw new Error("Missing message text to send via WhatsApp Web.");
+	}
+	return withWhatsAppWebLock(options.profileDir, async () => {
+		const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
+		try {
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
+			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+			await waitAndLoadWhatsAppWebReady(page);
+
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			const composer =
+				(await page.$('#main footer [contenteditable="true"][role="textbox"]')) ??
+				(await page.$('#main [contenteditable="true"][data-tab="10"]')) ??
+				(await page.$('#main footer div[contenteditable="true"]'));
+			if (!composer) {
+				throw new Error(`Could not find message composer box for WhatsApp chat "${chatName}".`);
+			}
+			await composer.click();
+			const lines = messageText.split(/\r?\n/);
+			for (let i = 0; i < lines.length; i++) {
+				if (lines[i]) {
+					await page.keyboard.type(lines[i]!, { delay: 10 });
+				}
+				if (i < lines.length - 1) {
+					await page.keyboard.down("Shift");
+					await page.keyboard.press("Enter");
+					await page.keyboard.up("Shift");
+				}
+			}
+			await page.keyboard.press("Enter");
+			await new Promise(r => setTimeout(r, 1_500));
+			return { chatName, sent: true };
+		} finally {
+			ProjectorBridge.getInstance().unregisterPage("whatsapp");
+			await browser.close().catch(() => {});
+		}
 	});
 }

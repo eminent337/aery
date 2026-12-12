@@ -896,9 +896,24 @@ export function extractWhatsAppMessageText(message: unknown, depth = 0): string 
 	return "";
 }
 
+export function isWhatsAppUsername(input: string): boolean {
+	return /^@[a-z0-9._]{3,35}$/i.test(input.trim());
+}
+
+export function isWhatsAppJid(input: string): boolean {
+	return /^[^@\s]+@(s\.whatsapp\.net|g\.us|lid|c\.us|broadcast|newsletter|bot)$/i.test(input.trim());
+}
+
 export function normalizeWhatsAppJid(recipient: string): string {
 	const trimmed = recipient.trim();
-	if (trimmed.includes("@")) return trimmed;
+	if (isWhatsAppUsername(trimmed)) {
+		throw new Error(
+			`WhatsApp @username recipient (${trimmed}) requires WhatsApp Web (whatsapp action='connect_web') or a resolved JID.`,
+		);
+	}
+	if (isWhatsAppJid(trimmed) || /^[^@\s]+@[^@\s]+$/.test(trimmed)) {
+		return trimmed;
+	}
 	const digits = trimmed.replace(/[^\d]/g, "");
 	if (!digits) {
 		throw new Error(`Invalid WhatsApp recipient: ${recipient}`);
@@ -1224,10 +1239,18 @@ export function matchesWhatsAppQuery(
 	candidate: { name?: string; jid?: string; altJid?: string; phone?: string },
 	query: string,
 ): boolean {
-	const lower = query.trim().toLowerCase();
+	const trimmed = query.trim();
+	const lower = trimmed.toLowerCase();
 	if (!lower) return true;
+	const bareHandle = isWhatsAppUsername(trimmed) ? lower.slice(1) : "";
 	const fields = [candidate.name, candidate.jid, candidate.altJid, candidate.phone];
-	if (fields.some(f => f && f.toLowerCase().includes(lower))) {
+	if (
+		fields.some(f => {
+			if (!f) return false;
+			const fl = f.toLowerCase();
+			return fl.includes(lower) || (bareHandle ? fl.includes(bareHandle) : false);
+		})
+	) {
 		return true;
 	}
 	const qDigits = extractWhatsAppPhoneDigits(query);
@@ -1644,7 +1667,10 @@ export function resolveWhatsAppChatTarget(
 	if (matched) {
 		return { jid: normalizeJidNoDevice(matched.jid), chatName: pickReadableChatLabel(matched) };
 	}
-	if (query.includes("@") || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
+	if (isWhatsAppUsername(query)) {
+		return { jid: query.toLowerCase(), chatName: query };
+	}
+	if (isWhatsAppJid(query) || /^[^@\s]+@[^@\s]+$/.test(query) || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
 		const jid = normalizeWhatsAppJid(query);
 		return { jid, chatName: formatUnresolvedChatLabel(query, jid) };
 	}
@@ -1716,7 +1742,11 @@ export async function readWhatsAppMessages(options: {
 	if (matched) {
 		targetJid = normalizeJidNoDevice(matched.jid);
 		chatName = pickReadableChatLabel(matched);
-	} else if (query.includes("@") || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
+	} else if (isWhatsAppUsername(query)) {
+		throw new Error(
+			`WhatsApp username "${query}" is not in your synced chats yet. Link WhatsApp Web via whatsapp(action="connect_web") to search and open @username chats on demand.`,
+		);
+	} else if (isWhatsAppJid(query) || /^[^@\s]+@[^@\s]+$/.test(query) || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
 		targetJid = normalizeWhatsAppJid(query);
 		chatName = formatUnresolvedChatLabel(query, targetJid);
 	} else {

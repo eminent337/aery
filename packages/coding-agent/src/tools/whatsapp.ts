@@ -20,6 +20,8 @@ import {
 	getSelfWhatsAppJid,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
+	isWhatsAppJid,
+	isWhatsAppUsername,
 	listWhatsAppChats,
 	loadReadableWhatsAppChats,
 	normalizeWhatsAppJid,
@@ -41,6 +43,7 @@ import {
 	listWhatsAppWebChats,
 	readWhatsAppWebMessages,
 	runWhatsAppWebLogin,
+	sendWhatsAppWebMessage,
 } from "../connectors/whatsapp-web";
 import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
@@ -68,12 +71,12 @@ const whatsappSchema = z.object({
 	chat: z
 		.string()
 		.optional()
-		.describe("Chat/group name (e.g. 'MM20 Alumni'), phone number, or JID for read_messages, allow_read, or revoke_read"),
-	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641) or JID; defaults to self for send_file, edit_message, or delete_message"),
+		.describe("Chat/group name (e.g. 'MM20 Alumni'), @username (e.g. '@alice'), phone number, or JID for read_messages, allow_read, or revoke_read"),
+	to: z.string().optional().describe("Recipient phone number (e.g. +233559550641), @username (e.g. '@alice'), or JID; defaults to self for send_file, edit_message, or delete_message"),
 	message_id: z.string().optional().describe("Sent message ID for action='edit_message' or 'delete_message'"),
 	text: z.string().optional().describe("Message text for send/send_self/edit_message, or optional caption for send_file"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
-	query: z.string().optional().describe("Optional name/phone filter for action='list_chats'"),
+	query: z.string().optional().describe("Optional name, phone number, or @username filter for action='list_chats'"),
 	limit: z.number().int().min(1).max(100).optional().describe("Max chats/messages to return (default 25/20)"),
 	refresh: z.boolean().optional().describe("Force fresh sync of WhatsApp groups/chats or messages"),
 	confirm_token: z.string().optional().describe("One-shot TrustGate confirmation token for external send"),
@@ -86,6 +89,7 @@ export interface WhatsAppToolDeps {
 	listWhatsAppWebChats: typeof listWhatsAppWebChats;
 	readWhatsAppMessages: typeof readWhatsAppMessages;
 	readWhatsAppWebMessages: typeof readWhatsAppWebMessages;
+	sendWhatsAppWebMessage: typeof sendWhatsAppWebMessage;
 	resolveWhatsAppChatTarget: typeof resolveWhatsAppChatTarget;
 	upsertWhatsAppChatCache: typeof upsertWhatsAppChatCache;
 }
@@ -96,6 +100,9 @@ function buildApprovalKeys(...values: Array<string | undefined>): Set<string> {
 		if (!val) continue;
 		const trimmed = val.trim().toLowerCase();
 		if (trimmed) keys.add(trimmed);
+		if (isWhatsAppUsername(trimmed)) {
+			keys.add(trimmed.slice(1));
+		}
 		const digits = extractWhatsAppPhoneDigits(val);
 		if (digits.length >= 7) {
 			keys.add(digits);
@@ -130,6 +137,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			listWhatsAppWebChats,
 			readWhatsAppMessages,
 			readWhatsAppWebMessages,
+			sendWhatsAppWebMessage,
 			resolveWhatsAppChatTarget,
 			upsertWhatsAppChatCache,
 			...deps,
@@ -549,43 +557,73 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 
 		// action === "send" (external recipient)
 		if (!params.to?.trim()) {
-			throw new ToolError("Missing required 'to' parameter (phone number or JID) for action 'send'.");
+			throw new ToolError("Missing required 'to' parameter (phone number, @username, or JID) for action 'send'.");
 		}
-		const targetJid = normalizeWhatsAppJid(params.to);
-		const isSelf = Boolean(selfJid && targetJid === selfJid);
+		const rawRecipient = params.to.trim();
+		const isHandle = isWhatsAppUsername(rawRecipient);
+		let resolvedHandleJid: string | null = null;
+		if (isHandle) {
+			const resolved = this.#deps.resolveWhatsAppChatTarget(this.#authDir, rawRecipient);
+			if (resolved && isWhatsAppJid(resolved.jid)) {
+				resolvedHandleJid = resolved.jid;
+			}
+		}
+		const targetKey = resolvedHandleJid ?? (isHandle ? rawRecipient.toLowerCase() : normalizeWhatsAppJid(rawRecipient));
+		const isSelf = Boolean(selfJid && targetKey === selfJid);
 		if (!isSelf) {
 			const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
 			const gate = new TrustGate({ rules });
 			const decision = gate.evaluate(
 				{
 					action: "whatsapp:send",
-					args: { to: targetJid },
+					args: { to: targetKey },
 					confirmToken: params.confirm_token,
 				},
 				"confirm",
 			);
 			if (decision.status !== "allowed") {
 				if (context?.hasUI && context.ui) {
-					const ALLOW = `✓ Send WhatsApp message to ${targetJid}`;
+					const ALLOW = `✓ Send WhatsApp message to ${targetKey}`;
 					const choice = await context.ui.select(
-						`Allow Aery to send WhatsApp message to ${targetJid}?\n"${messageText.slice(0, 120)}"`,
+						`Allow Aery to send WhatsApp message to ${targetKey}?\n"${messageText.slice(0, 120)}"`,
 						[ALLOW, "✖ Cancel"],
 						{ signal },
 					);
 					if (choice !== ALLOW) {
-						throw new ToolError(`User cancelled WhatsApp send to ${targetJid}.`);
+						throw new ToolError(`User cancelled WhatsApp send to ${targetKey}.`);
 					}
 				} else {
 					throw new ToolError(
-						`WhatsApp send to external contact ${targetJid} blocked by TrustGate (${decision.reason}). Ask the user to confirm first or add an allow rule for whatsapp:send in /settings -> Vault -> Policies.`,
+						`WhatsApp send to external contact ${targetKey} blocked by TrustGate (${decision.reason}). Ask the user to confirm first or add an allow rule for whatsapp:send in /settings -> Vault -> Policies.`,
 					);
 				}
 			}
 		}
 
+		if (isHandle && !resolvedHandleJid) {
+			if (!webLinked) {
+				throw new ToolError(
+					`Sending to WhatsApp @username (${rawRecipient}) requires WhatsApp Web. Run whatsapp(action="connect_web") or link in /settings -> Connect -> WhatsApp first.`,
+				);
+			}
+			const webSent = await this.#deps.sendWhatsAppWebMessage({
+				profileDir: webProfileDir,
+				chat: rawRecipient,
+				text: messageText,
+			});
+			return toolResult<Record<string, unknown>>({
+				sent: true,
+				jid: targetKey,
+				chatName: webSent.chatName,
+				source: "web",
+			})
+				.text(`Sent WhatsApp message via WhatsApp Web to ${webSent.chatName} (${rawRecipient}).`)
+				.done();
+		}
+
 		const sent = await sendWhatsAppMessage({
 			authDir: this.#authDir,
-			to: targetJid,
+			to: targetKey,
 			text: messageText,
 		});
 		return toolResult<Record<string, unknown>>({ sent: true, jid: sent.jid, messageId: sent.messageId })
