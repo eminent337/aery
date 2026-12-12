@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { WebHubServer } from "../../hub/web-hub-server";
 import { BUILTIN_SLASH_COMMAND_DEFS, BUILTIN_SLASH_COMMANDS_INTERNAL, executeBuiltinSlashCommand } from "../builtin-registry";
 import { handleBrowsercastCommand, stopActiveBrowsercast } from "../handlers/browsercast";
 
@@ -57,5 +58,66 @@ describe("/browsercast builtin slash command", () => {
 		expect(handled).toBe(true);
 		expect(editorText).toBe("");
 		expect(statuses[0]).toContain("Browsercast Projector is not running");
+	});
+
+	it("opens a window when none is open, then reuses the open window for additional sessions", async () => {
+		const primaryHub = new WebHubServer({ port: 0, host: "127.0.0.1", cwd: process.cwd(), sessionId: "primary-test", sessionLabel: "Primary" });
+		const startedPrimary = await primaryHub.start();
+		const openedUrls: string[] = [];
+		let ws: WebSocket | undefined;
+
+		try {
+			// 1. No window open yet -> opens once with ?session=
+			const msg1 = await handleBrowsercastCommand("start", {
+				cwd: "/tmp/SecondRepo",
+				sessionId: "sec-tab-1",
+				sessionLabel: "SecondRepo",
+				primaryPort: startedPrimary.port,
+				openBrowser: true,
+				openUrlImpl: url => openedUrls.push(url),
+			});
+			expect(openedUrls).toHaveLength(1);
+			expect(openedUrls[0]).toContain(`http://127.0.0.1:${startedPrimary.port}/projector?session=sec-tab-1`);
+			expect(msg1).toContain("/projector");
+
+			// 2. Simulate an open Browsercast window subscribing to the hub
+			ws = new WebSocket(`ws://127.0.0.1:${startedPrimary.port}/ws`);
+			await new Promise<void>((resolve, reject) => {
+				const timeout = setTimeout(() => reject(new Error("Hub WS timeout")), 3000);
+				ws!.onopen = () => ws!.send(JSON.stringify({ type: "subscribe_projector_hub" }));
+				ws!.onmessage = event => {
+					const msg = JSON.parse(String(event.data));
+					if (msg.type === "projector_sessions") {
+						clearTimeout(timeout);
+						resolve();
+					}
+				};
+				ws!.onerror = err => {
+					clearTimeout(timeout);
+					reject(err);
+				};
+			});
+
+			// 3. Re-running /browsercast (or another session) while window is open must NOT open a second window
+			const msg2 = await handleBrowsercastCommand("start", {
+				cwd: "/tmp/SecondRepo",
+				sessionId: "sec-tab-1",
+				sessionLabel: "SecondRepo",
+				primaryPort: startedPrimary.port,
+				openBrowser: true,
+				openUrlImpl: url => openedUrls.push(url),
+			});
+			expect(openedUrls).toHaveLength(1);
+			expect(msg2).toContain("existing window");
+
+			const sessionsRes = await fetch(`${startedPrimary.url}/api/projector/sessions`);
+			const sessionsJson = (await sessionsRes.json()) as { sessions: Array<{ id: string }> };
+			expect(sessionsJson.sessions.map(s => s.id)).toContain("primary-test");
+			expect(sessionsJson.sessions.map(s => s.id)).toContain("sec-tab-1");
+		} finally {
+			ws?.close();
+			await stopActiveBrowsercast();
+			await primaryHub.stop();
+		}
 	});
 });

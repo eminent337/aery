@@ -39,6 +39,49 @@ export function renderProjectorHtml(): string {
     background: var(--panel);
     border-bottom: 1px solid var(--border);
   }
+  .session-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.35rem 0.75rem 0 0.75rem;
+    background: #0b1120;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    min-height: 36px;
+  }
+  .session-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.35rem 0.75rem;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+    background: var(--panel-alt);
+    color: var(--muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .session-tab:hover { color: var(--text); }
+  .session-tab.active {
+    background: var(--panel);
+    color: var(--text);
+    border-color: var(--accent);
+  }
+  .session-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .session-tab.active .session-dot { background: var(--ok); }
+  .session-cwd {
+    font-family: ui-monospace, monospace;
+    font-size: 0.7rem;
+    color: var(--muted);
+    font-weight: 400;
+  }
   .brand { font-weight: 700; font-size: 0.95rem; white-space: nowrap; }
   select, button {
     background: var(--panel-alt);
@@ -227,6 +270,9 @@ export function renderProjectorHtml(): string {
 </style>
 </head>
 <body>
+<nav id="session-bar" class="session-bar" aria-label="Aery Sessions">
+  <span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Connecting sessions...</span>
+</nav>
 <header>
   <span class="brand">Aery Browsercast Projector</span>
   <select id="page-select"><option value="">No active browser pages</option></select>
@@ -258,7 +304,12 @@ export function renderProjectorHtml(): string {
 </main>
 <script>
 (() => {
-  let ws = null;
+  let hubWs = null;
+  let sessionWs = null;
+  let sessionConnGen = 0;
+  let sessions = [];
+  let activeSessionId = new URLSearchParams(location.search).get('session') || '';
+  const sessionBar = document.getElementById('session-bar');
   const screen = document.getElementById('screen');
   const emptyScreen = document.getElementById('empty-screen');
   const pageSelect = document.getElementById('page-select');
@@ -285,11 +336,114 @@ export function renderProjectorHtml(): string {
   collapseStrip.addEventListener('click', toggleSidebar);
 
   function send(msg) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
+    if (sessionWs && sessionWs.readyState === WebSocket.OPEN) {
+      sessionWs.send(JSON.stringify(msg));
       return true;
     }
     return false;
+  }
+
+  function renderSessionTabs() {
+    if (!sessions.length) {
+      sessionBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Waiting for Aery sessions...</span>';
+      return;
+    }
+    sessionBar.innerHTML = sessions.map(s => {
+      const isActive = s.id === activeSessionId;
+      return '<button class="session-tab' + (isActive ? ' active' : '') + '" data-session-id="' + esc(s.id) + '" title="' + esc(s.cwd || s.label) + ' (PID ' + esc(s.pid) + ')">' +
+        '<span class="session-dot"></span>' +
+        '<span>' + esc(s.label || s.id) + '</span>' +
+        '<span class="session-cwd">(' + esc(s.isPrimary ? 'primary' : ('#' + (s.pid || ''))) + ')</span>' +
+      '</button>';
+    }).join('');
+    sessionBar.querySelectorAll('.session-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const sid = btn.getAttribute('data-session-id');
+        const target = sessions.find(s => s.id === sid);
+        if (target && target.id !== activeSessionId) {
+          selectSession(target);
+        }
+      });
+    });
+  }
+
+  function handleSessionsPayload(payload) {
+    const incoming = (payload && payload.sessions) || [];
+    sessions = incoming;
+    if (!sessions.length) {
+      renderSessionTabs();
+      return;
+    }
+    const existing = sessions.find(s => s.id === activeSessionId);
+    const chosen = existing || sessions[0];
+    const needsConnect = !sessionWs || !existing;
+    activeSessionId = chosen.id;
+    renderSessionTabs();
+    if (needsConnect) {
+      selectSession(chosen);
+    }
+  }
+
+  function selectSession(session) {
+    activeSessionId = session.id;
+    renderSessionTabs();
+    document.title = 'Aery Browsercast - ' + (session.label || session.id);
+    try {
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set('session', session.id);
+      history.replaceState(null, '', nextUrl.toString());
+    } catch {}
+
+    sessionConnGen += 1;
+    const myGen = sessionConnGen;
+    if (sessionWs) {
+      try { sessionWs.close(); } catch {}
+      sessionWs = null;
+    }
+    applyControlUi(false);
+    screen.style.display = 'none';
+    screen.removeAttribute('src');
+    emptyScreen.style.display = 'block';
+    emptyScreen.textContent = 'Connecting to session ' + (session.label || session.id) + '...';
+    pageSelect.innerHTML = '<option value="">Connecting...</option>';
+    urlBar.textContent = 'about:blank';
+    activityEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading session activity...</div>';
+    changesEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading workspace diffs...</div>';
+
+    const targetWsUrl = session.wsUrl || ((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    connectSessionWs(targetWsUrl, myGen);
+  }
+
+  function connectSessionWs(wsUrl, gen) {
+    if (gen !== sessionConnGen) return;
+    connBadge.textContent = 'Connecting...';
+    connBadge.style.color = 'var(--warn)';
+    const sock = new WebSocket(wsUrl);
+    sessionWs = sock;
+    sock.addEventListener('open', () => {
+      if (gen !== sessionConnGen) { try { sock.close(); } catch {} return; }
+      connBadge.textContent = 'Live';
+      connBadge.style.color = 'var(--ok)';
+      send({ type: 'subscribe_projector' });
+    });
+    sock.addEventListener('close', () => {
+      if (gen !== sessionConnGen) return;
+      connBadge.textContent = 'Reconnecting...';
+      connBadge.style.color = 'var(--warn)';
+      setTimeout(() => connectSessionWs(wsUrl, gen), 1500);
+    });
+    sock.addEventListener('message', ev => {
+      if (gen !== sessionConnGen) return;
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'projector_pages') renderPages(msg.payload || {});
+      else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
+        screen.src = 'data:image/jpeg;base64,' + msg.payload.data;
+        screen.style.display = 'block';
+        emptyScreen.style.display = 'none';
+        if (msg.payload.url) urlBar.textContent = msg.payload.url;
+      } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
+      else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
+    });
   }
 
   function applyControlUi(enabled) {
@@ -363,31 +517,24 @@ export function renderProjectorHtml(): string {
     ).join('');
   }
 
-  function connectWs() {
-    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-    ws.addEventListener('open', () => {
-      connBadge.textContent = 'Live';
-      connBadge.style.color = 'var(--ok)';
-      send({ type: 'subscribe_projector' });
+  function connectHubWs() {
+    hubWs = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    hubWs.addEventListener('open', () => {
+      if (hubWs && hubWs.readyState === WebSocket.OPEN) {
+        hubWs.send(JSON.stringify({ type: 'subscribe_projector_hub' }));
+      }
     });
-    ws.addEventListener('close', () => {
-      connBadge.textContent = 'Reconnecting...';
-      connBadge.style.color = 'var(--warn)';
-      setTimeout(connectWs, 1500);
+    hubWs.addEventListener('close', () => {
+      setTimeout(connectHubWs, 1500);
     });
-    ws.addEventListener('message', ev => {
+    hubWs.addEventListener('message', ev => {
       const msg = JSON.parse(ev.data);
-      if (msg.type === 'projector_pages') renderPages(msg.payload || {});
-      else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
-        screen.src = 'data:image/jpeg;base64,' + msg.payload.data;
-        screen.style.display = 'block';
-        emptyScreen.style.display = 'none';
-        if (msg.payload.url) urlBar.textContent = msg.payload.url;
-      } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
-      else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
+      if (msg.type === 'projector_sessions') {
+        handleSessionsPayload(msg.payload || {});
+      }
     });
   }
-  connectWs();
+  connectHubWs();
 
   pageSelect.addEventListener('change', () => {
     if (pageSelect.value) send({ type: 'select_page', pageId: pageSelect.value });

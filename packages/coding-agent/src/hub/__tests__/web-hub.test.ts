@@ -79,6 +79,8 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		expect(res.status).toBe(200);
 		const html = await res.text();
 		expect(html).toContain("Aery Browsercast Projector");
+		expect(html).toContain("session-bar");
+		expect(html).toContain("subscribe_projector_hub");
 		expect(html).toContain("Take Control");
 		expect(html).toContain("Activity");
 		expect(html).toContain("Changes");
@@ -136,5 +138,71 @@ describe("Interactive Web Hub Server (aery hub / --hub)", () => {
 		const started = await secondHub.start();
 		expect(started.port).not.toBe(occupiedPort);
 		await secondHub.stop();
+	});
+
+	it("tracks multi-session tabs over /api/projector/sessions and subscribe_projector_hub", async () => {
+		const wsUrl = `${hubUrl.replace("http://", "ws://")}/ws`;
+		const ws = new WebSocket(wsUrl);
+
+		const initialPayload = await new Promise<{ sessions: Array<{ id: string }>; viewerCount: number }>(
+			(resolve, reject) => {
+				const timeout = setTimeout(() => reject(new Error("Hub WS timeout")), 3000);
+				ws.onopen = () => ws.send(JSON.stringify({ type: "subscribe_projector_hub" }));
+				ws.onmessage = event => {
+					const msg = JSON.parse(String(event.data));
+					if (msg.type === "projector_sessions") {
+						clearTimeout(timeout);
+						resolve(msg.payload);
+					}
+				};
+				ws.onerror = err => {
+					clearTimeout(timeout);
+					reject(err);
+				};
+			},
+		);
+		expect(initialPayload.sessions.length).toBeGreaterThanOrEqual(1);
+		expect(initialPayload.viewerCount).toBe(1);
+
+		const broadcastPromise = new Promise<{ sessions: Array<{ id: string; label: string }> }>((resolve, reject) => {
+			const timeout = setTimeout(() => reject(new Error("Session register broadcast timeout")), 3000);
+			ws.onmessage = event => {
+				const msg = JSON.parse(String(event.data));
+				if (msg.type === "projector_sessions") {
+					clearTimeout(timeout);
+					resolve(msg.payload);
+				}
+			};
+		});
+
+		const regRes = await fetch(`${hubUrl}/api/projector/sessions/register`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "sec-session-1",
+				label: "SecondaryRepo",
+				cwd: "/tmp/SecondaryRepo",
+				url: "http://127.0.0.1:9999/projector",
+				wsUrl: "ws://127.0.0.1:9999/ws",
+				pid: process.pid,
+			}),
+		});
+		expect(regRes.status).toBe(200);
+		const broadcast = await broadcastPromise;
+		expect(broadcast.sessions.some(s => s.id === "sec-session-1" && s.label === "SecondaryRepo")).toBe(true);
+
+		const listRes = await fetch(`${hubUrl}/api/projector/sessions`);
+		const listJson = (await listRes.json()) as { sessions: Array<{ id: string }>; viewerCount: number };
+		expect(listJson.sessions.some(s => s.id === "sec-session-1")).toBe(true);
+		expect(listJson.viewerCount).toBe(1);
+
+		const unregRes = await fetch(`${hubUrl}/api/projector/sessions/unregister`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ id: "sec-session-1" }),
+		});
+		const unregJson = (await unregRes.json()) as { sessions: Array<{ id: string }> };
+		expect(unregJson.sessions.some(s => s.id === "sec-session-1")).toBe(false);
+		ws.close();
 	});
 });

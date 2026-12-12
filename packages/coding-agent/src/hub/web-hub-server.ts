@@ -15,7 +15,20 @@ import { SidecarManager } from "../sidecars/sidecar-manager";
 import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
 import { buildSwarmView } from "./swarm-narrator";
-import type { HubConfig, HubEventMessage } from "./types";
+import type { BrowsercastSessionInfo, HubConfig, HubEventMessage } from "./types";
+
+export type { BrowsercastSessionInfo };
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err: unknown) {
+		const code = (err as { code?: string })?.code;
+		return code === "EPERM";
+	}
+}
 
 export class WebHubServer {
 	private static activeBaseUrl: string | undefined;
@@ -27,16 +40,65 @@ export class WebHubServer {
 	private server?: Server<unknown>;
 	private clients = new Set<ServerWebSocket<unknown>>();
 	private projectorViewers = new Map<ServerWebSocket<unknown>, string>();
+	private hubViewers = new Set<ServerWebSocket<unknown>>();
+	private projectorSessions = new Map<string, BrowsercastSessionInfo>();
+	private localSessionId: string;
+	private localSessionLabel: string;
+	private pruneTimer?: ReturnType<typeof setInterval>;
 	private bridgeUnsubscribe?: () => void;
 	private startedAt = Date.now();
 	private config: HubConfig;
 
 	constructor(config?: Partial<HubConfig>) {
+		const cwd = config?.cwd ?? process.cwd();
 		this.config = {
 			port: config?.port ?? 8765,
 			host: config?.host ?? "127.0.0.1",
-			cwd: config?.cwd ?? process.cwd(),
+			cwd,
+			sessionId: config?.sessionId,
+			sessionLabel: config?.sessionLabel,
 		};
+		this.localSessionId = config?.sessionId?.trim() || `session-${process.pid}-${Date.now().toString(36)}`;
+		this.localSessionLabel = config?.sessionLabel?.trim() || path.basename(cwd) || "Session";
+	}
+
+	public getLocalSessionId(): string {
+		return this.localSessionId;
+	}
+
+	public getOpenWindowCount(): number {
+		return new Set([...this.hubViewers, ...this.projectorViewers.keys()]).size;
+	}
+
+	public listProjectorSessions(): BrowsercastSessionInfo[] {
+		const now = Date.now();
+		for (const [id, session] of this.projectorSessions) {
+			if (id === this.localSessionId) continue;
+			if (now - session.lastSeenAt > 45_000 || !isPidAlive(session.pid)) {
+				this.projectorSessions.delete(id);
+			}
+		}
+		return Array.from(this.projectorSessions.values()).sort((a, b) => {
+			if (Boolean(a.isPrimary) !== Boolean(b.isPrimary)) return a.isPrimary ? -1 : 1;
+			return a.registeredAt - b.registeredAt;
+		});
+	}
+
+	private broadcastProjectorSessions(): void {
+		const encoded = JSON.stringify({
+			type: "projector_sessions",
+			payload: {
+				sessions: this.listProjectorSessions(),
+				viewerCount: this.getOpenWindowCount(),
+			},
+			timestamp: Date.now(),
+		});
+		const viewers = new Set([...this.hubViewers, ...this.projectorViewers.keys()]);
+		for (const viewer of viewers) {
+			try {
+				viewer.send(encoded);
+			} catch {}
+		}
 	}
 
 	public async start(): Promise<{ port: number; url: string }> {
@@ -145,6 +207,67 @@ export class WebHubServer {
 					});
 				}
 
+				if (url.pathname === "/api/projector/sessions" && req.method === "GET") {
+					const port = this.server?.port ?? this.config.port;
+					return Response.json({
+						sessions: this.listProjectorSessions(),
+						viewerCount: this.getOpenWindowCount(),
+						hubUrl: `http://${this.config.host}:${port}`,
+					});
+				}
+
+				if (url.pathname === "/api/projector/sessions/register" && req.method === "POST") {
+					try {
+						const body = (await req.json()) as Partial<BrowsercastSessionInfo>;
+						const id = typeof body.id === "string" ? body.id.trim() : "";
+						const wsUrl = typeof body.wsUrl === "string" ? body.wsUrl.trim() : "";
+						if (!id || !/^ws:\/\/(?:127\.0\.0\.1|localhost):\d+\/ws$/.test(wsUrl)) {
+							return Response.json({ ok: false, error: "Invalid session id or localhost wsUrl" }, { status: 400 });
+						}
+						const now = Date.now();
+						const existing = this.projectorSessions.get(id);
+						const sessionCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : this.config.cwd;
+						const label =
+							typeof body.label === "string" && body.label.trim()
+								? body.label.trim()
+								: path.basename(sessionCwd) || "Session";
+						const port = this.server?.port ?? this.config.port;
+						const fallbackUrl = `http://${this.config.host}:${port}/projector?session=${encodeURIComponent(id)}`;
+						this.projectorSessions.set(id, {
+							id,
+							label,
+							cwd: sessionCwd,
+							url: typeof body.url === "string" && body.url.trim() ? body.url.trim() : fallbackUrl,
+							wsUrl,
+							pid: typeof body.pid === "number" && body.pid > 0 ? body.pid : process.pid,
+							isPrimary: existing?.isPrimary ?? id === this.localSessionId,
+							registeredAt: existing?.registeredAt ?? now,
+							lastSeenAt: now,
+						});
+						this.broadcastProjectorSessions();
+						return Response.json({
+							ok: true,
+							viewerCount: this.getOpenWindowCount(),
+							sessions: this.listProjectorSessions(),
+						});
+					} catch {
+						return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+					}
+				}
+
+				if (url.pathname === "/api/projector/sessions/unregister" && req.method === "POST") {
+					try {
+						const body = (await req.json()) as { id?: unknown };
+						const id = typeof body.id === "string" ? body.id.trim() : "";
+						if (id && this.projectorSessions.delete(id)) {
+							this.broadcastProjectorSessions();
+						}
+						return Response.json({ ok: true, sessions: this.listProjectorSessions() });
+					} catch {
+						return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+					}
+				}
+
 				if (url.pathname === "/widgets" || url.pathname === "/widgets/") {
 					const widgetsDir = path.join(getAgentDir(), "widgets");
 					const files = fs.existsSync(widgetsDir)
@@ -198,12 +321,34 @@ export class WebHubServer {
 						const parsed = JSON.parse(String(message));
 						if (parsed.type === "ping") {
 							ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+						} else if (parsed.type === "subscribe_projector_hub") {
+							this.hubViewers.add(ws);
+							ws.send(
+								JSON.stringify({
+									type: "projector_sessions",
+									payload: {
+										sessions: this.listProjectorSessions(),
+										viewerCount: this.getOpenWindowCount(),
+									},
+									timestamp: Date.now(),
+								}),
+							);
 						} else if (parsed.type === "subscribe_projector") {
 							if (!this.projectorViewers.has(ws)) {
 								const viewerId = `viewer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 								this.projectorViewers.set(ws, viewerId);
 								await bridge.addViewer(viewerId);
 							}
+							ws.send(
+								JSON.stringify({
+									type: "projector_sessions",
+									payload: {
+										sessions: this.listProjectorSessions(),
+										viewerCount: this.getOpenWindowCount(),
+									},
+									timestamp: Date.now(),
+								}),
+							);
 							ws.send(JSON.stringify({ type: "projector_pages", payload: bridge.getPagesState(), timestamp: Date.now() }));
 							const cachedFrame = bridge.getLastFrame();
 							if (cachedFrame) {
@@ -237,6 +382,7 @@ export class WebHubServer {
 				},
 				close: async (ws: ServerWebSocket<unknown>) => {
 					this.clients.delete(ws);
+					this.hubViewers.delete(ws);
 					const viewerId = this.projectorViewers.get(ws);
 					if (viewerId) {
 						this.projectorViewers.delete(ws);
@@ -256,6 +402,28 @@ export class WebHubServer {
 		const actualPort = this.server.port ?? this.config.port;
 		const url = `http://${this.config.host}:${actualPort}`;
 		WebHubServer.activeBaseUrl = url;
+		const now = Date.now();
+		this.projectorSessions.set(this.localSessionId, {
+			id: this.localSessionId,
+			label: this.localSessionLabel,
+			cwd: this.config.cwd,
+			url: `${url}/projector?session=${encodeURIComponent(this.localSessionId)}`,
+			wsUrl: `ws://${this.config.host}:${actualPort}/ws`,
+			pid: process.pid,
+			isPrimary: true,
+			registeredAt: now,
+			lastSeenAt: now,
+		});
+		if (!this.pruneTimer) {
+			this.pruneTimer = setInterval(() => {
+				const before = this.projectorSessions.size;
+				this.listProjectorSessions();
+				if (this.projectorSessions.size !== before) {
+					this.broadcastProjectorSessions();
+				}
+			}, 20_000);
+			this.pruneTimer.unref?.();
+		}
 		return {
 			port: actualPort,
 			url,
@@ -277,6 +445,12 @@ export class WebHubServer {
 	}
 
 	public async stop(): Promise<void> {
+		if (this.pruneTimer) {
+			clearInterval(this.pruneTimer);
+			this.pruneTimer = undefined;
+		}
+		this.hubViewers.clear();
+		this.projectorSessions.clear();
 		const bridge = ProjectorBridge.getInstance();
 		for (const viewerId of this.projectorViewers.values()) {
 			await bridge.removeViewer(viewerId);

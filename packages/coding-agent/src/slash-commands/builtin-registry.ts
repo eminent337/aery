@@ -365,10 +365,13 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		],
 		handleTui: async (command, runtime) => {
 			runtime.ctx.editor.setText("");
+			const cwd = runtime.ctx.sessionManager?.getCwd?.() ?? process.cwd();
 			const { handleBrowsercastCommand } = await import("./handlers/browsercast");
 			const message = await handleBrowsercastCommand(command.args ?? "", {
-				cwd: runtime.ctx.sessionManager?.getCwd?.() ?? process.cwd(),
+				cwd,
 				session: runtime.ctx.session as any,
+				sessionId: runtime.ctx.sessionManager?.getSessionId?.(),
+				sessionLabel: path.basename(cwd) || "Session",
 			});
 			runtime.ctx.showStatus(message, { dim: false });
 			return commandConsumed();
