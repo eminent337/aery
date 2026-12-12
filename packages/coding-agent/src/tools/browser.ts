@@ -39,6 +39,19 @@ import { ProjectorBridge } from "../hub/projector-bridge";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
+import { wrapUntrustedData } from "./untrusted-envelope";
+import {
+	runBoundedBrowserScript,
+	SCRIPT_LIMITS,
+	ScriptError,
+	type ScriptExecutionStats,
+	type ScriptLedgerEntry,
+} from "./browser/script-jail";
+import {
+	extractChromeCookiesForSite,
+	isExcludedGoogleAuthSite,
+	listChromeCookieSites,
+} from "./browser/chrome-cookies";
 
 export { extractReadableFromHtml, type ReadableFormat, type ReadableResult } from "./browser/readable";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
@@ -55,7 +68,20 @@ const appSchema = z.object({
 
 const browserSchema = z.object({
 	action: z
-		.enum(["open", "close", "run", "index_elements", "click_element", "vault_fill", "human_login"] as const)
+		.enum([
+			"open",
+			"close",
+			"run",
+			"run_script",
+			"index_elements",
+			"click_element",
+			"vault_fill",
+			"human_login",
+			"webmcp_list_tools",
+			"webmcp_call_tool",
+			"list_chrome_sites",
+			"import_cookies",
+		] as const)
 		.describe("operation"),
 	name: z.string().describe("tab id (default 'main')").optional(),
 	url: z.string().describe("url to open").optional(),
@@ -75,7 +101,14 @@ const browserSchema = z.object({
 		.enum(["accept", "dismiss"] as const)
 		.describe("auto-handle dialogs")
 		.optional(),
-	code: z.string().describe("js body to run in tab").optional(),
+	code: z.string().describe("js body to run in tab (for run or bounded run_script)").optional(),
+	tool_name: z.string().describe("WebMCP tool name for webmcp_call_tool").optional(),
+	tool_args: z.record(z.string(), z.unknown()).describe("JSON arguments object for webmcp_call_tool").optional(),
+	site: z.string().describe("Registrable domain (e.g. 'github.com') for import_cookies").optional(),
+	profile: z
+		.string()
+		.describe("Optional Chrome/Chromium profile name or directory path for list_chrome_sites / import_cookies")
+		.optional(),
 	index: z.number().int().min(1).describe("1-based element index from index_elements for click_element").optional(),
 	viewport_only: z.boolean().describe("For index_elements: limit to viewport elements (default true)").optional(),
 	overlay: z.boolean().describe("For index_elements: draw numbered [1]..[N] visual badges (default true)").optional(),
@@ -104,6 +137,9 @@ export interface BrowserToolDetails {
 	result?: string;
 	meta?: OutputMeta;
 	liveEye?: { at?: number; continuous?: boolean; viewDesc?: string };
+	scriptStats?: ScriptExecutionStats;
+	scriptLedger?: ScriptLedgerEntry[];
+	site?: string;
 }
 
 function resolveBrowserKind(params: BrowserParams, session: ToolSession, existingTab?: TabSession): BrowserKind {
@@ -138,6 +174,15 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		lines.push(`Tab: ${truncateForPrompt(tabName)}`);
 		if (typeof params.url === "string" && params.url.length > 0) {
 			lines.push(`URL: ${truncateForPrompt(params.url)}`);
+		}
+		if (typeof params.site === "string" && params.site.length > 0) {
+			lines.push(`Site: ${truncateForPrompt(params.site)}`);
+		}
+		if (typeof params.tool_name === "string" && params.tool_name.length > 0) {
+			lines.push(`Tool: ${truncateForPrompt(params.tool_name)}`);
+		}
+		if (typeof params.profile === "string" && params.profile.length > 0) {
+			lines.push(`Profile: ${truncateForPrompt(params.profile)}`);
 		}
 		if (typeof params.code === "string" && params.code.length > 0) {
 			lines.push(`Code:\n${truncateForPrompt(params.code)}`);
@@ -186,6 +231,9 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 				case "run":
 					result = await this.#run(name, params, details, timeoutMs, signal);
 					break;
+				case "run_script":
+					result = await this.#runScript(name, params, details, timeoutMs, signal);
+					break;
 				case "index_elements":
 					result = await this.#indexElementsAction(name, params, details, timeoutMs, signal);
 					break;
@@ -197,6 +245,18 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					break;
 				case "human_login":
 					result = await this.#humanLogin(name, params, details, onUpdate, signal);
+					break;
+				case "webmcp_list_tools":
+					result = await this.#webmcpListTools(name, details, timeoutMs, signal);
+					break;
+				case "webmcp_call_tool":
+					result = await this.#webmcpCallTool(name, params, details, timeoutMs, signal);
+					break;
+				case "list_chrome_sites":
+					result = this.#listChromeSites(params, details);
+					break;
+				case "import_cookies":
+					result = await this.#importCookies(name, params, details, timeoutMs, signal, ctx);
 					break;
 				default:
 					throw new ToolError(`Unsupported action: ${(params as BrowserParams).action}`);
@@ -714,6 +774,367 @@ return await page.evaluate(() => {
 				`Completed interactive Google/SSO login (last URL: ${lastUrl}). Session cookies are saved in Aery's persistent browser profile; call browser(action="open", url="${lastUrl}") to continue.`,
 			)
 			.done();
+	}
+
+	async #runScript(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		if (!params.code?.trim()) {
+			throw new ToolError("Missing required parameter 'code' for action 'run_script'.");
+		}
+		const tab = getTab(name);
+		if (!tab) {
+			throw new ToolError(`No open browser tab named ${JSON.stringify(name)}. Call browser(action="open", ...) first.`);
+		}
+		details.browser = tab.browser.kind.kind;
+		details.url = tab.info.url;
+
+		const collectedScreenshots: ScreenshotResult[] = [];
+		const scriptTimeoutMs = Math.min(timeoutMs, SCRIPT_LIMITS.maxTimeoutMs);
+
+		const executor = async (method: string, args: unknown[]): Promise<unknown> => {
+			let tabCode: string;
+			switch (method) {
+				case "url":
+					tabCode = "return tab.url();";
+					break;
+				case "title":
+					tabCode = "return await tab.title();";
+					break;
+				case "observe": {
+					const opts = args[0] && typeof args[0] === "object" ? args[0] : {};
+					tabCode = `return await tab.observe(${JSON.stringify(opts)});`;
+					break;
+				}
+				case "extract": {
+					const fmt = typeof args[0] === "string" ? args[0] : "markdown";
+					tabCode = `return await tab.extract(${JSON.stringify(fmt)});`;
+					break;
+				}
+				case "text": {
+					const sel = String(args[0] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "text(selector) requires a selector", true);
+					tabCode = `
+const val = await page.evaluate((s) => {
+  const el = document.querySelector(s);
+  return el ? (el.textContent || "") : null;
+}, ${JSON.stringify(sel)});
+if (val === null) throw Object.assign(new Error("Element not found: " + ${JSON.stringify(sel)}), { code: "ELEMENT_NOT_FOUND" });
+return val;
+`;
+					break;
+				}
+				case "exists": {
+					const sel = String(args[0] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "exists(selector) requires a selector", true);
+					tabCode = `return await page.evaluate((s) => Boolean(document.querySelector(s)), ${JSON.stringify(sel)});`;
+					break;
+				}
+				case "attribute": {
+					const sel = String(args[0] ?? "");
+					const attr = String(args[1] ?? "");
+					if (!sel || !attr) {
+						throw new ScriptError("INVALID_ARGUMENT", "attribute(selector, attr) requires selector and attr", true);
+					}
+					tabCode = `return await page.evaluate((s, a) => { const el = document.querySelector(s); return el ? el.getAttribute(a) : null; }, ${JSON.stringify(sel)}, ${JSON.stringify(attr)});`;
+					break;
+				}
+				case "waitFor": {
+					const sel = String(args[0] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "waitFor(selector) requires a selector", true);
+					tabCode = `const h = await tab.waitFor(${JSON.stringify(sel)}); await h?.dispose?.().catch(() => {}); return true;`;
+					break;
+				}
+				case "goto": {
+					const targetUrl = String(args[0] ?? "");
+					if (!targetUrl) throw new ScriptError("INVALID_ARGUMENT", "goto(url) requires a URL", true);
+					if (targetUrl !== "about:blank" && process.env.AERY_ALLOW_PRIVATE_NET !== "1") {
+						const isLocalDev = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(targetUrl);
+						if (!isLocalDev || process.env.AERY_STRICT_EGRESS === "1") {
+							await assertPublicUrl(targetUrl);
+						}
+					}
+					const opts = args[1] && typeof args[1] === "object" ? args[1] : undefined;
+					tabCode = opts
+						? `await tab.goto(${JSON.stringify(targetUrl)}, ${JSON.stringify(opts)}); return tab.url();`
+						: `await tab.goto(${JSON.stringify(targetUrl)}); return tab.url();`;
+					break;
+				}
+				case "click": {
+					const sel = String(args[0] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "click(selector) requires a selector", true);
+					tabCode = `await tab.click(${JSON.stringify(sel)}); return true;`;
+					break;
+				}
+				case "clickElement": {
+					const idx = Number(args[0]);
+					if (!Number.isFinite(idx) || idx < 1) {
+						throw new ScriptError("INVALID_ARGUMENT", "clickElement(index) requires a 1-based index", true);
+					}
+					tabCode = `return await tab.clickElement(${Math.trunc(idx)});`;
+					break;
+				}
+				case "fill": {
+					const sel = String(args[0] ?? "");
+					const val = String(args[1] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "fill(selector, value) requires a selector", true);
+					tabCode = `await tab.fill(${JSON.stringify(sel)}, ${JSON.stringify(val)}); return true;`;
+					break;
+				}
+				case "type": {
+					const sel = String(args[0] ?? "");
+					const txt = String(args[1] ?? "");
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "type(selector, text) requires a selector", true);
+					tabCode = `await tab.type(${JSON.stringify(sel)}, ${JSON.stringify(txt)}); return true;`;
+					break;
+				}
+				case "press": {
+					const key = String(args[0] ?? "");
+					if (!key) throw new ScriptError("INVALID_ARGUMENT", "press(key) requires a key name", true);
+					const opts = args[1] && typeof args[1] === "object" ? args[1] : undefined;
+					tabCode = opts
+						? `await tab.press(${JSON.stringify(key)}, ${JSON.stringify(opts)}); return true;`
+						: `await tab.press(${JSON.stringify(key)}); return true;`;
+					break;
+				}
+				case "select": {
+					const sel = String(args[0] ?? "");
+					const vals = args.slice(1).map(v => String(v));
+					if (!sel) throw new ScriptError("INVALID_ARGUMENT", "select(selector, ...values) requires a selector", true);
+					tabCode = `return await tab.select(${JSON.stringify(sel)}, ...${JSON.stringify(vals)});`;
+					break;
+				}
+				case "scroll": {
+					const dx = Number(args[0] ?? 0);
+					const dy = Number(args[1] ?? 0);
+					tabCode = `await tab.scroll(${Number.isFinite(dx) ? dx : 0}, ${Number.isFinite(dy) ? dy : 0}); return true;`;
+					break;
+				}
+				case "screenshot": {
+					const opts = args[0] && typeof args[0] === "object" ? args[0] : {};
+					tabCode = `return await tab.screenshot(${JSON.stringify(opts)});`;
+					break;
+				}
+				case "webmcpListTools":
+					tabCode = "return await tab.webmcpListTools();";
+					break;
+				case "webmcpCallTool": {
+					const toolName = String(args[0] ?? "");
+					const toolArgs = args[1] && typeof args[1] === "object" ? args[1] : {};
+					tabCode = `return await tab.webmcpCallTool(${JSON.stringify(toolName)}, ${JSON.stringify(toolArgs)}, ${scriptTimeoutMs});`;
+					break;
+				}
+				default:
+					throw new ScriptError("POLICY_DENIED", `Unsupported script method: ${method}`, false);
+			}
+
+			const runRes = await runInTab(name, {
+				code: tabCode,
+				timeoutMs: scriptTimeoutMs,
+				signal,
+				session: this.session,
+			});
+			if (method === "goto" && typeof runRes.returnValue === "string") {
+				details.url = runRes.returnValue;
+			}
+			if (runRes.screenshots.length > 0) {
+				collectedScreenshots.push(...runRes.screenshots);
+			}
+			return runRes.returnValue;
+		};
+
+		try {
+			const scriptOutcome = await runBoundedBrowserScript({
+				code: params.code,
+				timeoutMs: scriptTimeoutMs,
+				signal,
+				executor,
+			});
+
+			if (collectedScreenshots.length > 0) {
+				details.screenshots = collectedScreenshots;
+			}
+			details.scriptStats = scriptOutcome.stats;
+			details.scriptLedger = scriptOutcome.ledger;
+
+			const payloadJson = JSON.stringify(
+				{
+					result: scriptOutcome.result ?? null,
+					logs: scriptOutcome.logs,
+					stats: scriptOutcome.stats,
+					ledger: scriptOutcome.ledger,
+				},
+				null,
+				2,
+			);
+			const wrapped = wrapUntrustedData(`browser-script:${details.url ?? name}`, payloadJson);
+			const capped = await enforceInlineByteCap(wrapped, {
+				label: "browser script output",
+				saveArtifact: full => saveBrowserOutputArtifact(this.session, full),
+			});
+			details.result = capped;
+			return toolResult(details).text(capped).done();
+		} catch (err) {
+			if (err instanceof ScriptError) {
+				if (err.stats) details.scriptStats = err.stats;
+				if (err.ledger) details.scriptLedger = err.ledger;
+				throw new ToolError(`Bounded script aborted [${err.code}]: ${err.message}`);
+			}
+			throw err;
+		}
+	}
+
+	async #webmcpListTools(
+		name: string,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const tab = getTab(name);
+		if (!tab) {
+			throw new ToolError(`No open browser tab named ${JSON.stringify(name)}. Call browser(action="open", ...) first.`);
+		}
+		details.browser = tab.browser.kind.kind;
+		details.url = tab.info.url;
+
+		const { returnValue } = await runInTab(name, {
+			code: "return await tab.webmcpListTools();",
+			timeoutMs,
+			signal,
+			session: this.session,
+		});
+		const serialized = stringifyReturnValue(returnValue);
+		const wrapped = wrapUntrustedData(`webmcp:${tab.info.url}`, serialized);
+		const capped = await enforceInlineByteCap(wrapped, {
+			label: "webmcp tool list",
+			saveArtifact: full => saveBrowserOutputArtifact(this.session, full),
+		});
+		details.result = capped;
+		return toolResult(details).text(capped).done();
+	}
+
+	async #webmcpCallTool(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const toolName = params.tool_name?.trim();
+		if (!toolName) {
+			throw new ToolError("Missing required parameter 'tool_name' for action 'webmcp_call_tool'.");
+		}
+		const tab = getTab(name);
+		if (!tab) {
+			throw new ToolError(`No open browser tab named ${JSON.stringify(name)}. Call browser(action="open", ...) first.`);
+		}
+		details.browser = tab.browser.kind.kind;
+		details.url = tab.info.url;
+
+		const args = params.tool_args ?? {};
+		const { returnValue } = await runInTab(name, {
+			code: `return await tab.webmcpCallTool(${JSON.stringify(toolName)}, ${JSON.stringify(args)}, ${timeoutMs});`,
+			timeoutMs,
+			signal,
+			session: this.session,
+		});
+		const serialized = stringifyReturnValue(returnValue);
+		const wrapped = wrapUntrustedData(`webmcp:${tab.info.url}:${toolName}`, serialized);
+		const capped = await enforceInlineByteCap(wrapped, {
+			label: "webmcp tool result",
+			saveArtifact: full => saveBrowserOutputArtifact(this.session, full),
+		});
+		details.result = capped;
+		return toolResult(details).text(capped).done();
+	}
+
+	#listChromeSites(params: BrowserParams, details: BrowserToolDetails): AgentToolResult<BrowserToolDetails> {
+		const profileArg = params.profile?.trim();
+		const isDirPath = Boolean(profileArg && (profileArg.includes("/") || profileArg.includes("\\")));
+		const listed = listChromeCookieSites(
+			isDirPath ? { profileDir: profileArg } : { profile: profileArg },
+		);
+		const summary = [
+			`Chrome profile: ${listed.profile.displayName} (${listed.profile.profileDir})`,
+			`Excluded: Google and corporate auth domains are filtered out (use human_login instead).`,
+			...(listed.sites.length === 0
+				? ["No importable third-party sites found."]
+				: listed.sites.slice(0, 60).map(s => `- ${s.site} (${s.cookieCount} cookies)`)),
+		].join("\n");
+		details.result = summary;
+		return toolResult(details).text(summary).done();
+	}
+
+	async #importCookies(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+		ctx?: AgentToolContext,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const rawSite = params.site?.trim();
+		if (!rawSite) {
+			throw new ToolError("Missing required parameter 'site' for action 'import_cookies'.");
+		}
+		if (isExcludedGoogleAuthSite(rawSite)) {
+			throw new ToolError(
+				`Refused Chrome cookie import for excluded Google/corporate domain ${JSON.stringify(rawSite)}. Use browser(action="human_login") instead.`,
+			);
+		}
+		const tab = getTab(name);
+		if (!tab) {
+			throw new ToolError(`No open browser tab named ${JSON.stringify(name)}. Open the target site first.`);
+		}
+		details.browser = tab.browser.kind.kind;
+		details.url = tab.info.url;
+		details.site = rawSite;
+
+		const profileArg = params.profile?.trim();
+		const isDirPath = Boolean(profileArg && (profileArg.includes("/") || profileArg.includes("\\")));
+		const extracted = extractChromeCookiesForSite(
+			rawSite,
+			isDirPath ? { profileDir: profileArg } : { profile: profileArg },
+		);
+		details.site = extracted.site;
+
+		if (ctx?.hasUI && ctx.ui) {
+			const APPROVE = `✓ Import ${extracted.cookies.length} cookie(s) for ${extracted.site}`;
+			const CANCEL = "✖ Cancel";
+			const choice = await ctx.ui.select(
+				`Allow Aery to import ${extracted.cookies.length} Chrome cookies from "${extracted.profile.displayName}" for ${extracted.site} into tab "${name}"?`,
+				[APPROVE, CANCEL],
+				{ signal },
+			);
+			if (choice !== APPROVE) {
+				throw new ToolError("User cancelled Chrome cookie import.");
+			}
+		}
+
+		let imported = 0;
+		if (extracted.cookies.length > 0) {
+			const res = await runInTab(name, {
+				code: `return await tab.importCookies(${JSON.stringify(extracted.cookies)});`,
+				timeoutMs,
+				signal,
+				session: this.session,
+			});
+			const rv = res.returnValue as { imported?: number } | undefined;
+			imported = typeof rv?.imported === "number" ? rv.imported : extracted.cookies.length;
+		}
+
+		// Never return raw cookie values to the model - metadata summary only.
+		const summary = [
+			`Imported ${imported} cookie(s) for ${extracted.site} into tab ${JSON.stringify(name)}.`,
+			`Source profile: ${extracted.profile.displayName} (${extracted.profile.name})`,
+			...(extracted.skipped > 0 ? [`Skipped: ${extracted.skipped} unreadable/excluded cookie(s)`] : []),
+		].join("\n");
+		details.result = summary;
+		return toolResult(details).text(summary).done();
 	}
 }
 

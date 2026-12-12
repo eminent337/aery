@@ -11,6 +11,7 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aery-core";
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
+import { writeMcpAppBundle } from "../hub/mcp-app-host";
 import { WebHubServer } from "../hub/web-hub-server";
 import type { ToolSession } from "../sdk";
 import { toolResult } from "./tool-result";
@@ -19,6 +20,18 @@ const renderWidgetSchema = z.object({
 	title: z.string().min(1).describe("Widget title shown in the browser tab and WebHub index"),
 	html: z.string().min(1).describe("Self-contained HTML (with inline CSS/JS) for the interactive widget"),
 	id: z.string().optional().describe("Optional stable slug/filename (without .html); derived from title if omitted"),
+	mode: z
+		.enum(["widget", "mcp_app"] as const)
+		.optional()
+		.describe("Render mode: 'widget' (default) or sandboxed 'mcp_app' hosted at /mcp-apps/<id>"),
+	mcp_server: z
+		.string()
+		.optional()
+		.describe("MCP server identifier for storage partition isolation when mode='mcp_app'"),
+	resource_uri: z
+		.string()
+		.optional()
+		.describe("Optional MCP UI resource URI (e.g. ui://...) when mode='mcp_app'"),
 	open_hub: z.boolean().optional().describe("Start local WebHubServer if not already running so a live HTTP URL is available (default true)"),
 });
 
@@ -120,9 +133,9 @@ export class RenderWidgetTool implements AgentTool<typeof renderWidgetSchema> {
 	readonly name = "render_widget";
 	readonly label = "Render Interactive Widget";
 	readonly loadMode = "essential";
-	readonly summary = "Generate and serve an interactive HTML/JS/CSS widget or visualization";
+	readonly summary = "Generate and serve an interactive HTML/JS/CSS widget or sandboxed MCP App view";
 	readonly description =
-		"Create a self-contained interactive HTML/CSS/JS widget (chart, diagram, calculator, dashboard, or visual walkthrough) saved under ~/.aery/agent/widgets/ and served live on the local WebHub (/widgets/<id>.html).";
+		"Create a self-contained interactive HTML/CSS/JS widget saved under ~/.aery/agent/widgets/ (/widgets/<id>.html) or a sandboxed MCP App view saved under ~/.aery/agent/mcp-apps/ (/mcp-apps/<id>) with per-server storage partition isolation and strict CSP.";
 	readonly parameters = renderWidgetSchema;
 	readonly strict = true;
 
@@ -141,6 +154,49 @@ export class RenderWidgetTool implements AgentTool<typeof renderWidgetSchema> {
 		_onUpdate?: unknown,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<Record<string, unknown>>> {
+		if (params.mode === "mcp_app") {
+			const bundle = writeMcpAppBundle({
+				agentDir: this.#agentDir,
+				id: params.id,
+				title: params.title.trim(),
+				html: params.html,
+				mcpServer: params.mcp_server,
+				resourceUri: params.resource_uri,
+			});
+
+			let httpUrl: string | undefined = WebHubServer.getActiveBaseUrl()
+				? `${WebHubServer.getActiveBaseUrl()}/mcp-apps/${bundle.meta.id}`
+				: undefined;
+
+			if (!httpUrl && params.open_hub !== false) {
+				try {
+					const hub = new WebHubServer({ port: 8765, cwd: this.#cwd, agentDir: this.#agentDir });
+					const started = await hub.start();
+					httpUrl = `${started.url}/mcp-apps/${bundle.meta.id}`;
+				} catch {
+					// Fallback to file:// link if port binding is blocked
+				}
+			}
+
+			const lines = [
+				`Rendered sandboxed MCP App "${bundle.meta.title}" (server=${bundle.meta.mcpServer}, partition=${bundle.meta.storagePartition})`,
+				...(httpUrl ? [`Live WebHub URL: ${httpUrl}`] : []),
+				`Local file: file://${bundle.htmlPath}`,
+			];
+
+			return toolResult<Record<string, unknown>>({
+				id: bundle.meta.id,
+				title: bundle.meta.title,
+				mode: "mcp_app",
+				mcpServer: bundle.meta.mcpServer,
+				storagePartition: bundle.meta.storagePartition,
+				filePath: bundle.htmlPath,
+				...(httpUrl ? { url: httpUrl } : {}),
+			})
+				.text(lines.join("\n"))
+				.done();
+		}
+
 		const widgetsDir = getWidgetsDir(this.#agentDir);
 		fs.mkdirSync(widgetsDir, { recursive: true, mode: 0o700 });
 		const slug = sanitizeWidgetSlug(params.id?.trim() || params.title);
@@ -154,7 +210,7 @@ export class RenderWidgetTool implements AgentTool<typeof renderWidgetSchema> {
 
 		if (!httpUrl && params.open_hub !== false) {
 			try {
-				const hub = new WebHubServer({ port: 8765, cwd: this.#cwd });
+				const hub = new WebHubServer({ port: 8765, cwd: this.#cwd, agentDir: this.#agentDir });
 				const started = await hub.start();
 				httpUrl = `${started.url}/widgets/${slug}.html`;
 			} catch {

@@ -29,6 +29,13 @@ import {
 	loadPuppeteerInWorker,
 } from "./launch";
 import { extractReadableFromHtml, type ReadableFormat, type ReadableResult } from "./readable";
+import { type ImportedBrowserCookie } from "./chrome-cookies";
+import {
+	callPageWebMcpTool,
+	listPageWebMcpTools,
+	type WebMcpCallResult,
+	type WebMcpListResult,
+} from "./webmcp";
 import type {
 	Observation,
 	ObservationEntry,
@@ -138,6 +145,9 @@ interface TabApi {
 	indexElements(opts?: { viewportOnly?: boolean; overlay?: boolean; maxElements?: number }): Promise<IndexElementsResult>;
 	clickElement(index: number): Promise<{ clicked: boolean; index: number; tag?: string; text?: string }>;
 	clearElementOverlay(): Promise<void>;
+	webmcpListTools(): Promise<WebMcpListResult>;
+	webmcpCallTool(toolName: string, args?: Record<string, unknown>, callTimeoutMs?: number): Promise<WebMcpCallResult>;
+	importCookies(cookies: ImportedBrowserCookie[]): Promise<{ imported: number }>;
 }
 
 function normalizeSelector(selector: string): string {
@@ -798,6 +808,17 @@ export class WorkerCore {
 			indexElements: async opts => await this.#indexElements(signal, opts),
 			clickElement: async index => await this.#clickIndexedElement(index, signal),
 			clearElementOverlay: async () => await this.#clearElementOverlay(signal),
+			webmcpListTools: async () => await untilAborted(signal, () => listPageWebMcpTools(page)),
+			webmcpCallTool: async (toolName, args, callTimeoutMs) =>
+				await untilAborted(signal, () =>
+					callPageWebMcpTool(page, toolName, args, callTimeoutMs ?? timeoutMs),
+				),
+			importCookies: async cookies => {
+				if (cookies.length > 0) {
+					await untilAborted(signal, () => page.setCookie(...cookies));
+				}
+				return { imported: cookies.length };
+			},
 		};
 	}
 

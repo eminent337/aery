@@ -15,6 +15,12 @@ import { SidecarManager } from "../sidecars/sidecar-manager";
 import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
 import { buildSwarmView } from "./swarm-narrator";
+import {
+	listMcpAppBundles,
+	MCP_APP_CSP,
+	readMcpAppBundle,
+	renderMcpAppHostShell,
+} from "./mcp-app-host";
 import type { BrowsercastSessionInfo, HubConfig, HubEventMessage } from "./types";
 
 export type { BrowsercastSessionInfo };
@@ -55,6 +61,7 @@ export class WebHubServer {
 			port: config?.port ?? 8765,
 			host: config?.host ?? "127.0.0.1",
 			cwd,
+			agentDir: config?.agentDir,
 			sessionId: config?.sessionId,
 			sessionLabel: config?.sessionLabel,
 		};
@@ -286,7 +293,7 @@ export class WebHubServer {
 					const rawName = decodeURIComponent(url.pathname.slice("/widgets/".length));
 					const safeName = path.basename(rawName);
 					if (safeName && safeName.endsWith(".html") && safeName === rawName) {
-						const widgetPath = path.join(getAgentDir(), "widgets", safeName);
+						const widgetPath = path.join(this.config.agentDir ?? getAgentDir(), "widgets", safeName);
 						if (fs.existsSync(widgetPath)) {
 							return new Response(fs.readFileSync(widgetPath, "utf8"), {
 								headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -294,6 +301,53 @@ export class WebHubServer {
 						}
 					}
 					return new Response("Widget Not Found", { status: 404 });
+				}
+
+				if (url.pathname === "/mcp-apps" || url.pathname === "/mcp-apps/") {
+					const apps = listMcpAppBundles(this.config.agentDir ?? getAgentDir());
+					const items = apps
+						.map(
+							app =>
+								`<li><a href="/mcp-apps/${encodeURIComponent(app.id)}">${app.title}</a> <code>${app.mcpServer}</code> (${app.storagePartition})</li>`,
+						)
+						.join("");
+					return new Response(
+						`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Aery MCP Apps</title></head><body style="font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:24px"><h1>Aery Sandboxed MCP App Views</h1>${items ? `<ul>${items}</ul>` : "<p>No MCP Apps rendered yet.</p>"}</body></html>`,
+						{ headers: { "Content-Type": "text/html; charset=utf-8" } },
+					);
+				}
+
+				if (url.pathname.startsWith("/mcp-apps/")) {
+					const rest = url.pathname.slice("/mcp-apps/".length);
+					const agentDir = this.config.agentDir ?? getAgentDir();
+					if (rest.endsWith("/content")) {
+						const rawSlug = decodeURIComponent(rest.slice(0, -"/content".length));
+						const bundle = readMcpAppBundle(rawSlug, agentDir);
+						if (!bundle) {
+							return new Response("MCP App Not Found", { status: 404 });
+						}
+						return new Response(bundle.html, {
+							headers: {
+								"Content-Type": "text/html; charset=utf-8",
+								"Content-Security-Policy": MCP_APP_CSP,
+								"X-Content-Type-Options": "nosniff",
+								"Referrer-Policy": "no-referrer",
+								"Cross-Origin-Resource-Policy": "same-origin",
+							},
+						});
+					}
+					const rawSlug = decodeURIComponent(rest.replace(/\/+$/, ""));
+					const bundle = readMcpAppBundle(rawSlug, agentDir);
+					if (!bundle) {
+						return new Response("MCP App Not Found", { status: 404 });
+					}
+					return new Response(renderMcpAppHostShell(bundle.meta), {
+						headers: {
+							"Content-Type": "text/html; charset=utf-8",
+							"X-Content-Type-Options": "nosniff",
+							"Referrer-Policy": "no-referrer",
+						},
+					});
 				}
 
 				// Dashboard HTML

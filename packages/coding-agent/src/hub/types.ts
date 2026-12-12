@@ -6,6 +6,7 @@ export interface HubConfig {
 	port: number;
 	host: string;
 	cwd: string;
+	agentDir?: string;
 	sessionId?: string;
 	sessionLabel?: string;
 }

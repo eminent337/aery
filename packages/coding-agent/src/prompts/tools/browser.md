@@ -2,10 +2,13 @@ Drives a real Chromium tab with full puppeteer access via JS execution.
 
 <instruction>
 - For static web content (articles, docs, issues/PRs, JSON, PDFs, feeds), prefer the `read` tool with a URL — reader-mode text without spinning up a browser. Use this tool when you need JS execution, authentication, or interactive actions.
-- Five actions:
+- Core actions:
   - `open` - acquire (or reuse) a named tab. `name` defaults to `"main"`. Optional `url` navigates after the tab is ready. Optional `viewport` sets dimensions. Optional `dialogs: "accept" | "dismiss"` auto-handles `alert`/`confirm`/`beforeunload` so navigation/clicks don't hang (default: leave dialogs unhandled - page hangs until caller wires `page.on('dialog', …)`).
   - `close` - release a tab by `name`, or every tab with `all: true`. For spawned-app browsers, set `kill: true` to terminate the process tree (default leaves it running).
   - `run` - execute JS against an existing tab. `code` is the body of an async function with `page`, `browser`, `tab`, `display`, `assert`, `wait` in scope. The function's return value is JSON-stringified into the tool result; multiple `display(value)` calls accumulate text/images.
+  - `run_script` - zero-egress bounded JS automation in an isolated Worker (`browser.*` + `sleep`, no `fetch`/`WebSocket`/`Bun`/`process`, capped at 64 mutating ops / 128 reads / 16 screenshots / 8 consecutive errors / 30s-60s timeout with a 24-op action ledger). Prefer `run_script` over `run` for multi-step workflows on untrusted pages.
+  - `webmcp_list_tools` / `webmcp_call_tool` - discover and invoke structured WebMCP page tools (`tool_name`, `tool_args`) over HTTPS/loopback origins via CDP `WebMCP.*` or `navigator.modelContext`. Automatically blocked on IdP and payment domains; outputs are wrapped as untrusted data.
+  - `list_chrome_sites` / `import_cookies` - list non-Google sites from local Chrome/Chromium/Brave profiles and selectively import a single site's cookies (`site`, optional `profile`) into the open tab without exposing raw cookie values to the model. Google and corporate auth domains are strictly excluded (use `human_login` instead).
   - `index_elements` - tag visible interactive DOM elements (including Shadow DOM) with numbered badges `[1]`..`[N]` and return `{ url, count, elements: [{ index, tag, role, text, rect }] }`. Also available inside `run` as `tab.indexElements()` / `tab.clearElementOverlay()`.
   - `click_element` - click an indexed element from `index_elements` by 1-based `index`. Also available inside `run` as `tab.clickElement(index)`.
   - `vault_fill` - origin-verified zero-LLM credential injection from Aery's encrypted Vault (`entry_id`, plus optional `username_selector`, `password_selector`, `totp_selector`, `submit_selector`). Injects username, password, and live TOTP directly into the page DOM without exposing raw secrets to the model.

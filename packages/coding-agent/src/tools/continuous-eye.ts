@@ -102,7 +102,7 @@ export function shouldAttachContinuousEyeForDesktop(action: string): boolean {
 
 /** Returns true when a browser action mutates browser state and should auto-attach a continuous eye frame. */
 export function shouldAttachContinuousEyeForBrowser(action: string): boolean {
-	return action === "open" || action === "run";
+	return action === "open" || action === "run" || action === "run_script";
 }
 
 function resolveViewToFeederTarget(view: ContinuousEyeView = {}): {
