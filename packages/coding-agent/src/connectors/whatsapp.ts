@@ -482,31 +482,90 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		});
 		sock.ev.on("messaging-history.set", (data: unknown) => {
 			const payload = data as {
-				chats?: Array<{ id?: string; name?: string; unreadCount?: number; conversationTimestamp?: number }>;
-				contacts?: Array<{ id?: string; name?: string; notify?: string }>;
+				chats?: Array<{
+					id?: string;
+					name?: string;
+					lidJid?: string;
+					pnJid?: string;
+					phoneNumber?: string;
+					unreadCount?: number;
+					conversationTimestamp?: number | { low?: number; toNumber?: () => number };
+				}>;
+				contacts?: Array<{
+					id?: string;
+					lid?: string;
+					name?: string;
+					notify?: string;
+					pnJid?: string;
+					phoneNumber?: string;
+				}>;
 				messages?: Array<{
-					key?: { id?: string; remoteJid?: string; participant?: string; fromMe?: boolean };
+					key?: { id?: string; remoteJid?: string; remoteJidAlt?: string; participant?: string; fromMe?: boolean };
 					pushName?: string;
 					message?: Record<string, unknown>;
 					messageTimestamp?: number | { low?: number; toNumber?: () => number };
 				}>;
 			};
+			const lidToPn = new Map<string, { jid: string; phone: string }>();
+			const linkLidPn = (lidRaw?: string, pnRaw?: string) => {
+				if (!lidRaw) return;
+				const lidNorm = normalizeJidNoDevice(lidRaw);
+				if (!lidNorm.endsWith("@lid")) return;
+				const pnInfo = phoneDigitsToPnJid(pnRaw);
+				if (pnInfo) lidToPn.set(lidNorm, pnInfo);
+			};
+			for (const ct of payload?.contacts ?? []) {
+				linkLidPn(ct.lid ?? ct.id, ct.pnJid ?? ct.phoneNumber ?? (ct.id?.endsWith("@s.whatsapp.net") ? ct.id : undefined));
+			}
+			for (const c of payload?.chats ?? []) {
+				linkLidPn(c.lidJid ?? c.id, c.pnJid ?? c.phoneNumber);
+			}
+
 			const updates: WhatsAppChatSummary[] = [];
 			for (const c of payload?.chats ?? []) {
 				if (!c.id) continue;
+				const rawId = normalizeJidNoDevice(c.id);
+				const pnInfo = rawId.endsWith("@lid")
+					? (phoneDigitsToPnJid(c.pnJid) ?? phoneDigitsToPnJid(c.phoneNumber) ?? lidToPn.get(rawId))
+					: phoneDigitsToPnJid(rawId);
+				const jid = rawId.endsWith("@lid") && pnInfo ? pnInfo.jid : rawId;
+				const altJid = rawId.endsWith("@lid") && pnInfo
+					? rawId
+					: c.lidJid
+						? normalizeJidNoDevice(c.lidJid)
+						: undefined;
+				const lastMessageAt = toUnixTimestampMs(c.conversationTimestamp);
 				updates.push({
-					jid: c.id,
-					name: c.name || c.id.split("@")[0] || c.id,
+					jid,
+					...(altJid ? { altJid } : {}),
+					...(pnInfo ? { phone: pnInfo.phone } : {}),
+					name: c.name || pnInfo?.phone || jid.split("@")[0] || jid,
+					hasChat: true,
 					unreadCount: typeof c.unreadCount === "number" ? c.unreadCount : undefined,
-					lastMessageAt:
-						typeof c.conversationTimestamp === "number" ? c.conversationTimestamp * 1000 : undefined,
+					...(lastMessageAt ? { lastMessageAt } : {}),
 				});
 			}
 			for (const ct of payload?.contacts ?? []) {
 				if (!ct.id) continue;
-				const displayName = ct.name || ct.notify;
+				const rawId = normalizeJidNoDevice(ct.id);
+				const pnInfo = rawId.endsWith("@lid")
+					? (phoneDigitsToPnJid(ct.pnJid) ?? phoneDigitsToPnJid(ct.phoneNumber) ?? lidToPn.get(rawId))
+					: (phoneDigitsToPnJid(rawId) ?? phoneDigitsToPnJid(ct.pnJid) ?? phoneDigitsToPnJid(ct.phoneNumber));
+				const jid = rawId.endsWith("@lid") && pnInfo ? pnInfo.jid : rawId;
+				const altJid = rawId.endsWith("@lid") && pnInfo
+					? rawId
+					: ct.lid
+						? normalizeJidNoDevice(ct.lid)
+						: undefined;
+				const displayName = ct.name || ct.notify || pnInfo?.phone;
 				if (!displayName) continue;
-				updates.push({ jid: ct.id, name: displayName });
+				updates.push({
+					jid,
+					...(altJid ? { altJid } : {}),
+					...(pnInfo ? { phone: pnInfo.phone } : {}),
+					name: displayName,
+					hasChat: false,
+				});
 			}
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
 
@@ -516,29 +575,31 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 				for (const m of payload?.messages ?? []) {
 					const rawJid = m.key?.remoteJid;
 					if (!rawJid) continue;
-					const normalized = rawJid.replace(/:\d+@/, "@");
-					if (!readableSet.has(normalized)) continue;
+					const normalized = normalizeJidNoDevice(rawJid);
+					const alt = m.key?.remoteJidAlt ? normalizeJidNoDevice(m.key.remoteJidAlt) : undefined;
+					const mappedPn = normalized.endsWith("@lid") ? lidToPn.get(normalized)?.jid : undefined;
+					const targetReadable =
+						readableSet.has(normalized)
+							? normalized
+							: alt && readableSet.has(alt)
+								? alt
+								: mappedPn && readableSet.has(mappedPn)
+									? mappedPn
+									: null;
+					if (!targetReadable) continue;
 					const text = extractWhatsAppMessageText(m.message);
 					if (!text.trim()) continue;
-					const rawTs = m.messageTimestamp;
-					const tsSec =
-						typeof rawTs === "number"
-							? rawTs
-							: typeof rawTs === "object" && rawTs !== null
-								? typeof rawTs.toNumber === "function"
-									? rawTs.toNumber()
-									: (rawTs.low ?? 0)
-								: 0;
+					const timestampMs = toUnixTimestampMs(m.messageTimestamp) ?? Date.now();
 					msgUpdates.push({
-						id: m.key?.id ?? `${normalized}-${tsSec}`,
-						jid: normalized,
+						id: m.key?.id ?? `${targetReadable}-${Math.floor(timestampMs / 1000)}`,
+						jid: targetReadable,
 						sender:
 							m.pushName ||
 							m.key?.participant?.split("@")[0] ||
-							(m.key?.fromMe ? "You" : normalized.split("@")[0] || normalized),
+							(m.key?.fromMe ? "You" : targetReadable.split("@")[0] || targetReadable),
 						fromMe: Boolean(m.key?.fromMe),
 						text: text.trim(),
-						timestamp: tsSec > 0 ? tsSec * 1000 : Date.now(),
+						timestamp: timestampMs,
 					});
 				}
 				if (msgUpdates.length > 0) upsertWhatsAppMessageCache(this.#authDir, msgUpdates);
@@ -547,12 +608,35 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		sock.ev.on("chats.upsert", (chats: unknown) => {
 			if (!Array.isArray(chats)) return;
 			const updates: WhatsAppChatSummary[] = [];
-			for (const c of chats as Array<{ id?: string; name?: string; unreadCount?: number }>) {
+			for (const c of chats as Array<{
+				id?: string;
+				name?: string;
+				lidJid?: string;
+				pnJid?: string;
+				phoneNumber?: string;
+				unreadCount?: number;
+				conversationTimestamp?: number | { low?: number; toNumber?: () => number };
+			}>) {
 				if (!c.id) continue;
+				const rawId = normalizeJidNoDevice(c.id);
+				const pnInfo = rawId.endsWith("@lid")
+					? (phoneDigitsToPnJid(c.pnJid) ?? phoneDigitsToPnJid(c.phoneNumber))
+					: phoneDigitsToPnJid(rawId);
+				const jid = rawId.endsWith("@lid") && pnInfo ? pnInfo.jid : rawId;
+				const altJid = rawId.endsWith("@lid") && pnInfo
+					? rawId
+					: c.lidJid
+						? normalizeJidNoDevice(c.lidJid)
+						: undefined;
+				const lastMessageAt = toUnixTimestampMs(c.conversationTimestamp);
 				updates.push({
-					jid: c.id,
-					name: c.name || c.id.split("@")[0] || c.id,
+					jid,
+					...(altJid ? { altJid } : {}),
+					...(pnInfo ? { phone: pnInfo.phone } : {}),
+					name: c.name || pnInfo?.phone || jid.split("@")[0] || jid,
+					hasChat: true,
 					unreadCount: typeof c.unreadCount === "number" ? c.unreadCount : undefined,
+					...(lastMessageAt ? { lastMessageAt } : {}),
 				});
 			}
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
@@ -560,10 +644,35 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 		sock.ev.on("contacts.upsert", (contacts: unknown) => {
 			if (!Array.isArray(contacts)) return;
 			const updates: WhatsAppChatSummary[] = [];
-			for (const ct of contacts as Array<{ id?: string; name?: string; notify?: string }>) {
+			for (const ct of contacts as Array<{
+				id?: string;
+				lid?: string;
+				name?: string;
+				notify?: string;
+				pnJid?: string;
+				phoneNumber?: string;
+			}>) {
 				if (!ct.id) continue;
-				const name = ct.name || ct.notify;
-				if (name) updates.push({ jid: ct.id, name });
+				const rawId = normalizeJidNoDevice(ct.id);
+				const pnInfo = rawId.endsWith("@lid")
+					? (phoneDigitsToPnJid(ct.pnJid) ?? phoneDigitsToPnJid(ct.phoneNumber))
+					: (phoneDigitsToPnJid(rawId) ?? phoneDigitsToPnJid(ct.pnJid) ?? phoneDigitsToPnJid(ct.phoneNumber));
+				const jid = rawId.endsWith("@lid") && pnInfo ? pnInfo.jid : rawId;
+				const altJid = rawId.endsWith("@lid") && pnInfo
+					? rawId
+					: ct.lid
+						? normalizeJidNoDevice(ct.lid)
+						: undefined;
+				const name = ct.name || ct.notify || pnInfo?.phone;
+				if (name) {
+					updates.push({
+						jid,
+						...(altJid ? { altJid } : {}),
+						...(pnInfo ? { phone: pnInfo.phone } : {}),
+						name,
+						hasChat: false,
+					});
+				}
 			}
 			if (updates.length > 0) upsertWhatsAppChatCache(this.#authDir, updates);
 		});
@@ -625,38 +734,44 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 			for (const m of payload?.messages ?? []) {
 				const rawJid = m.key?.remoteJid;
 				if (!rawJid) continue;
-				const normalizedJid = rawJid.replace(/:\d+@/, "@");
-				const altJid = m.key?.remoteJidAlt?.replace(/:\d+@/, "@");
-				const rawTs = m.messageTimestamp;
-				const tsSeconds =
-					typeof rawTs === "number"
-						? rawTs
-						: typeof rawTs === "object" && rawTs !== null
-							? typeof rawTs.toNumber === "function"
-								? rawTs.toNumber()
-								: (rawTs.low ?? 0)
-							: 0;
-				const timestampMs = tsSeconds > 0 ? tsSeconds * 1000 : now;
+				const normalizedJid = normalizeJidNoDevice(rawJid);
+				const altJid = m.key?.remoteJidAlt ? normalizeJidNoDevice(m.key.remoteJidAlt) : undefined;
+				const timestampMs = toUnixTimestampMs(m.messageTimestamp) ?? now;
+				const pnInfo =
+					phoneDigitsToPnJid(normalizedJid) ?? (altJid ? phoneDigitsToPnJid(altJid) : null);
+				const cacheJid = normalizedJid.endsWith("@lid") && pnInfo ? pnInfo.jid : normalizedJid;
+				const cacheAltJid = normalizedJid.endsWith("@lid") && pnInfo ? normalizedJid : altJid;
 
 				upsertWhatsAppChatCache(this.#authDir, [
 					{
-						jid: normalizedJid,
-						name: m.pushName || normalizedJid.split("@")[0] || normalizedJid,
+						jid: cacheJid,
+						...(cacheAltJid ? { altJid: cacheAltJid } : {}),
+						...(pnInfo ? { phone: pnInfo.phone } : {}),
+						name: m.pushName || pnInfo?.phone || cacheJid.split("@")[0] || cacheJid,
+						hasChat: true,
 						lastMessageAt: timestampMs,
 					},
 				]);
 				const readableSet = new Set(loadReadableWhatsAppChats(this.#authDir));
-				if (readableSet.has(normalizedJid)) {
+				const targetReadable =
+					readableSet.has(normalizedJid)
+						? normalizedJid
+						: altJid && readableSet.has(altJid)
+							? altJid
+							: readableSet.has(cacheJid)
+								? cacheJid
+								: null;
+				if (targetReadable) {
 					const extractedForCache = extractWhatsAppMessageText(m.message);
 					if (extractedForCache.trim()) {
 						upsertWhatsAppMessageCache(this.#authDir, [
 							{
-								id: m.key?.id ?? `${normalizedJid}-${timestampMs}`,
-								jid: normalizedJid,
+								id: m.key?.id ?? `${targetReadable}-${timestampMs}`,
+								jid: targetReadable,
 								sender:
 									m.pushName ||
 									(m.key as { participant?: string } | undefined)?.participant?.split("@")[0] ||
-									(m.key?.fromMe ? "You" : normalizedJid.split("@")[0] || normalizedJid),
+									(m.key?.fromMe ? "You" : targetReadable.split("@")[0] || targetReadable),
 								fromMe: Boolean(m.key?.fromMe),
 								text: extractedForCache.trim(),
 								timestamp: timestampMs,
@@ -722,6 +837,7 @@ export class BaileysWhatsAppAdapter implements WhatsAppTransportAdapter {
 				jid: g.id,
 				name: g.subject || g.id,
 				isGroup: true,
+				hasChat: true,
 			}));
 			if (result.length > 0) upsertWhatsAppChatCache(this.#authDir, result);
 			return result;
@@ -1058,9 +1174,107 @@ export function clearWhatsAppAuth(authDir: string): boolean {
 export interface WhatsAppChatSummary {
 	jid: string;
 	name: string;
+	altJid?: string;
+	phone?: string;
+	hasChat?: boolean;
 	isGroup?: boolean;
 	unreadCount?: number;
 	lastMessageAt?: number;
+}
+
+function normalizeJidNoDevice(jid: string): string {
+	return jid.trim().replace(/:\d+@/, "@");
+}
+
+/**
+ * Extract digit sequence for phone-like WhatsApp inputs or `@s.whatsapp.net` / `@c.us` JIDs.
+ * Returns `""` for group/LID/broadcast/newsletter JIDs or alphabetic queries.
+ */
+export function extractWhatsAppPhoneDigits(input: string): string {
+	const trimmed = input.trim();
+	if (!trimmed) return "";
+	const lower = trimmed.toLowerCase();
+	if (lower.includes("@")) {
+		if (!lower.endsWith("@s.whatsapp.net") && !lower.endsWith("@c.us")) {
+			return "";
+		}
+		const user = trimmed.split("@")[0]?.replace(/:\d+$/, "") ?? "";
+		return user.replace(/[^\d]/g, "");
+	}
+	if (/[a-z]/i.test(trimmed)) return "";
+	return trimmed.replace(/[^\d]/g, "");
+}
+
+export function matchesPhoneDigits(haystackDigits: string, queryDigits: string): boolean {
+	if (!haystackDigits || queryDigits.length < 7) return false;
+	const localQuery = queryDigits.replace(/^0+/, "");
+	const localHay = haystackDigits.replace(/^0+/, "");
+	if (haystackDigits === queryDigits || (localQuery.length >= 7 && localHay === localQuery)) return true;
+	if (haystackDigits.includes(queryDigits)) return true;
+	if (localQuery.length >= 7 && haystackDigits.includes(localQuery)) return true;
+	const suffixLen = Math.min(9, localQuery.length, localHay.length);
+	return suffixLen >= 7 && localHay.slice(-suffixLen) === localQuery.slice(-suffixLen);
+}
+
+/**
+ * Match a WhatsApp chat/contact against a search query (name, JID, alt JID, or phone number,
+ * including space/dash/`+`/leading-zero local variants).
+ */
+export function matchesWhatsAppQuery(
+	candidate: { name?: string; jid?: string; altJid?: string; phone?: string },
+	query: string,
+): boolean {
+	const lower = query.trim().toLowerCase();
+	if (!lower) return true;
+	const fields = [candidate.name, candidate.jid, candidate.altJid, candidate.phone];
+	if (fields.some(f => f && f.toLowerCase().includes(lower))) {
+		return true;
+	}
+	const qDigits = extractWhatsAppPhoneDigits(query);
+	if (qDigits.length >= 7) {
+		for (const f of fields) {
+			if (!f) continue;
+			const fDigits = extractWhatsAppPhoneDigits(f);
+			if (matchesPhoneDigits(fDigits, qDigits)) return true;
+		}
+	}
+	return false;
+}
+
+/** Convert Baileys numeric or protobuf `Long` timestamps to Unix milliseconds. */
+export function toUnixTimestampMs(rawTs: unknown): number | undefined {
+	let val = 0;
+	if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+		val = rawTs;
+	} else if (typeof rawTs === "object" && rawTs !== null) {
+		const obj = rawTs as { low?: number; toNumber?: () => number };
+		val = typeof obj.toNumber === "function" ? obj.toNumber() : (obj.low ?? 0);
+	}
+	if (!Number.isFinite(val) || val <= 0) return undefined;
+	return val < 1e12 ? val * 1000 : val;
+}
+
+function phoneDigitsToPnJid(raw?: string): { jid: string; phone: string } | null {
+	if (!raw) return null;
+	const digits = raw.includes("@") ? extractWhatsAppPhoneDigits(raw) : raw.replace(/[^\d]/g, "");
+	if (digits.length < 7) return null;
+	return { jid: `${digits}@s.whatsapp.net`, phone: `+${digits}` };
+}
+
+function chatRankScore(c: WhatsAppChatSummary): number {
+	if (c.hasChat === true || Boolean(c.lastMessageAt) || Boolean(c.unreadCount) || c.isGroup) return 1;
+	if (c.hasChat === false) return -1;
+	return 0;
+}
+
+function sortWhatsAppChatSummaries(chats: WhatsAppChatSummary[]): WhatsAppChatSummary[] {
+	return [...chats].sort((a, b) => {
+		const tsDiff = (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0);
+		if (tsDiff !== 0) return tsDiff;
+		const scoreDiff = chatRankScore(b) - chatRankScore(a);
+		if (scoreDiff !== 0) return scoreDiff;
+		return (b.unreadCount ?? 0) - (a.unreadCount ?? 0);
+	});
 }
 
 function getChatCachePath(authDir: string): string {
@@ -1083,19 +1297,62 @@ export function upsertWhatsAppChatCache(authDir: string, updates: WhatsAppChatSu
 		fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
 		const existing = loadWhatsAppChatCache(authDir);
 		const map = new Map<string, WhatsAppChatSummary>();
-		for (const item of existing) map.set(item.jid, item);
+		const altIndex = new Map<string, string>();
+		const indexEntry = (entry: WhatsAppChatSummary) => {
+			map.set(entry.jid, entry);
+			if (entry.altJid) altIndex.set(entry.altJid, entry.jid);
+		};
+		for (const item of existing) {
+			indexEntry(item);
+		}
 		for (const u of updates) {
 			if (!u.jid || u.jid === "status@broadcast") continue;
-			const prev = map.get(u.jid);
-			map.set(u.jid, {
-				jid: u.jid,
-				name: u.name && u.name !== u.jid.split("@")[0] ? u.name : (prev?.name ?? u.name),
-				isGroup: u.isGroup ?? prev?.isGroup ?? u.jid.endsWith("@g.us"),
+			const uJid = normalizeJidNoDevice(u.jid);
+			const uAlt = u.altJid ? normalizeJidNoDevice(u.altJid) : undefined;
+			let targetJid = uJid;
+			let prev = map.get(uJid);
+			if (!prev && uAlt && map.has(uAlt)) {
+				prev = map.get(uAlt);
+				if (uJid.endsWith("@s.whatsapp.net") && uAlt.endsWith("@lid")) {
+					map.delete(uAlt);
+				} else {
+					targetJid = uAlt;
+				}
+			} else if (!prev && altIndex.has(uJid)) {
+				const canonKey = altIndex.get(uJid)!;
+				prev = map.get(canonKey);
+				targetJid = canonKey;
+			}
+
+			const prevUser = prev?.jid.split("@")[0] ?? "";
+			const uUser = targetJid.split("@")[0] ?? "";
+			const uHasRealName = Boolean(u.name && u.name !== uUser && !u.jid.endsWith("@lid"));
+			const prevHasRealName = Boolean(prev?.name && prev.name !== prevUser && !prev.jid.endsWith("@lid"));
+			const resolvedName = uHasRealName
+				? u.name
+				: prevHasRealName
+					? prev!.name
+					: u.phone || prev?.phone || u.name || prev?.name || targetJid;
+
+			const hasChat =
+				prev?.hasChat === true || u.hasChat === true ? true : (u.hasChat ?? prev?.hasChat);
+			const mergedAlt =
+				(uAlt && uAlt !== targetJid ? uAlt : undefined) ??
+				(prev?.altJid && prev.altJid !== targetJid ? prev.altJid : undefined);
+			const mergedPhone = u.phone ?? prev?.phone;
+			const nextEntry: WhatsAppChatSummary = {
+				jid: targetJid,
+				name: resolvedName,
+				...(mergedAlt ? { altJid: mergedAlt } : {}),
+				...(mergedPhone ? { phone: mergedPhone } : {}),
+				...(hasChat !== undefined ? { hasChat } : {}),
+				isGroup: u.isGroup ?? prev?.isGroup ?? targetJid.endsWith("@g.us"),
 				unreadCount: u.unreadCount ?? prev?.unreadCount,
 				lastMessageAt: Math.max(u.lastMessageAt ?? 0, prev?.lastMessageAt ?? 0) || undefined,
-			});
+			};
+			indexEntry(nextEntry);
 		}
-		const sorted = [...map.values()].sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+		const sorted = sortWhatsAppChatSummaries([...map.values()]);
 		fs.writeFileSync(getChatCachePath(authDir), JSON.stringify(sorted, null, 2), { mode: 0o600 });
 	} catch {
 		// Best-effort cache write
@@ -1264,15 +1521,14 @@ export async function listWhatsAppChats(options: {
 		}
 	}
 
+	chats = sortWhatsAppChatSummaries(chats);
 	const selfJid = getSelfWhatsAppJid(options.authDir);
 	if (selfJid && !chats.some(c => c.jid === selfJid)) {
-		chats = [{ jid: selfJid, name: "Message Yourself (You)", isGroup: false }, ...chats];
+		chats = [{ jid: selfJid, name: "Message Yourself (You)", isGroup: false, hasChat: true }, ...chats];
 	}
 
-	const q = options.query?.trim().toLowerCase();
-	const filtered = q
-		? chats.filter(c => c.name.toLowerCase().includes(q) || c.jid.toLowerCase().includes(q))
-		: chats;
+	const q = options.query?.trim();
+	const filtered = q ? chats.filter(c => matchesWhatsAppQuery(c, q)) : chats;
 	return filtered.slice(0, Math.min(Math.max(options.limit ?? 25, 1), 100));
 }
 
@@ -1329,6 +1585,54 @@ export function revokeReadableWhatsAppChat(authDir: string, jid: string): string
 	return list;
 }
 
+function pickReadableChatLabel(matched: WhatsAppChatSummary): string {
+	const jidUser = matched.jid.split("@")[0] ?? "";
+	const isOpaqueLid = matched.jid.endsWith("@lid") && (!matched.name || matched.name === jidUser);
+	if (isOpaqueLid) {
+		if (matched.phone) return matched.phone;
+		if (matched.altJid) {
+			const altDigits = extractWhatsAppPhoneDigits(matched.altJid);
+			if (altDigits.length >= 7) return `+${altDigits}`;
+		}
+	}
+	return matched.name;
+}
+
+function findMatchingWhatsAppChat(chats: WhatsAppChatSummary[], chatQuery: string): WhatsAppChatSummary | undefined {
+	const query = chatQuery.trim();
+	const lower = query.toLowerCase();
+	const qDigits = extractWhatsAppPhoneDigits(query);
+	return (
+		chats.find(c => c.jid.toLowerCase() === lower || c.altJid?.toLowerCase() === lower) ??
+		chats.find(c => c.name.toLowerCase() === lower) ??
+		(qDigits.length >= 7
+			? chats.find(c => {
+					const qLocal = qDigits.replace(/^0+/, "");
+					for (const f of [c.jid, c.altJid, c.phone, c.name]) {
+						if (!f) continue;
+						const fDigits = extractWhatsAppPhoneDigits(f);
+						if (!fDigits) continue;
+						if (fDigits === qDigits || (qLocal.length >= 7 && fDigits.replace(/^0+/, "") === qLocal)) {
+							return true;
+						}
+					}
+					return false;
+				})
+			: undefined) ??
+		chats.find(c => matchesWhatsAppQuery(c, query))
+	);
+}
+
+function formatUnresolvedChatLabel(query: string, jid: string): string {
+	const trimmed = query.trim();
+	const lower = trimmed.toLowerCase();
+	if (lower.endsWith("@s.whatsapp.net") || lower.endsWith("@c.us")) {
+		const digits = extractWhatsAppPhoneDigits(trimmed);
+		if (digits) return `+${digits}`;
+	}
+	return trimmed || jid;
+}
+
 export function resolveWhatsAppChatTarget(
 	authDir: string,
 	chatQuery: string,
@@ -1336,17 +1640,13 @@ export function resolveWhatsAppChatTarget(
 	const query = chatQuery.trim();
 	if (!query) return null;
 	const chats = loadWhatsAppChatCache(authDir);
-	const lower = query.toLowerCase();
-	const matched =
-		chats.find(c => c.jid.toLowerCase() === lower) ??
-		chats.find(c => c.name.toLowerCase() === lower) ??
-		chats.find(c => c.name.toLowerCase().includes(lower) || c.jid.toLowerCase().includes(lower));
+	const matched = findMatchingWhatsAppChat(chats, query);
 	if (matched) {
-		return { jid: matched.jid.replace(/:\d+@/, "@"), chatName: matched.name };
+		return { jid: normalizeJidNoDevice(matched.jid), chatName: pickReadableChatLabel(matched) };
 	}
-	if (query.includes("@") || /^\+?\d[\d\s-]{6,}$/.test(query)) {
+	if (query.includes("@") || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
 		const jid = normalizeWhatsAppJid(query);
-		return { jid, chatName: jid };
+		return { jid, chatName: formatUnresolvedChatLabel(query, jid) };
 	}
 	return null;
 }
@@ -1409,20 +1709,16 @@ export async function readWhatsAppMessages(options: {
 		});
 	}
 
-	const lower = query.toLowerCase();
-	const matched =
-		chats.find(c => c.jid.toLowerCase() === lower) ??
-		chats.find(c => c.name.toLowerCase() === lower) ??
-		chats.find(c => c.name.toLowerCase().includes(lower) || c.jid.toLowerCase().includes(lower));
+	const matched = findMatchingWhatsAppChat(chats, query);
 
 	let targetJid: string;
 	let chatName: string;
 	if (matched) {
-		targetJid = matched.jid.replace(/:\d+@/, "@");
-		chatName = matched.name;
-	} else if (query.includes("@") || /^\+?\d[\d\s-]{6,}$/.test(query)) {
+		targetJid = normalizeJidNoDevice(matched.jid);
+		chatName = pickReadableChatLabel(matched);
+	} else if (query.includes("@") || /^\+?\d[\d\s()-]{6,}$/.test(query)) {
 		targetJid = normalizeWhatsAppJid(query);
-		chatName = targetJid;
+		chatName = formatUnresolvedChatLabel(query, targetJid);
 	} else {
 		const sample = chats
 			.slice(0, 8)

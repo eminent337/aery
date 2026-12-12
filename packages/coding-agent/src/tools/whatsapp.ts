@@ -16,6 +16,7 @@ import {
 	allowReadableWhatsAppChat,
 	deleteWhatsAppMessage,
 	editWhatsAppMessage,
+	extractWhatsAppPhoneDigits,
 	getSelfWhatsAppJid,
 	getWhatsAppAuthStatus,
 	isLiveWhatsAppListenerRunning,
@@ -31,6 +32,8 @@ import {
 	setWhatsAppAutoListen,
 	startLiveWhatsAppListener,
 	stopLiveWhatsAppListener,
+	upsertWhatsAppChatCache,
+	type WhatsAppChatSummary,
 } from "../connectors/whatsapp";
 import {
 	getWhatsAppWebProfileDir,
@@ -78,6 +81,31 @@ const whatsappSchema = z.object({
 
 export type WhatsAppToolParams = z.infer<typeof whatsappSchema>;
 
+export interface WhatsAppToolDeps {
+	listWhatsAppChats: typeof listWhatsAppChats;
+	listWhatsAppWebChats: typeof listWhatsAppWebChats;
+	readWhatsAppMessages: typeof readWhatsAppMessages;
+	readWhatsAppWebMessages: typeof readWhatsAppWebMessages;
+	resolveWhatsAppChatTarget: typeof resolveWhatsAppChatTarget;
+	upsertWhatsAppChatCache: typeof upsertWhatsAppChatCache;
+}
+
+function buildApprovalKeys(...values: Array<string | undefined>): Set<string> {
+	const keys = new Set<string>();
+	for (const val of values) {
+		if (!val) continue;
+		const trimmed = val.trim().toLowerCase();
+		if (trimmed) keys.add(trimmed);
+		const digits = extractWhatsAppPhoneDigits(val);
+		if (digits.length >= 7) {
+			keys.add(digits);
+			const local = digits.replace(/^0+/, "");
+			if (local.length >= 7) keys.add(local);
+		}
+	}
+	return keys;
+}
+
 export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
@@ -92,10 +120,20 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly #authDir: string;
 	readonly #cwd: string;
 	readonly #sessionApprovedChats = new Set<string>();
+	readonly #deps: WhatsAppToolDeps;
 
-	constructor(session?: ToolSession, authDir?: string) {
+	constructor(session?: ToolSession, authDir?: string, deps?: Partial<WhatsAppToolDeps>) {
 		this.#cwd = session?.cwd ?? process.cwd();
 		this.#authDir = authDir ?? path.join(getAgentDir(), "whatsapp-auth");
+		this.#deps = {
+			listWhatsAppChats,
+			listWhatsAppWebChats,
+			readWhatsAppMessages,
+			readWhatsAppWebMessages,
+			resolveWhatsAppChatTarget,
+			upsertWhatsAppChatCache,
+			...deps,
+		};
 	}
 
 	async execute(
@@ -157,44 +195,63 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 		}
 
 		if (params.action === "list_chats") {
-			let chats: Array<{ jid: string; name: string; isGroup: boolean; unreadCount?: number }> = [];
+			const chats: WhatsAppChatSummary[] = [];
+			const seenNames = new Set<string>();
+			const seenPhones = new Set<string>();
+			const addUniqueChat = (chat: WhatsAppChatSummary) => {
+				const nameKey = chat.name.trim().toLowerCase();
+				const digits =
+					extractWhatsAppPhoneDigits(chat.phone || "") ||
+					extractWhatsAppPhoneDigits(chat.jid) ||
+					extractWhatsAppPhoneDigits(chat.name);
+				const localPhone = digits.length >= 7 ? digits.replace(/^0+/, "") : "";
+				if (nameKey && seenNames.has(nameKey)) return;
+				if (localPhone && seenPhones.has(localPhone)) return;
+				if (nameKey) seenNames.add(nameKey);
+				if (localPhone) seenPhones.add(localPhone);
+				chats.push(chat);
+			};
+
+			if (webLinked) {
+				const webChats = await this.#deps
+					.listWhatsAppWebChats({
+						profileDir: webProfileDir,
+						query: params.query,
+						limit: params.limit,
+					})
+					.catch(() => [] as WhatsAppChatSummary[]);
+				if (webChats.length > 0) {
+					this.#deps.upsertWhatsAppChatCache(this.#authDir, webChats);
+					for (const wc of webChats) addUniqueChat(wc);
+				}
+			}
+
 			try {
-				chats = await listWhatsAppChats({
+				const baileysChats = await this.#deps.listWhatsAppChats({
 					authDir: this.#authDir,
 					query: params.query,
 					limit: params.limit,
 					refresh: params.refresh,
 				});
+				for (const bc of baileysChats) addUniqueChat(bc);
 			} catch (err) {
-				if (!webLinked) throw err;
+				if (!webLinked && chats.length === 0) throw err;
 			}
-			if (webLinked && (chats.length === 0 || params.refresh)) {
-				const webChats = await listWhatsAppWebChats({
-					profileDir: webProfileDir,
-					query: params.query,
-					limit: params.limit,
-				}).catch(() => []);
-				const existingNames = new Set(chats.map(c => c.name.toLowerCase()));
-				for (const wc of webChats) {
-					if (!existingNames.has(wc.name.toLowerCase())) {
-						existingNames.add(wc.name.toLowerCase());
-						chats.push(wc);
-					}
-				}
-			}
+
 			if (chats.length === 0) {
 				return toolResult<Record<string, unknown>>({ count: 0 })
 					.text("No WhatsApp chats found matching that query.")
 					.done();
 			}
-			const formatted = chats
-				.slice(0, Math.min(Math.max(params.limit ?? 25, 1), 100))
+			const maxChats = Math.min(Math.max(params.limit ?? 25, 1), 100);
+			const sliced = chats.slice(0, maxChats);
+			const formatted = sliced
 				.map(
 					c =>
 						`- ${c.name} [${c.jid}]${c.isGroup ? " (group)" : ""}${c.unreadCount ? ` (${c.unreadCount} unread)` : ""}`,
 				)
 				.join("\n");
-			return toolResult<Record<string, unknown>>({ count: chats.length, chats })
+			return toolResult<Record<string, unknown>>({ count: sliced.length, chats: sliced })
 				.text(wrapUntrustedData("whatsapp:chats", formatted))
 				.done();
 		}
@@ -205,7 +262,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'allow_read'.");
 			}
 			const resolved =
-				resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
+				this.#deps.resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
 				(webLinked ? { jid: targetChat, chatName: targetChat } : null);
 			if (!resolved) {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found. Run list_chats first.`);
@@ -220,8 +277,9 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					{ signal },
 				);
 				if (choice === ALLOW_SESSION) {
-					this.#sessionApprovedChats.add(resolved.jid.toLowerCase());
-					this.#sessionApprovedChats.add(resolved.chatName.toLowerCase());
+					for (const key of buildApprovalKeys(resolved.jid, resolved.chatName, targetChat)) {
+						this.#sessionApprovedChats.add(key);
+					}
 					return toolResult<Record<string, unknown>>({
 						jid: resolved.jid,
 						chatName: resolved.chatName,
@@ -250,14 +308,15 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'revoke_read'.");
 			}
 			const resolved =
-				resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
+				this.#deps.resolveWhatsAppChatTarget(this.#authDir, targetChat) ??
 				(webLinked ? { jid: targetChat, chatName: targetChat } : null);
 			if (!resolved) {
 				throw new ToolError(`WhatsApp chat "${targetChat}" not found.`);
 			}
 			const allowed = revokeReadableWhatsAppChat(this.#authDir, resolved.jid);
-			this.#sessionApprovedChats.delete(resolved.jid.toLowerCase());
-			this.#sessionApprovedChats.delete(resolved.chatName.toLowerCase());
+			for (const key of buildApprovalKeys(resolved.jid, resolved.chatName, targetChat)) {
+				this.#sessionApprovedChats.delete(key);
+			}
 			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
 				.text(`Read access revoked and cached messages purged for ${resolved.chatName} (${resolved.jid}).`)
 				.done();
@@ -268,16 +327,16 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			if (!targetChat) {
 				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'read_messages'.");
 			}
-			const resolved = resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const resolved = this.#deps.resolveWhatsAppChatTarget(this.#authDir, targetChat);
 			const chatLabel = resolved?.chatName ?? targetChat;
 			const chatKey = resolved?.jid ?? targetChat;
-			const readable = new Set(loadReadableWhatsAppChats(this.#authDir));
+			const approvalKeys = buildApprovalKeys(chatKey, chatLabel, targetChat);
+			const readable = loadReadableWhatsAppChats(this.#authDir);
+			const readableKeys = buildApprovalKeys(...readable);
 			const isSelf = Boolean(selfJid && resolved?.jid === selfJid);
-			const sessionAllowed =
-				this.#sessionApprovedChats.has(chatKey.toLowerCase()) ||
-				this.#sessionApprovedChats.has(chatLabel.toLowerCase());
-			const alreadyApproved =
-				isSelf || sessionAllowed || (resolved ? readable.has(resolved.jid) : readable.has(chatKey));
+			const sessionAllowed = [...approvalKeys].some(k => this.#sessionApprovedChats.has(k));
+			const diskAllowed = [...approvalKeys].some(k => readableKeys.has(k));
+			const alreadyApproved = isSelf || sessionAllowed || diskAllowed;
 
 			if (!alreadyApproved) {
 				if (context?.hasUI && context.ui) {
@@ -290,8 +349,9 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 						{ signal },
 					);
 					if (choice === ALLOW_SESSION) {
-						this.#sessionApprovedChats.add(chatKey.toLowerCase());
-						this.#sessionApprovedChats.add(chatLabel.toLowerCase());
+						for (const key of approvalKeys) {
+							this.#sessionApprovedChats.add(key);
+						}
 					} else if (choice !== ALLOW_ONCE) {
 						throw new ToolError(`User denied reading WhatsApp chat "${chatLabel}".`);
 					}
@@ -304,7 +364,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 
 			// Prefer on-demand WhatsApp Web reader when linked so full previous history is readable without caching other chats
 			if (webLinked) {
-				const webRes = await readWhatsAppWebMessages({
+				const webRes = await this.#deps.readWhatsAppWebMessages({
 					profileDir: webProfileDir,
 					chat: chatLabel,
 					limit: params.limit,
@@ -332,7 +392,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					.done();
 			}
 
-			const res = await readWhatsAppMessages({
+			const res = await this.#deps.readWhatsAppMessages({
 				authDir: this.#authDir,
 				chat: targetChat,
 				limit: params.limit,
