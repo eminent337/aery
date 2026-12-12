@@ -108,6 +108,7 @@ import { MicrovmSandboxTool } from "./microvm-sandbox";
 import { MultiPromptReviewTool } from "./multi-prompt-review";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { EnterPlanModeTool, ExitPlanModeTool } from "./plan-mode";
+import { PrReviewTool } from "./pr-review";
 import { EnterWorktreeTool, ExitWorktreeTool } from "./worktree";
 import { QuickLauncherTool } from "./quick-launcher";
 import { ReadTool } from "./read";
@@ -795,6 +796,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	exit_plan_mode: s => new ExitPlanModeTool(s),
 	enter_worktree: s => new EnterWorktreeTool(s),
 	exit_worktree: s => new ExitWorktreeTool(s),
+	pr_review: s => new PrReviewTool(s),
 	set_model: s => new SetModelTool(s),
 	set_fast: s => new SetFastTool(s),
 	advisor: s => new AdvisorTool(s),

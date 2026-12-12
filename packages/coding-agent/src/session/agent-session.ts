@@ -239,6 +239,7 @@ import {
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { GitCheckpointService } from "@aryee337/aery-core/checkpoint";
 import { SessionCheckpointCoordinator } from "../checkpoint";
+import { LimitAutoResumeEngine, type LimitAutoResumeState } from "./limit-auto-resume";
 import type { CheckpointState } from "../tools/checkpoint";
 import { outputMeta } from "../tools/output-meta";
 import { normalizeLocalScheme, resolveToCwd } from "../tools/path-utils";
@@ -1133,6 +1134,7 @@ export class AgentSession {
 	#turnFence = new TurnFenceManager();
 	#activeTurnLease: TurnLease | undefined = undefined;
 	#toolCircuitBreaker = new ToolFailureCircuitBreaker();
+	readonly #limitAutoResume = new LimitAutoResumeEngine();
 	readonly trustGate = new TrustGate({
 		rules: new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules(),
 	});
@@ -2369,7 +2371,7 @@ export class AgentSession {
 					};
 					this.#pendingRewindReport = undefined;
 				}
-				if (toolName === "rewind" && !isError && this.#checkpointState) {
+				if (toolName === "rewind" && !isError && (details as { undone?: boolean } | undefined)?.undone !== true && this.#checkpointState) {
 					const detailReport = typeof details?.report === "string" ? details.report.trim() : "";
 					const textReport = content?.find(part => part.type === "text")?.text?.trim() ?? "";
 					const report = detailReport || textReport;
@@ -4680,6 +4682,14 @@ export class AgentSession {
 
 	get checkpointCoordinator(): SessionCheckpointCoordinator | undefined {
 		return this.#checkpointCoordinator;
+	}
+
+	getLimitAutoResumeState(): LimitAutoResumeState {
+		return this.#limitAutoResume.getState();
+	}
+
+	disarmLimitAutoResume(): void {
+		this.#limitAutoResume.disarm();
 	}
 
 	get progressiveMemoryCoordinator(): ProgressiveMemoryCoordinator | undefined {
@@ -9693,7 +9703,17 @@ export class AgentSession {
 		// assistant error message is preserved in agent state so the caller
 		// can act on it.
 		const maxDelayMs = retrySettings.maxDelayMs;
-		if (maxDelayMs > 0 && delayMs > maxDelayMs && !switchedCredential && !switchedModel) {
+		const limitAutoResumeEnabled = retrySettings.limitAutoResumeEnabled ?? true;
+		const limitAutoResumeMaxWaitMs = retrySettings.limitAutoResumeMaxWaitMs ?? 30 * 60 * 1000;
+		const useLimitAutoResume =
+			!switchedCredential &&
+			!switchedModel &&
+			maxDelayMs > 0 &&
+			delayMs > maxDelayMs &&
+			limitAutoResumeEnabled &&
+			(limitAutoResumeMaxWaitMs <= 0 || delayMs <= limitAutoResumeMaxWaitMs);
+
+		if (maxDelayMs > 0 && delayMs > maxDelayMs && !switchedCredential && !switchedModel && !useLimitAutoResume) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#emitSessionEvent({
@@ -9711,7 +9731,7 @@ export class AgentSession {
 			attempt: this.#retryAttempt,
 			maxAttempts: retrySettings.maxRetries,
 			delayMs,
-			errorMessage,
+			errorMessage: useLimitAutoResume ? `[LimitAutoResume] ${errorMessage}` : errorMessage,
 		});
 
 		// Remove error message from agent state (keep in session for history)
@@ -9720,12 +9740,24 @@ export class AgentSession {
 			this.agent.replaceMessages(messages.slice(0, -1));
 		}
 
-		// Wait with exponential backoff (abortable).
+		// Wait with exponential backoff or LimitAutoResume countdown (abortable).
 		const retryAbortController = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = retryAbortController;
 		try {
-			await scheduler.wait(delayMs, { signal: retryAbortController.signal });
+			if (useLimitAutoResume) {
+				const res = await this.#limitAutoResume.arm({
+					delayMs,
+					reason: errorMessage,
+					maxWaitMs: limitAutoResumeMaxWaitMs,
+					signal: retryAbortController.signal,
+				});
+				if (!res.resumed) {
+					throw new Error(res.error || "Retry cancelled");
+				}
+			} else {
+				await scheduler.wait(delayMs, { signal: retryAbortController.signal });
+			}
 		} catch {
 			if (this.#retryAbortController !== retryAbortController) {
 				return false;
@@ -9757,6 +9789,7 @@ export class AgentSession {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
+		this.#limitAutoResume.disarm();
 		this.#retryAbortController?.abort();
 		// Note: _retryAttempt is reset in the catch block of _autoRetry
 		this.#resolveRetry();

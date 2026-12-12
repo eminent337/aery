@@ -1,5 +1,7 @@
 import { CameraWatchLoop } from "./camera-control";
 import { ProjectorBridge } from "../hub/projector-bridge";
+import { type EmergencyStopController, getDefaultEmergencyStopController } from "./desktop-emergency-stop";
+import { DesktopAppPolicyStore } from "./desktop-policy";
 import {
 	detectOutputScale,
 	detectPlatformDriver,
@@ -207,6 +209,8 @@ export const desktopControlSchema = z
 				"xvfb_key",
 				"xvfb_project",
 				"xvfb_close",
+				// Per-app Scoped Access Control
+				"request_access",
 			])
 			.describe(
 				"Desktop action to perform: unified action runner ('run' or 'batch' for high-speed multi-step execution), visual inspection ('live_eye', 'screenshot', 'list_windows', 'cursor_pos', 'display_info'), window lifecycle ('focus_window', 'close_window', 'switch_workspace', 'launch_app'), system control ('system_control'), or headless GUI testing ('xvfb_*').",
@@ -416,6 +420,14 @@ export const desktopControlSchema = z
 			.describe("Pre-authorize live input types for live_mode_on."),
 		query: z.string().optional().describe("Window address, title, or class query."),
 		app: z.string().optional().describe("Application name, window title, or PID."),
+		target_app: z
+			.string()
+			.optional()
+			.describe("Target application name/wm_class for per-app scoped policy enforcement (e.g. 'code', 'firefox', '1password')."),
+		access_decision: z
+			.enum(["allow", "ask", "deny"])
+			.optional()
+			.describe("Policy decision when action='request_access'."),
 		force: z
 			.boolean()
 			.optional()
@@ -6850,9 +6862,16 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 
 	/** Host session — optional so probes/tests can construct the tool standalone. */
 	private readonly session?: ToolSession;
+	private readonly policyStore: DesktopAppPolicyStore;
+	private readonly emergencyStop: EmergencyStopController;
 
-	constructor(session?: ToolSession) {
+	constructor(
+		session?: ToolSession,
+		options?: { policyStore?: DesktopAppPolicyStore; emergencyStop?: EmergencyStopController },
+	) {
 		this.session = session;
+		this.policyStore = options?.policyStore ?? new DesktopAppPolicyStore();
+		this.emergencyStop = options?.emergencyStop ?? getDefaultEmergencyStopController();
 	}
 
 	async execute(
@@ -6880,6 +6899,86 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 	): Promise<AgentToolResult> {
+		const readOnlyActions = new Set([
+			"live_eye",
+			"snapshot",
+			"find_element",
+			"screenshot",
+			"list_windows",
+			"cursor_pos",
+			"display_info",
+			"highlight",
+			"wait",
+			"xvfb_screenshot",
+			"xvfb_list_windows",
+			"live_mode_status",
+			"live_backend_probe",
+			"request_access",
+		]);
+
+		if (params.action === "request_access") {
+			const appName = (params.target_app || params.app || "").trim();
+			if (appName && params.access_decision) {
+				const entry = this.policyStore.setPolicy(appName, params.access_decision);
+				return {
+					content: [{ type: "text", text: `Updated desktop access policy for "${entry.app}" -> ${entry.decision}.` }],
+					details: { app: entry.app, decision: entry.decision, entry },
+				};
+			}
+			if (appName) {
+				const resolved = this.policyStore.getPolicy(appName);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Desktop access policy for "${resolved.app}": ${resolved.decision} (source: ${resolved.source}).`,
+						},
+					],
+					details: resolved,
+				};
+			}
+			const policies = this.policyStore.listPolicies();
+			return {
+				content: [
+					{
+						type: "text",
+						text:
+							policies.length === 0
+								? "No explicit desktop app policy overrides configured."
+								: policies.map(p => `- ${p.app}: ${p.decision}`).join("\n"),
+					},
+				],
+				details: { policies },
+			};
+		}
+
+		if (!readOnlyActions.has(params.action) && this.emergencyStop.isHalted()) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Desktop automation halted by emergency stop (${this.emergencyStop.getReason() ?? "halted"}). Reset desktop_emergency_stop before continuing.`,
+					},
+				],
+				details: { error: "emergency_stop_active", reason: this.emergencyStop.getReason() },
+			};
+		}
+
+		const scopedApp = (params.target_app || params.app || "").trim();
+		if (!readOnlyActions.has(params.action) && scopedApp) {
+			const check = await this.policyStore.checkAction(scopedApp, params.action, { signal });
+			if (!check.allowed) {
+				return {
+					content: [{ type: "text", text: check.reason ?? `Blocked by per-app policy for "${scopedApp}" (${check.decision}).` }],
+					details: {
+						error: check.decision === "deny" ? "app_policy_denied" : "app_policy_ask_required",
+						app: scopedApp,
+						decision: check.decision,
+					},
+				};
+			}
+		}
+
 		const modifiersError = modifierRefusal(params.action, params.modifiers);
 		if (modifiersError) {
 			return { content: [{ type: "text", text: modifiersError }], details: { error: "invalid_modifiers" } };

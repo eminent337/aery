@@ -323,6 +323,30 @@ export function renderProjectorHtml(): string {
   .diff-add { color: #4ade80; }
   .diff-del { color: #f87171; }
   .diff-hunk { color: #38bdf8; }
+  .pill.inspect { background: #1e293b; color: #38bdf8; border-color: #38bdf8; }
+  .inspect-box {
+    position: absolute;
+    z-index: 20;
+    pointer-events: none;
+    border: 2px solid #38bdf8;
+    background: rgba(56, 189, 248, 0.15);
+    display: none;
+  }
+  .inspect-card {
+    margin: 0.5rem 0;
+    border: 1px solid #38bdf8;
+    border-radius: 6px;
+    background: var(--panel-alt);
+    padding: 0.55rem 0.65rem;
+    font-size: 0.78rem;
+  }
+  .inspect-card pre {
+    margin: 0.35rem 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.72rem;
+    color: var(--text);
+  }
   @media (max-width: 960px) {
     main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
     aside { border-left: none; border-top: 1px solid var(--border); }
@@ -337,6 +361,7 @@ export function renderProjectorHtml(): string {
   <span class="brand">Aery Browsercast Projector</span>
   <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
+  <button id="inspect-btn" class="pill" title="Click elements on the projected page to inspect selector, styles, and context">Inspect Element</button>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
   <span id="conn-badge" style="font-size:0.75rem;color:var(--muted);">Connecting...</span>
   <a href="/" style="color: var(--muted); font-size: 0.8rem; text-decoration: none;">Hub</a>
@@ -344,6 +369,7 @@ export function renderProjectorHtml(): string {
 <main id="layout">
   <section id="stage" class="stage">
     <div id="agent-status-pill" class="agent-pill state-idle"><span class="agent-dot"></span><span id="agent-status-text">Idle</span></div>
+    <div id="inspect-box" class="inspect-box" aria-hidden="true"></div>
     <div id="agent-cursor" class="agent-cursor" aria-hidden="true">
       <div class="agent-cursor-ring"></div>
       <svg width="20" height="20" viewBox="0 0 24 24" fill="#38bdf8" stroke="#0f172a" stroke-width="1.8">
@@ -360,7 +386,10 @@ export function renderProjectorHtml(): string {
       <button id="collapse-btn" class="collapse-btn" title="Collapse or expand Activity & Changes">&raquo;</button>
     </div>
     <div id="collapse-strip" class="collapse-strip" title="Click to expand Activity & Changes">Activity &amp; Changes</div>
-    <div id="panel-activity" class="panel active"></div>
+    <div id="panel-activity" class="panel active">
+      <div id="inspect-card-slot"></div>
+      <div id="activity-list"></div>
+    </div>
     <div id="panel-changes" class="panel">
       <div style="margin-bottom: 0.5rem; display: flex; justify-content: flex-end;">
         <button id="refresh-diff-btn">Refresh Diffs</button>
@@ -382,8 +411,11 @@ export function renderProjectorHtml(): string {
   const pageSelect = document.getElementById('page-select');
   const urlBar = document.getElementById('url-bar');
   const controlBtn = document.getElementById('control-btn');
+  const inspectBtn = document.getElementById('inspect-btn');
+  const inspectBoxEl = document.getElementById('inspect-box');
+  const inspectCardSlot = document.getElementById('inspect-card-slot');
   const connBadge = document.getElementById('conn-badge');
-  const activityEl = document.getElementById('panel-activity');
+  const activityEl = document.getElementById('activity-list');
   const changesEl = document.getElementById('changes-list');
   const layoutEl = document.getElementById('layout');
   const stageEl = document.getElementById('stage');
@@ -394,6 +426,8 @@ export function renderProjectorHtml(): string {
   const collapseBtn = document.getElementById('collapse-btn');
   const collapseStrip = document.getElementById('collapse-strip');
   let controlEnabled = false;
+  let inspectMode = false;
+  let lastAnnotation = '';
   let sidebarCollapsed = false;
 
   function toggleSidebar() {
@@ -514,7 +548,41 @@ export function renderProjectorHtml(): string {
       } else if (msg.type === 'projector_activity') renderActivity((msg.payload && msg.payload.items) || []);
       else if (msg.type === 'projector_changes') renderChanges(msg.payload || {});
       else if (msg.type === 'projector_cursor') renderAgentCursor(msg.payload || {});
+      else if (msg.type === 'projector_element_selected') renderInspectedElement(msg.payload || {});
     });
+  }
+
+  function renderInspectedElement(payload) {
+    const el = payload && payload.element;
+    const annotation = (payload && payload.annotation) || '';
+    lastAnnotation = annotation;
+    if (el && el.rect && inspectBoxEl && screen.naturalWidth > 0) {
+      const stageRect = stageEl.getBoundingClientRect();
+      const imgRect = screen.getBoundingClientRect();
+      const sx = imgRect.width / (screen.naturalWidth || imgRect.width);
+      const sy = imgRect.height / (screen.naturalHeight || imgRect.height);
+      inspectBoxEl.style.left = Math.round((imgRect.left - stageRect.left) + el.rect.x * sx) + 'px';
+      inspectBoxEl.style.top = Math.round((imgRect.top - stageRect.top) + el.rect.y * sy) + 'px';
+      inspectBoxEl.style.width = Math.max(4, Math.round(el.rect.width * sx)) + 'px';
+      inspectBoxEl.style.height = Math.max(4, Math.round(el.rect.height * sy)) + 'px';
+      inspectBoxEl.style.display = 'block';
+    }
+    if (inspectCardSlot && annotation) {
+      inspectCardSlot.innerHTML =
+        '<div class="inspect-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+            '<strong>Selected DOM Element</strong>' +
+            '<button id="copy-annotation-btn" class="pill">Copy Context</button>' +
+          '</div>' +
+          '<pre>' + esc(annotation) + '</pre>' +
+        '</div>';
+      const copyBtn = document.getElementById('copy-annotation-btn');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', () => {
+          try { navigator.clipboard.writeText(lastAnnotation); copyBtn.textContent = 'Copied!'; } catch {}
+        });
+      }
+    }
   }
 
   function renderAgentCursor(cursor) {
@@ -649,6 +717,12 @@ export function renderProjectorHtml(): string {
       applyControlUi(next);
     }
   });
+  inspectBtn.addEventListener('click', () => {
+    inspectMode = !inspectMode;
+    inspectBtn.className = 'pill' + (inspectMode ? ' inspect' : '');
+    inspectBtn.textContent = inspectMode ? 'Inspect: ON' : 'Inspect Element';
+    if (!inspectMode && inspectBoxEl) inspectBoxEl.style.display = 'none';
+  });
   document.getElementById('refresh-diff-btn').addEventListener('click', () => send({ type: 'refresh_diff' }));
 
   document.querySelectorAll('.tab').forEach(btn => {
@@ -687,6 +761,13 @@ export function renderProjectorHtml(): string {
     if (controlEnabled) e.preventDefault();
   });
   screen.addEventListener('mousedown', e => {
+    if (inspectMode) {
+      const pt = mapCoords(e);
+      if (pt) {
+        send({ type: 'inspect_element', x: pt.x, y: pt.y });
+      }
+      return;
+    }
     if (!controlEnabled) return;
     const pt = mapCoords(e);
     if (!pt) return;
@@ -694,7 +775,7 @@ export function renderProjectorHtml(): string {
     screen.focus();
   });
   screen.addEventListener('mouseup', e => {
-    if (!controlEnabled) return;
+    if (inspectMode || !controlEnabled) return;
     const pt = mapCoords(e);
     if (!pt) return;
     send({ type: 'input_event', event: { kind: 'mouseup', x: pt.x, y: pt.y, button: mouseButtonOf(e) } });

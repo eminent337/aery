@@ -62,6 +62,44 @@ export interface ProjectorAgentCursor {
 	timestamp: number;
 }
 
+export interface ProjectorSelectedElement {
+	tag: string;
+	id?: string;
+	classes: string[];
+	selector: string;
+	text: string;
+	rect: { x: number; y: number; width: number; height: number };
+	styles: Record<string, string>;
+	url: string;
+	pageTitle: string;
+	timestamp: number;
+}
+
+/**
+ * Format an inspected DOM element into a structured annotation block
+ * compatible with Claude Desktop's preview element context format.
+ */
+export function formatElementAnnotationContext(el: ProjectorSelectedElement): string {
+	const classStr = el.classes.length > 0 ? `.${el.classes.join(".")}` : "";
+	const idStr = el.id ? `#${el.id}` : "";
+	const styleSummary = Object.entries(el.styles)
+		.map(([k, v]) => `${k}: ${v}`)
+		.join("; ");
+	return [
+		"<preview-annotation-context>",
+		`url: ${el.url}`,
+		`title: ${el.pageTitle}`,
+		`element: <${el.tag}${idStr}${classStr}>`,
+		`selector: ${el.selector}`,
+		`rect: x=${Math.round(el.rect.x)} y=${Math.round(el.rect.y)} w=${Math.round(el.rect.width)} h=${Math.round(el.rect.height)}`,
+		styleSummary ? `styles: ${styleSummary}` : "",
+		el.text ? `text: ${el.text}` : "",
+		"</preview-annotation-context>",
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
 /** Infer Browsercast agent cursor state, label, and optional coordinates from a tool call. */
 export function inferAgentCursorFromTool(
 	toolName: string,
@@ -245,6 +283,7 @@ export class ProjectorBridge {
 	#activity: ProjectorActivityItem[] = [];
 	#changes: ProjectorFileChange[] = [];
 	#cursor: ProjectorAgentCursor = { state: "idle", label: "Idle", timestamp: Date.now() };
+	#lastSelectedElement: ProjectorSelectedElement | null = null;
 	#cwd = process.cwd();
 	#sessionUnsubscribe: (() => void) | undefined;
 	#boundSession: unknown;
@@ -396,6 +435,95 @@ export class ProjectorBridge {
 
 	getChanges(): ProjectorFileChange[] {
 		return [...this.#changes];
+	}
+
+	getLastSelectedElement(): ProjectorSelectedElement | null {
+		return this.#lastSelectedElement;
+	}
+
+	/**
+	 * Inspect the DOM element at viewport coordinates `(x, y)` on the active browser page,
+	 * emit `projector_element_selected`, and return structured annotation metadata.
+	 */
+	async inspectElementAt(x: number, y: number): Promise<ProjectorSelectedElement | null> {
+		if (!this.#selectedPageId) return null;
+		const target = this.#pages.get(this.#selectedPageId);
+		if (!target || target.kind !== "browser") return null;
+
+		try {
+			const result = await target.page.evaluate((px: number, py: number) => {
+				const doc = (globalThis as any).document;
+				const win = (globalThis as any).window;
+				if (!doc || typeof doc.elementFromPoint !== "function") return null;
+				const el = doc.elementFromPoint(px, py);
+				if (!el) return null;
+
+				const buildSelector = (node: any): string => {
+					if (node.id) return `#${String(node.id)}`;
+					const parts: string[] = [];
+					let cur = node;
+					for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+						let seg = String(cur.tagName || "div").toLowerCase();
+						if (cur.id) {
+							parts.unshift(`#${String(cur.id)}`);
+							break;
+						}
+						if (typeof cur.className === "string" && cur.className.trim()) {
+							const cls = cur.className.trim().split(/\s+/).slice(0, 2).join(".");
+							if (cls) seg += `.${cls}`;
+						}
+						parts.unshift(seg);
+						cur = cur.parentElement;
+					}
+					return parts.join(" > ");
+				};
+
+				const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: px, y: py, width: 0, height: 0 };
+				const cs = win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : null;
+				const classList: string[] = typeof el.className === "string"
+					? String(el.className).trim().split(/\s+/).filter(Boolean).slice(0, 8)
+					: [];
+				const styles: Record<string, string> = cs
+					? {
+							color: String(cs.color || ""),
+							backgroundColor: String(cs.backgroundColor || ""),
+							fontSize: String(cs.fontSize || ""),
+							display: String(cs.display || ""),
+							position: String(cs.position || ""),
+						}
+					: {};
+				return {
+					tag: String(el.tagName || "div").toLowerCase(),
+					...(el.id ? { id: String(el.id) } : {}),
+					classes: classList,
+					selector: buildSelector(el),
+					text: String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 240),
+					rect: {
+						x: Number(rect.x) || 0,
+						y: Number(rect.y) || 0,
+						width: Number(rect.width) || 0,
+						height: Number(rect.height) || 0,
+					},
+					styles,
+					url: String(doc.location?.href || ""),
+					pageTitle: String(doc.title || ""),
+				};
+			}, x, y);
+
+			if (!result) return null;
+			const selected: ProjectorSelectedElement = {
+				...result,
+				timestamp: Date.now(),
+			};
+			this.#lastSelectedElement = selected;
+			this.#emit("projector_element_selected", {
+				element: selected,
+				annotation: formatElementAnnotationContext(selected),
+			});
+			return selected;
+		} catch {
+			return null;
+		}
 	}
 
 	getViewerCount(): number {

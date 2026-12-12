@@ -13,7 +13,8 @@ import type { Server, ServerWebSocket } from "bun";
 import { AgentRegistry } from "../registry/agent-registry";
 import { SidecarManager } from "../sidecars/sidecar-manager";
 import { NativeSwarmRuntime } from "../swarm/native-swarm-runtime";
-import { ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
+import { EventLoopStallMonitor } from "../utils/stall-monitor";
+import { formatElementAnnotationContext, ProjectorBridge, type ProjectorInputEvent } from "./projector-bridge";
 import { renderProjectorHtml } from "./projector-ui";
 import { buildSwarmView } from "./swarm-narrator";
 import {
@@ -54,6 +55,7 @@ export class WebHubServer {
 	private localSessionLabel: string;
 	private pruneTimer?: ReturnType<typeof setInterval>;
 	private bridgeUnsubscribe?: () => void;
+	private stallMonitor = new EventLoopStallMonitor();
 	private startedAt = Date.now();
 	private config: HubConfig;
 
@@ -112,6 +114,7 @@ export class WebHubServer {
 	}
 
 	public async start(): Promise<{ port: number; url: string }> {
+		this.stallMonitor.start();
 		const sidecarManager = SidecarManager.getInstance();
 		await sidecarManager.discover(this.config.cwd);
 		const bridge = ProjectorBridge.getInstance();
@@ -141,7 +144,12 @@ export class WebHubServer {
 
 				// API Endpoints
 				if (url.pathname === "/api/health") {
-					return Response.json({ status: "ok", timestamp: Date.now() });
+					return Response.json({
+						status: "ok",
+						timestamp: Date.now(),
+						uptimeMs: Date.now() - this.startedAt,
+						eventLoop: this.stallMonitor.getSnapshot(),
+					});
 				}
 
 				if (url.pathname === "/api/status") {
@@ -290,6 +298,28 @@ export class WebHubServer {
 							this.broadcastProjectorSessions();
 						}
 						return Response.json({ ok: true, sessions: this.listProjectorSessions() });
+					} catch {
+						return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+					}
+				}
+
+				if (url.pathname === "/api/projector/inspect" && req.method === "POST") {
+					try {
+						const body = (await req.json()) as { x?: unknown; y?: unknown };
+						const x = typeof body.x === "number" ? body.x : NaN;
+						const y = typeof body.y === "number" ? body.y : NaN;
+						if (!Number.isFinite(x) || !Number.isFinite(y)) {
+							return Response.json({ ok: false, error: "Numeric x and y are required" }, { status: 400 });
+						}
+						const element = await bridge.inspectElementAt(x, y);
+						if (!element) {
+							return Response.json({ ok: false, error: "No browser page element matched coordinates" }, { status: 404 });
+						}
+						return Response.json({
+							ok: true,
+							element,
+							annotation: formatElementAnnotationContext(element),
+						});
 					} catch {
 						return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
 					}
@@ -479,6 +509,24 @@ export class WebHubServer {
 							await bridge.dispatchInput(parsed.event as ProjectorInputEvent);
 						} else if (parsed.type === "refresh_diff") {
 							await bridge.refreshChanges();
+						} else if (
+							parsed.type === "inspect_element" &&
+							typeof parsed.x === "number" &&
+							typeof parsed.y === "number"
+						) {
+							const element = await bridge.inspectElementAt(parsed.x, parsed.y);
+							if (element) {
+								ws.send(
+									JSON.stringify({
+										type: "projector_element_selected",
+										payload: {
+											element,
+											annotation: formatElementAnnotationContext(element),
+										},
+										timestamp: Date.now(),
+									}),
+								);
+							}
 						} else if (parsed.type === "mcp_app_tool_call") {
 							const res = await dispatchMcpAppToolCall({
 								appId: typeof parsed.appId === "string" ? parsed.appId : "",
@@ -567,6 +615,7 @@ export class WebHubServer {
 	}
 
 	public async stop(): Promise<void> {
+		this.stallMonitor.stop();
 		if (this.pruneTimer) {
 			clearInterval(this.pruneTimer);
 			this.pruneTimer = undefined;

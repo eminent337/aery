@@ -1020,6 +1020,26 @@ export const SETTINGS_SCHEMA = {
 				"Maximum wait between retries, in ms. When the provider asks us to wait longer than this and no credential or model fallback succeeds, the request fails fast instead of sleeping (e.g. 3-hour Anthropic rate-limit windows).",
 		},
 	},
+	"retry.limitAutoResumeEnabled": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "model",
+			label: "Auto-Resume On Limit",
+			description:
+				"Automatically arm LimitAutoResume countdown when a usage-limit reset window exceeds retry.maxDelayMs (up to retry.limitAutoResumeMaxWaitMs).",
+		},
+	},
+	"retry.limitAutoResumeMaxWaitMs": {
+		type: "number",
+		default: 30 * 60 * 1000,
+		ui: {
+			tab: "model",
+			label: "Auto-Resume Max Wait",
+			description:
+				"Maximum rate-limit reset wait in ms (default 30 min) that LimitAutoResume will wait before failing fast.",
+		},
+	},
 	"retry.fallbackChains": { type: "record", default: {} as Record<string, string[]> },
 	"retry.fallbackRevertPolicy": {
 		type: "enum",
@@ -3792,6 +3812,8 @@ export interface RetrySettings {
 	maxRetries: number;
 	baseDelayMs: number;
 	maxDelayMs: number;
+	limitAutoResumeEnabled?: boolean;
+	limitAutoResumeMaxWaitMs?: number;
 }
 
 export interface MemoriesSettings {

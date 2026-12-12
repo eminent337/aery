@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 import { AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
 import { getSubagentDefinition } from "./builtin-subagents";
 import { runSubagentQaReviews, type SubagentQaReviewRequest, type SubagentQaReviewResult } from "./subagent-qa";
+import { sanitizeUnifiedDiff } from "../utils/diff-sanitizer";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,7 +27,7 @@ export async function collectSubagentDiff(session?: any, cwd?: string): Promise<
 		const sessionDiff =
 			typeof session?.getDiff === "function" ? await session.getDiff() : session?.diff;
 		if (typeof sessionDiff === "string" && sessionDiff.trim().length > 0) {
-			return sessionDiff;
+			return sanitizeUnifiedDiff(sessionDiff).diff;
 		}
 	} catch {
 		// Fall back to workspace git diff
@@ -36,10 +37,11 @@ export async function collectSubagentDiff(session?: any, cwd?: string): Promise<
 	if (!targetCwd) return undefined;
 
 	const execOpts = { cwd: targetCwd, maxBuffer: 512 * 1024, timeout: 10_000 };
+	const nonLockArgs = ["-c", "gc.auto=0", "-c", "core.commitGraph=false"];
 	try {
-		const { stdout } = await execFileAsync("git", ["diff", "HEAD"], execOpts);
+		const { stdout } = await execFileAsync("git", [...nonLockArgs, "diff", "HEAD"], execOpts);
 		if (stdout && stdout.trim().length > 0) {
-			return stdout;
+			return sanitizeUnifiedDiff(stdout).diff;
 		}
 	} catch {
 		// Unborn HEAD or git diff HEAD unavailable; try unstaged + cached diffs
@@ -47,11 +49,11 @@ export async function collectSubagentDiff(session?: any, cwd?: string): Promise<
 
 	try {
 		const [unstaged, cached] = await Promise.all([
-			execFileAsync("git", ["diff"], execOpts).then(r => r.stdout).catch(() => ""),
-			execFileAsync("git", ["diff", "--cached"], execOpts).then(r => r.stdout).catch(() => ""),
+			execFileAsync("git", [...nonLockArgs, "diff"], execOpts).then(r => r.stdout).catch(() => ""),
+			execFileAsync("git", [...nonLockArgs, "diff", "--cached"], execOpts).then(r => r.stdout).catch(() => ""),
 		]);
 		const combined = [cached.trim(), unstaged.trim()].filter(Boolean).join("\n");
-		return combined.length > 0 ? combined : undefined;
+		return combined.length > 0 ? sanitizeUnifiedDiff(combined).diff : undefined;
 	} catch {
 		return undefined;
 	}

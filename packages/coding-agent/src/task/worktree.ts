@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@aryee337/aery-engine";
-import { getWorktreeDir, hashPath, logger, Snowflake } from "@aryee337/aery-utils";
+import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@aryee337/aery-utils";
 import * as git from "../utils/git";
 
 const { IsoBackendKind } = natives;
@@ -635,4 +635,141 @@ export async function cleanupTaskBranches(repoRoot: string, branches: string[]):
 	for (const branch of branches) {
 		await git.branch.tryDelete(repoRoot, branch);
 	}
+}
+
+export const NON_LOCKING_GIT_ARGS = ["-c", "gc.auto=0", "-c", "core.commitGraph=false"] as const;
+
+export interface PruneStaleWorktreesOptions {
+	/** Root folder holding orphaned/stale worktrees (defaults to getWorktreesDir() from utils). */
+	worktreesRoot?: string;
+	/** Maximum age in ms before a non-active worktree directory is pruned (default 24h; pass 0 for all). */
+	maxAgeMs?: number;
+	/** When true, measure and report candidates without deleting files or pruning git refs. */
+	dryRun?: boolean;
+	/** Worktree paths currently in active use that must never be deleted. */
+	activePaths?: Iterable<string>;
+}
+
+export interface PruneStaleWorktreesResult {
+	scanned: number;
+	removed: string[];
+	skippedActive: string[];
+	freedBytes: number;
+	dryRun: boolean;
+}
+
+async function computeDirSizeBytes(dirPath: string): Promise<number> {
+	let total = 0;
+	let entries: Dirent[];
+	try {
+		entries = await fs.readdir(dirPath, { withFileTypes: true });
+	} catch {
+		return 0;
+	}
+	for (const entry of entries) {
+		const full = path.join(dirPath, entry.name);
+		if (entry.isDirectory()) {
+			total += await computeDirSizeBytes(full);
+		} else if (entry.isFile()) {
+			try {
+				const st = await fs.stat(full);
+				total += st.size;
+			} catch {}
+		}
+	}
+	return total;
+}
+
+/**
+ * Scan for orphaned or stale agent worktrees (matching Claude Desktop `DeviceStorage`
+ * worktree cleanup), compute reclaimed size, remove stale directories, and run
+ * non-locking `git worktree prune`.
+ */
+export async function pruneStaleWorktrees(
+	repoRoot: string,
+	options: PruneStaleWorktreesOptions = {},
+): Promise<PruneStaleWorktreesResult> {
+	const root = options.worktreesRoot ?? getWorktreesDir();
+	const maxAgeMs = options.maxAgeMs ?? 24 * 60 * 60 * 1000;
+	const dryRun = Boolean(options.dryRun);
+	const resolvedRepoRoot = path.resolve(repoRoot);
+	const activeSet = new Set<string>([resolvedRepoRoot]);
+	if (options.activePaths) {
+		for (const p of options.activePaths) {
+			activeSet.add(path.resolve(p));
+		}
+	}
+
+	const candidates = new Set<string>();
+	try {
+		const entries = await fs.readdir(root, { withFileTypes: true });
+		for (const entry of entries) {
+			if (entry.isDirectory()) {
+				candidates.add(path.resolve(root, entry.name));
+			}
+		}
+	} catch {
+		// Worktrees root may not exist yet
+	}
+
+	try {
+		const listed = await git.worktree.list(resolvedRepoRoot);
+		for (const wt of listed) {
+			const wtPath = path.resolve(wt.path);
+			if (wtPath !== resolvedRepoRoot && wtPath.startsWith(path.resolve(root))) {
+				candidates.add(wtPath);
+			}
+		}
+	} catch {
+		// Ignore git worktree list failure when repo has no extra worktrees
+	}
+
+	const now = Date.now();
+	const removed: string[] = [];
+	const skippedActive: string[] = [];
+	let freedBytes = 0;
+
+	for (const candidate of candidates) {
+		if (activeSet.has(candidate)) {
+			skippedActive.push(candidate);
+			continue;
+		}
+		let stale = maxAgeMs <= 0;
+		if (!stale) {
+			try {
+				const st = await fs.stat(candidate);
+				stale = now - st.mtimeMs >= maxAgeMs;
+			} catch {
+				stale = true;
+			}
+		}
+		if (!stale) {
+			skippedActive.push(candidate);
+			continue;
+		}
+
+		freedBytes += await computeDirSizeBytes(candidate);
+		if (!dryRun) {
+			try {
+				await git.worktree.remove(resolvedRepoRoot, candidate, { force: true });
+			} catch {
+				await fs.rm(candidate, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+		removed.push(candidate);
+	}
+
+	if (!dryRun) {
+		try {
+			await git.worktree.prune(resolvedRepoRoot);
+		} catch {}
+	}
+
+	return {
+		scanned: candidates.size,
+		removed,
+		skippedActive,
+		freedBytes,
+		dryRun,
+	};
 }

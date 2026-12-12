@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import { getWorktreesDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
+import { pruneStaleWorktrees, type PruneStaleWorktreesResult } from "../task/worktree";
 import * as git from "../utils/git";
 import type { ToolSession } from ".";
 import { ToolError } from "./tool-errors";
@@ -105,12 +106,26 @@ const exitWorktreeSchema = z.object({
 		.boolean()
 		.optional()
 		.describe("Whether to delete the worktree and remove it from git tracking (default: false)"),
+	prune_stale: z
+		.boolean()
+		.optional()
+		.describe("Prune stale/orphaned agent worktrees from disk and git tracking"),
+	dry_run: z
+		.boolean()
+		.optional()
+		.describe("When prune_stale=true, preview candidate worktrees and reclaimable bytes without deleting"),
+	max_age_hours: z
+		.number()
+		.min(0)
+		.optional()
+		.describe("Age threshold in hours for prune_stale (default 24; pass 0 to prune all non-active worktrees)"),
 });
 
 export interface ExitWorktreeDetails {
 	originalRepo: string;
 	previousWorktree: string;
 	cleanedUp: boolean;
+	pruned?: PruneStaleWorktreesResult;
 }
 
 export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, ExitWorktreeDetails> {
@@ -142,17 +157,28 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 		const parentRepo = repo.commonDir ? path.resolve(repo.commonDir, "..") : repo.repoRoot;
 
 		if (parentRepo === currentPath) {
+			let pruned: PruneStaleWorktreesResult | undefined;
+			if (params.prune_stale) {
+				pruned = await pruneStaleWorktrees(parentRepo, {
+					dryRun: Boolean(params.dry_run),
+					maxAgeMs: params.max_age_hours !== undefined ? params.max_age_hours * 3_600_000 : undefined,
+				});
+			}
+			const pruneText = pruned
+				? `\nStale worktree scan (${pruned.dryRun ? "dry-run" : "pruned"}): removed=${pruned.removed.length}/${pruned.scanned}, freedBytes=${pruned.freedBytes}`
+				: "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Currently at primary repository root (${currentPath}). No worktree to exit.`,
+						text: `Currently at primary repository root (${currentPath}). No worktree to exit.${pruneText}`,
 					},
 				],
 				details: {
 					originalRepo: parentRepo,
 					previousWorktree: currentPath,
 					cleanedUp: false,
+					...(pruned ? { pruned } : {}),
 				},
 			};
 		}
@@ -179,8 +205,19 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 			}
 		}
 
+		let pruned: PruneStaleWorktreesResult | undefined;
+		if (params.prune_stale) {
+			pruned = await pruneStaleWorktrees(parentRepo, {
+				dryRun: Boolean(params.dry_run),
+				maxAgeMs: params.max_age_hours !== undefined ? params.max_age_hours * 3_600_000 : undefined,
+			});
+		}
+
 		const cleanupMsg = cleanedUp ? " (worktree deleted and cleaned up)" : " (worktree preserved on disk)";
-		const message = `Exited worktree${cleanupMsg}.\nRestored working directory: ${parentRepo}`;
+		const pruneText = pruned
+			? `\nStale worktree scan (${pruned.dryRun ? "dry-run" : "pruned"}): removed=${pruned.removed.length}/${pruned.scanned}, freedBytes=${pruned.freedBytes}`
+			: "";
+		const message = `Exited worktree${cleanupMsg}.\nRestored working directory: ${parentRepo}${pruneText}`;
 
 		return {
 			content: [{ type: "text", text: message }],
@@ -188,6 +225,7 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 				originalRepo: parentRepo,
 				previousWorktree: currentPath,
 				cleanedUp,
+				...(pruned ? { pruned } : {}),
 			},
 		};
 	}
