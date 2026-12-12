@@ -12,8 +12,10 @@ import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
 import {
 	addAndRunColabCell,
+	callColabMcpTool,
 	clearColabAuth,
 	clearColabOutputs,
+	connectColabMcp,
 	createLocalColabNotebook,
 	deleteColabCell,
 	disconnectColabRuntime,
@@ -27,6 +29,7 @@ import {
 	getColabRuntimeStats,
 	interruptColabExecution,
 	listColabCells,
+	listColabMcpTools,
 	manageColabSessions,
 	mountColabDrive,
 	openColabNotebook,
@@ -86,6 +89,9 @@ const colabSchema = z.object({
 		"run_background",
 		"job_status",
 		"job_logs",
+		"mcp_connect",
+		"mcp_tools",
+		"mcp_call",
 	] as const),
 	url: z.string().optional().describe("Colab, Google Drive, or GitHub notebook URL"),
 	code: z.string().optional().describe("Python code for add_cell / run_cell / edit_cell"),
@@ -145,6 +151,14 @@ const colabSchema = z.object({
 	tail_lines: z.number().int().min(1).max(2000).optional().describe("Number of trailing log lines to read for job_logs"),
 	terminate_other: z.boolean().optional().describe("For manage_sessions: terminate all sessions except the current notebook"),
 	terminate_all: z.boolean().optional().describe("For manage_sessions: terminate all active Colab sessions"),
+	mcp_tool_name: z
+		.string()
+		.optional()
+		.describe("Native Colab MCP tool name for mcp_call (e.g. 'get_cells', 'add_code_cell', 'run_code_cell')"),
+	mcp_arguments: z
+		.record(z.string(), z.any())
+		.optional()
+		.describe("JSON arguments object passed to the native Colab MCP tool for mcp_call"),
 });
 
 export type ColabToolParams = z.infer<typeof colabSchema>;
@@ -157,6 +171,9 @@ export interface ColabToolDeps {
 	startBackgroundJob?: typeof startColabBackgroundJob;
 	getBackgroundJobStatus?: typeof getColabBackgroundJobStatus;
 	readBackgroundJobLogs?: typeof readColabBackgroundJobLogs;
+	connectMcp?: typeof connectColabMcp;
+	listMcpTools?: typeof listColabMcpTools;
+	callMcpTool?: typeof callColabMcpTool;
 }
 
 export class ColabTool implements AgentTool<typeof colabSchema> {
@@ -171,6 +188,7 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 		"runtime (set_runtime [cpu|t4|l4|a100|tpu + high_ram], runtime_stats, keep_alive, interrupt, restart_runtime), " +
 		"cells & shell (list_cells, add_cell, run_cell, edit_cell, delete_cell, clear_outputs, run_all, run_shell, terminal, get_outputs), " +
 		"command_palette (Ctrl+Shift+P), file transfer (upload_file, download_file), " +
+		"native reverse-WebSocket MCP bridge (mcp_connect, mcp_tools, mcp_call - accelerates list_cells/add_cell/run_cell/edit_cell/delete_cell/run_shell once connected), " +
 		"and 5TB Drive remote workspace (mount_drive, sync_push, sync_pull, run_background, job_status, job_logs). Streams live on Browsercast (/projector).";
 	readonly parameters = colabSchema;
 	readonly strict = true;
@@ -663,6 +681,71 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 			});
 			return toolResult<Record<string, unknown>>({ ...res })
 				.text(wrapUntrustedData(`colab-job-logs:${res.jobId}`, res.logs || "(empty log)"))
+				.done();
+		}
+
+		if (params.action === "mcp_connect") {
+			const res = await (this.#deps.connectMcp ?? connectColabMcp)({
+				profileDir: this.#profileDir,
+				url: params.url,
+				timeoutMs: params.wait_ms,
+			});
+			const toolNames = res.tools.map(t => t.name).join(", ");
+			const srv = res.serverInfo?.serverInfo?.name ?? "ColabMCP";
+			const ver = res.serverInfo?.serverInfo?.version ?? "";
+			return toolResult<Record<string, unknown>>({ ...res })
+				.text(
+					`Connected native Colab MCP bridge on port ${res.port} (${srv}${ver ? ` v${ver}` : ""}) for ${res.url}.\n` +
+						`Available MCP tools (${res.tools.length}): ${toolNames || "(none)"}`,
+				)
+				.done();
+		}
+
+		if (params.action === "mcp_tools") {
+			const res = await (this.#deps.listMcpTools ?? listColabMcpTools)({
+				profileDir: this.#profileDir,
+				url: params.url,
+				timeoutMs: params.wait_ms,
+			});
+			const lines = res.tools.map(t => `- ${t.name}${t.description ? `: ${t.description}` : ""}`);
+			return toolResult<Record<string, unknown>>({
+				url: res.url,
+				toolCount: res.tools.length,
+				tools: res.tools,
+			})
+				.text(wrapUntrustedData(`colab-mcp-tools:${res.url}`, lines.join("\n") || "No MCP tools reported."))
+				.done();
+		}
+
+		if (params.action === "mcp_call") {
+			if (!params.mcp_tool_name?.trim()) {
+				throw new ToolError("Action 'mcp_call' requires 'mcp_tool_name' (e.g. 'get_cells', 'add_code_cell').");
+			}
+			const toolName = params.mcp_tool_name.trim();
+			const res = await (this.#deps.callMcpTool ?? callColabMcpTool)({
+				profileDir: this.#profileDir,
+				name: toolName,
+				arguments: params.mcp_arguments,
+				url: params.url,
+				timeoutMs: params.wait_ms,
+			});
+			const textContent = res.result.content
+				.map(block => block.text ?? (block.mimeType ? `[${block.mimeType}]` : ""))
+				.filter(Boolean)
+				.join("\n");
+			const body =
+				textContent ||
+				(res.result.structuredContent !== undefined
+					? JSON.stringify(res.result.structuredContent, null, 2)
+					: JSON.stringify(res.result));
+			return toolResult<Record<string, unknown>>({
+				url: res.url,
+				toolName: res.toolName,
+				isError: Boolean(res.result.isError),
+				structuredContent: res.result.structuredContent,
+				content: res.result.content,
+			})
+				.text(wrapUntrustedData(`colab-mcp:${res.toolName}`, body))
 				.done();
 		}
 

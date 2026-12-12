@@ -16,6 +16,14 @@ import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 import { compressVisionImage } from "../utils/image-resize";
+import {
+	buildColabMcpAttachUrl,
+	COLAB_MCP_ALLOWED_ORIGINS,
+	type ColabMcpCallToolResult,
+	type ColabMcpInitializeResult,
+	ColabMcpBridge,
+	type ColabMcpToolDefinition,
+} from "./colab-mcp-bridge";
 
 export const COLAB_HOME_URL = "https://colab.research.google.com/";
 export const COLAB_NEW_URL = "https://colab.research.google.com/#create=true";
@@ -56,6 +64,8 @@ interface WarmColabSession {
 	attachedExternal?: boolean;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	keepAlive?: boolean;
+	mcpBridge?: ColabMcpBridge;
+	permissionCdp?: Awaited<ReturnType<Page["createCDPSession"]>>;
 }
 
 const warmColabSessions = new Map<string, WarmColabSession>();
@@ -65,6 +75,14 @@ const COLAB_KEEPALIVE_PING_MS = 60_000;
 let colabCleanupRegistered = false;
 
 async function releaseWarmColabSession(sess: WarmColabSession): Promise<void> {
+	if (sess.mcpBridge) {
+		sess.mcpBridge.close();
+		sess.mcpBridge = undefined;
+	}
+	if (sess.permissionCdp) {
+		await sess.permissionCdp.detach().catch(() => {});
+		sess.permissionCdp = undefined;
+	}
 	if (sess.attachedExternal) {
 		await sess.page.close().catch(() => {});
 		await sess.browser.disconnect().catch(() => {});
@@ -277,7 +295,10 @@ export async function runColabLogin(options: {
 	}
 }
 
-async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<T>): Promise<T> {
+async function withColabPage<T>(
+	profileDir: string,
+	fn: (page: Page, sess: WarmColabSession) => Promise<T>,
+): Promise<T> {
 	if (!getColabAuthStatus(profileDir).linked) {
 		throw new Error("Google Colab is not connected yet. Run colab(action='connect') to sign in with Google.");
 	}
@@ -311,6 +332,10 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 			browser.on("disconnected", () => {
 				if (warmColabSessions.get(profileDir) === sess) {
 					if (sess?.idleTimer) clearTimeout(sess.idleTimer);
+					sess?.mcpBridge?.close();
+					if (sess) sess.mcpBridge = undefined;
+					void sess?.permissionCdp?.detach().catch(() => {});
+					if (sess) sess.permissionCdp = undefined;
 					warmColabSessions.delete(profileDir);
 				}
 				ProjectorBridge.getInstance().unregisterPage("colab");
@@ -318,7 +343,7 @@ async function withColabPage<T>(profileDir: string, fn: (page: Page) => Promise<
 		}
 		const currentSess = sess;
 		try {
-			return await fn(currentSess.page);
+			return await fn(currentSess.page, currentSess);
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			if (/ProtocolError|timed out|Target closed|Session closed|Execution context was destroyed/i.test(msg)) {
@@ -455,6 +480,363 @@ async function ensureColabNotebookPage(
 		await page.goto(COLAB_NEW_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
 	}
 	await waitForColabNotebookLoaded(page);
+}
+
+interface McpNotebookCell {
+	cell_type?: string;
+	id?: string;
+	source?: string | string[];
+	execution_count?: number | null;
+	outputs?: unknown[];
+}
+
+function joinMcpCellSource(source: string | string[] | undefined): string {
+	if (Array.isArray(source)) return source.join("");
+	return typeof source === "string" ? source : "";
+}
+
+function parseMcpToolPayload<T extends Record<string, unknown>>(res: ColabMcpCallToolResult): T {
+	if (res.isError) {
+		const errText = res.content?.map(c => c.text ?? "").filter(Boolean).join("\n") || "Colab MCP tool returned error";
+		throw new Error(errText);
+	}
+	if (res.structuredContent && typeof res.structuredContent === "object") {
+		return res.structuredContent as T;
+	}
+	const rawText = res.content?.find(c => typeof c.text === "string")?.text ?? "{}";
+	return JSON.parse(rawText) as T;
+}
+
+async function saveColabImageData(
+	base64Data: string,
+	mimeType: string,
+	cellIndex: number,
+	imgIdx: number,
+): Promise<string | null> {
+	const outDir = path.join(os.tmpdir(), "aery-colab-outputs");
+	try {
+		fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+		const resized = await compressVisionImage({
+			type: "image",
+			data: base64Data,
+			mimeType,
+		});
+		const ext = resized.mimeType === "image/webp" ? "webp" : resized.mimeType === "image/jpeg" ? "jpg" : "png";
+		const p = path.join(outDir, `colab-cell-${cellIndex}-${Date.now()}-${imgIdx}.${ext}`);
+		fs.writeFileSync(p, resized.buffer, { mode: 0o600 });
+		return p;
+	} catch {
+		return null;
+	}
+}
+
+async function jupyterOutputsToColabOutputs(rawOutputs: unknown[], cellIndex: number): Promise<ColabCellOutput[]> {
+	const textParts: string[] = [];
+	const imagePaths: string[] = [];
+	let imgCounter = 0;
+
+	for (const entry of rawOutputs) {
+		if (!entry || typeof entry !== "object") continue;
+		const item = entry as Record<string, unknown>;
+		const outType = String(item.output_type ?? "");
+		if (outType === "stream") {
+			const txt = joinMcpCellSource(item.text as string | string[] | undefined);
+			if (txt) textParts.push(txt);
+		} else if (outType === "execute_result" || outType === "display_data") {
+			const data = (item.data ?? {}) as Record<string, unknown>;
+			const plain = joinMcpCellSource(data["text/plain"] as string | string[] | undefined);
+			if (plain) textParts.push(plain.endsWith("\n") ? plain : `${plain}\n`);
+			for (const imgMime of ["image/png", "image/jpeg", "image/webp"]) {
+				const rawImg = joinMcpCellSource(data[imgMime] as string | string[] | undefined).replace(/\s+/g, "");
+				if (rawImg) {
+					const saved = await saveColabImageData(rawImg, imgMime, cellIndex, imgCounter++);
+					if (saved) imagePaths.push(saved);
+				}
+			}
+		} else if (outType === "error") {
+			const header = [item.ename, item.evalue].filter(Boolean).join(": ");
+			const tb = Array.isArray(item.traceback)
+				? item.traceback.map(line => String(line).replace(/\x1b\[[0-9;]*m/g, "")).join("\n")
+				: "";
+			const errTxt = tb || header;
+			if (errTxt) textParts.push(`${errTxt}\n`);
+		}
+	}
+
+	const combinedText = textParts.join("").trimEnd().slice(0, 6000);
+	if (!combinedText && imagePaths.length === 0) return [];
+	return [{ cellIndex, text: combinedText, imagePaths }];
+}
+
+async function grantColabLoopbackPermissions(sess: WarmColabSession): Promise<void> {
+	// Keep permissionCdp attached for the session lifetime because detaching reverts Browser.setPermission overrides in Chromium.
+	if (!sess.permissionCdp) {
+		sess.permissionCdp = await sess.page.createCDPSession().catch(() => undefined);
+	}
+	const cdp = sess.permissionCdp;
+	if (!cdp) return;
+	for (const origin of COLAB_MCP_ALLOWED_ORIGINS) {
+		for (const name of ["loopback-network", "local-network", "local-network-access"]) {
+			await cdp
+				.send("Browser.setPermission" as any, {
+					origin,
+					permission: { name } as any,
+					setting: "granted",
+				})
+				.catch(() => {});
+		}
+	}
+}
+
+async function approveColabMcpConsentDialog(
+	page: Page,
+	bridge: ColabMcpBridge,
+	timeoutMs: number,
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let clicked = false;
+
+	while (!bridge.isConnected && Date.now() < deadline) {
+		await dismissColabDialogsIfPresent(page);
+		if (!clicked) {
+			const btnPos = await page
+				.evaluate(() => {
+					const findConnectButton = (root: any, depth = 0): { x: number; y: number } | null => {
+						if (!root?.querySelectorAll || depth > 8) return null;
+						for (const el of Array.from(
+							root.querySelectorAll("button, md-text-button, md-filled-button, mwc-button, paper-button") as Iterable<any>,
+						)) {
+							const txt = String(el.innerText ?? el.textContent ?? el.getAttribute?.("aria-label") ?? "").trim();
+							if (/^connect$/i.test(txt)) {
+								const r = el.getBoundingClientRect?.();
+								if (r && r.width > 0 && r.height > 0) {
+									return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+								}
+							}
+						}
+						for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+							if (el.shadowRoot) {
+								const hit = findConnectButton(el.shadowRoot, depth + 1);
+								if (hit) return hit;
+							}
+						}
+						return null;
+					};
+
+					const walkDialogs = (root: any, depth = 0): { x: number; y: number } | null => {
+						if (!root?.querySelectorAll || depth > 8) return null;
+						for (const el of Array.from(
+							root.querySelectorAll("dialog, mwc-dialog, md-dialog, paper-dialog, [role='dialog']") as Iterable<any>,
+						)) {
+							const r = el.getBoundingClientRect?.();
+							const isOpen = Boolean(el.open || el.opened || (r && r.width > 0 && r.height > 0));
+							const txt = String(el.innerText ?? el.textContent ?? "")
+								.replace(/\s+/g, " ")
+								.trim();
+							if (isOpen && /local Colab MCP server|mcp/i.test(txt)) {
+								const hit = findConnectButton(el) ?? (el.shadowRoot ? findConnectButton(el.shadowRoot) : null);
+								if (hit) return hit;
+							}
+						}
+						for (const el of Array.from(root.querySelectorAll("*") as Iterable<any>)) {
+							if (el.shadowRoot) {
+								const hit = walkDialogs(el.shadowRoot, depth + 1);
+								if (hit) return hit;
+							}
+						}
+						return null;
+					};
+
+					return walkDialogs(document);
+				})
+				.catch(() => null);
+
+			if (btnPos) {
+				clicked = true;
+				await page.mouse.click(btnPos.x, btnPos.y).catch(() => {});
+			}
+		}
+
+		if (bridge.isConnected) return;
+		await new Promise(r => setTimeout(r, 500));
+	}
+
+	const remaining = Math.max(1_000, deadline - Date.now());
+	await bridge.waitForConnection(remaining);
+}
+
+async function runWithColabMcpDialogMonitor<T>(
+	page: Page,
+	work: () => Promise<T>,
+	onPoll?: (page: Page) => Promise<void>,
+): Promise<T> {
+	let active = true;
+	let blockingError: Error | null = null;
+
+	const monitor = (async () => {
+		while (active && !blockingError) {
+			await dismissColabDialogsIfPresent(page);
+			const dialogs = await getVisibleColabDialogText(page);
+			for (const dlg of dialogs) {
+				if (/too many (?:active )?sessions/i.test(dlg)) {
+					blockingError = new Error(
+						`Colab runtime blocked: "${dlg.slice(0, 160)}". Run colab(action='manage_sessions', terminate_other=true) or colab(action='disconnect_runtime') and retry.`,
+					);
+					return;
+				}
+				if (/cannot currently connect to a gpu|usage limits/i.test(dlg)) {
+					blockingError = new Error(`Colab accelerator quota limit: "${dlg.slice(0, 200)}".`);
+					return;
+				}
+			}
+			if (onPoll) {
+				await onPoll(page).catch(() => {});
+			}
+			await new Promise(r => setTimeout(r, 1_500));
+		}
+	})();
+
+	try {
+		const result = await work();
+		if (blockingError) throw blockingError;
+		return result;
+	} finally {
+		active = false;
+		await monitor.catch(() => {});
+	}
+}
+
+export async function connectColabMcp(options: {
+	profileDir: string;
+	url?: string;
+	timeoutMs?: number;
+}): Promise<{
+	connected: boolean;
+	port: number;
+	url: string;
+	serverInfo: ColabMcpInitializeResult | null;
+	tools: ColabMcpToolDefinition[];
+}> {
+	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 35_000, 5_000), 120_000);
+	return withColabPage(options.profileDir, async (page, sess) => {
+		const requestedUrl = options.url?.trim();
+		const currentUrl = page.url();
+		const sameTarget = requestedUrl && currentUrl && normalizeColabUrlKey(currentUrl) === normalizeColabUrlKey(requestedUrl);
+
+		if (sess.mcpBridge?.isInitialized && (!requestedUrl || sameTarget)) {
+			const tools = await sess.mcpBridge.listTools(false, timeoutMs);
+			return {
+				connected: true,
+				port: sess.mcpBridge.port,
+				url: page.url(),
+				serverInfo: sess.mcpBridge.serverInfo,
+				tools,
+			};
+		}
+
+		if (sess.mcpBridge) {
+			sess.mcpBridge.close();
+			sess.mcpBridge = undefined;
+		}
+
+		const bridge = new ColabMcpBridge({ requestTimeoutMs: timeoutMs });
+		const { port, token } = bridge.start();
+		sess.mcpBridge = bridge;
+
+		try {
+			await grantColabLoopbackPermissions(sess);
+			const baseUrl = requestedUrl || (/colab\.(?:research\.)?google\.com/i.test(currentUrl) ? currentUrl : undefined);
+			const attachUrl = buildColabMcpAttachUrl(baseUrl, port, token);
+			if (currentUrl && normalizeColabUrlKey(currentUrl) === normalizeColabUrlKey(attachUrl)) {
+				// Reload through about:blank so Colab re-evaluates the #mcpProxyToken / #mcpProxyPort hash on boot
+				await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+			}
+			await page.goto(attachUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await approveColabMcpConsentDialog(page, bridge, timeoutMs);
+			const serverInfo = await bridge.initialize(timeoutMs);
+			const tools = await bridge.listTools(true, timeoutMs);
+			await waitForColabNotebookLoaded(page, 15_000);
+			return {
+				connected: true,
+				port,
+				url: page.url(),
+				serverInfo,
+				tools,
+			};
+		} catch (err) {
+			bridge.close();
+			if (sess.mcpBridge === bridge) {
+				sess.mcpBridge = undefined;
+			}
+			throw err;
+		}
+	});
+}
+
+export async function listColabMcpTools(options: {
+	profileDir: string;
+	url?: string;
+	refresh?: boolean;
+	timeoutMs?: number;
+}): Promise<{ url: string; tools: ColabMcpToolDefinition[] }> {
+	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 35_000, 5_000), 120_000);
+	let activeTools: ColabMcpToolDefinition[] | null = null;
+	let activeUrl = "";
+
+	await withColabPage(options.profileDir, async (page, sess) => {
+		const requestedUrl = options.url?.trim();
+		const currentUrl = page.url();
+		const sameTarget = requestedUrl && currentUrl && normalizeColabUrlKey(currentUrl) === normalizeColabUrlKey(requestedUrl);
+		if (sess.mcpBridge?.isInitialized && (!requestedUrl || sameTarget)) {
+			activeTools = await sess.mcpBridge.listTools(Boolean(options.refresh), timeoutMs);
+			activeUrl = page.url();
+		}
+	});
+
+	if (activeTools !== null) {
+		return { url: activeUrl, tools: activeTools };
+	}
+	const connected = await connectColabMcp({
+		profileDir: options.profileDir,
+		url: options.url,
+		timeoutMs,
+	});
+	return { url: connected.url, tools: connected.tools };
+}
+
+export async function callColabMcpTool(options: {
+	profileDir: string;
+	name: string;
+	arguments?: Record<string, unknown>;
+	url?: string;
+	timeoutMs?: number;
+}): Promise<{ url: string; toolName: string; result: ColabMcpCallToolResult }> {
+	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 45_000, 5_000), 180_000);
+	let ready = false;
+	await withColabPage(options.profileDir, async (page, sess) => {
+		const requestedUrl = options.url?.trim();
+		const currentUrl = page.url();
+		const sameTarget = requestedUrl && currentUrl && normalizeColabUrlKey(currentUrl) === normalizeColabUrlKey(requestedUrl);
+		ready = Boolean(sess.mcpBridge?.isInitialized && (!requestedUrl || sameTarget));
+	});
+	if (!ready) {
+		await connectColabMcp({
+			profileDir: options.profileDir,
+			url: options.url,
+			timeoutMs,
+		});
+	}
+	return withColabPage(options.profileDir, async (page, sess) => {
+		if (!sess.mcpBridge?.isInitialized) {
+			throw new Error("Colab MCP WebSocket bridge is not connected.");
+		}
+		const result = await sess.mcpBridge.callTool(options.name, options.arguments ?? {}, timeoutMs);
+		return {
+			url: page.url(),
+			toolName: options.name,
+			result,
+		};
+	});
 }
 
 export async function openColabNotebook(options: {
@@ -851,8 +1233,48 @@ export async function addAndRunColabCell(options: {
 	expectedMarker?: string;
 	onPoll?: (page: Page) => Promise<void>;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
-	return withColabPage(options.profileDir, async page => {
+	return withColabPage(options.profileDir, async (page, sess) => {
 		await ensureColabNotebookPage(page, options.url, { createIfMissing: true });
+		if (sess.mcpBridge?.isInitialized) {
+			try {
+				const listRes = await sess.mcpBridge.callTool("get_cells", { includeOutputs: false }, 15_000);
+				const listPayload = parseMcpToolPayload<{ cells?: McpNotebookCell[] }>(listRes);
+				const existingCells = Array.isArray(listPayload.cells) ? listPayload.cells : [];
+				const insertIndex = existingCells.length;
+				const addRes = await sess.mcpBridge.callTool(
+					"add_code_cell",
+					{
+						cellIndex: insertIndex,
+						language: "python",
+						code: options.code,
+					},
+					15_000,
+				);
+				const addPayload = parseMcpToolPayload<{ newCellId?: string }>(addRes);
+				const cellId = addPayload.newCellId;
+				if (cellId) {
+					if (options.run === false) {
+						return { url: page.url(), outputs: [] };
+					}
+					const waitBudget = Math.min(Math.max(options.waitMs ?? 45_000, 5_000), 180_000);
+					const runRes = await runWithColabMcpDialogMonitor(
+						page,
+						() => sess.mcpBridge!.callTool("run_code_cell", { cellId }, waitBudget),
+						options.onPoll,
+					);
+					const runPayload = parseMcpToolPayload<{ outputs?: unknown[] }>(runRes);
+					const rawOutputs = Array.isArray(runPayload.outputs) ? runPayload.outputs : [];
+					const outputs = await jupyterOutputsToColabOutputs(rawOutputs, insertIndex);
+					return { url: page.url(), outputs };
+				}
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				if (/Colab runtime blocked|Colab accelerator quota limit/i.test(msg)) {
+					throw err;
+				}
+				// Transparent fallback to DOM automation if MCP cell execution hits a transient UI/socket glitch
+			}
+		}
 		const priorOutputs = await scrapeColabCellOutputs(page);
 		const priorCount = priorOutputs.length;
 
@@ -994,9 +1416,26 @@ export async function getColabOutputs(options: {
 	profileDir: string;
 	url?: string;
 }): Promise<{ url: string; outputs: ColabCellOutput[] }> {
-	return withColabPage(options.profileDir, async page => {
+	return withColabPage(options.profileDir, async (page, sess) => {
 		if (options.url?.trim()) {
 			await ensureColabNotebookPage(page, options.url);
+		}
+		if (sess.mcpBridge?.isInitialized) {
+			try {
+				const listRes = await sess.mcpBridge.callTool("get_cells", { includeOutputs: true }, 15_000);
+				const payload = parseMcpToolPayload<{ cells?: McpNotebookCell[] }>(listRes);
+				const cells = Array.isArray(payload.cells) ? payload.cells : [];
+				const outputs: ColabCellOutput[] = [];
+				for (let idx = 0; idx < cells.length; idx++) {
+					const raw = Array.isArray(cells[idx]?.outputs) ? cells[idx]!.outputs! : [];
+					if (raw.length > 0) {
+						outputs.push(...(await jupyterOutputsToColabOutputs(raw, idx)));
+					}
+				}
+				return { url: page.url(), outputs };
+			} catch {
+				// Fall back to DOM scraping
+			}
 		}
 		const outputs = await scrapeColabCellOutputs(page);
 		return { url: page.url(), outputs };
@@ -1311,9 +1750,25 @@ export async function listColabCells(options: {
 	profileDir: string;
 	url?: string;
 }): Promise<{ url: string; cells: ColabCellSummary[] }> {
-	return withColabPage(options.profileDir, async page => {
+	return withColabPage(options.profileDir, async (page, sess) => {
 		if (options.url?.trim()) {
 			await ensureColabNotebookPage(page, options.url);
+		}
+		if (sess.mcpBridge?.isInitialized) {
+			try {
+				const res = await sess.mcpBridge.callTool("get_cells", { includeOutputs: true }, 15_000);
+				const payload = parseMcpToolPayload<{ cells?: McpNotebookCell[] }>(res);
+				const rawCells = Array.isArray(payload.cells) ? payload.cells : [];
+				const cells: ColabCellSummary[] = rawCells.map((cell, index) => ({
+					index,
+					type: cell.cell_type === "markdown" ? "markdown" : "code",
+					preview: joinMcpCellSource(cell.source).replace(/\s+/g, " ").trim().slice(0, 160),
+					hasOutput: Array.isArray(cell.outputs) && cell.outputs.length > 0,
+				}));
+				return { url: page.url(), cells };
+			} catch {
+				// Fall back to DOM cell listing
+			}
 		}
 		const cells: ColabCellSummary[] = await page.evaluate(() => {
 			const doc = document as any;
@@ -1371,9 +1826,32 @@ export async function editColabCell(options: {
 	waitMs?: number;
 	onPoll?: (page: Page) => Promise<void>;
 }): Promise<{ url: string; cellIndex: number; outputs: ColabCellOutput[] }> {
-	return withColabPage(options.profileDir, async page => {
+	return withColabPage(options.profileDir, async (page, sess) => {
 		if (options.url?.trim()) {
 			await ensureColabNotebookPage(page, options.url);
+		}
+		if (sess.mcpBridge?.isInitialized) {
+			const listRes = await sess.mcpBridge.callTool("get_cells", { includeOutputs: false }, 15_000);
+			const listPayload = parseMcpToolPayload<{ cells?: McpNotebookCell[] }>(listRes);
+			const cells = Array.isArray(listPayload.cells) ? listPayload.cells : [];
+			const targetCellId = cells[options.cellIndex]?.id;
+			if (!targetCellId) {
+				throw new Error(`Cell index ${options.cellIndex} was not found in the active Colab notebook.`);
+			}
+			await sess.mcpBridge.callTool("update_cell", { cellId: targetCellId, content: options.code }, 15_000);
+			if (options.run === false) {
+				return { url: page.url(), cellIndex: options.cellIndex, outputs: [] };
+			}
+			const waitBudget = Math.min(Math.max(options.waitMs ?? 45_000, 5_000), 180_000);
+			const runRes = await runWithColabMcpDialogMonitor(
+				page,
+				() => sess.mcpBridge!.callTool("run_code_cell", { cellId: targetCellId }, waitBudget),
+				options.onPoll,
+			);
+			const runPayload = parseMcpToolPayload<{ outputs?: unknown[] }>(runRes);
+			const rawOutputs = Array.isArray(runPayload.outputs) ? runPayload.outputs : [];
+			const outputs = await jupyterOutputsToColabOutputs(rawOutputs, options.cellIndex);
+			return { url: page.url(), cellIndex: options.cellIndex, outputs };
 		}
 		const targetPos = await page.evaluate((idx: number) => {
 			const doc = document as any;
@@ -1428,9 +1906,20 @@ export async function deleteColabCell(options: {
 	cellIndex: number;
 	url?: string;
 }): Promise<{ deleted: boolean; remainingCells: number }> {
-	return withColabPage(options.profileDir, async page => {
+	return withColabPage(options.profileDir, async (page, sess) => {
 		if (options.url?.trim()) {
 			await ensureColabNotebookPage(page, options.url);
+		}
+		if (sess.mcpBridge?.isInitialized) {
+			const listRes = await sess.mcpBridge.callTool("get_cells", { includeOutputs: false }, 15_000);
+			const listPayload = parseMcpToolPayload<{ cells?: McpNotebookCell[] }>(listRes);
+			const cells = Array.isArray(listPayload.cells) ? listPayload.cells : [];
+			const targetCellId = cells[options.cellIndex]?.id;
+			if (!targetCellId) {
+				throw new Error(`Cell index ${options.cellIndex} was not found in the active Colab notebook.`);
+			}
+			await sess.mcpBridge.callTool("delete_cell", { cellId: targetCellId }, 15_000);
+			return { deleted: true, remainingCells: Math.max(0, cells.length - 1) };
 		}
 		const cellPos = await page.evaluate((idx: number) => {
 			const doc = document as any;

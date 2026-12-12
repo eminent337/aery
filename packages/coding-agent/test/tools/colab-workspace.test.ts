@@ -193,4 +193,58 @@ describe("ColabTool remote workspace action dispatch & validation", () => {
 		const lg = await tool.execute("a6", { action: "job_logs", job_id: "train_run", tail_lines: 50 });
 		expect(lg.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("Epoch 2/10");
 	});
+
+	it("validates and dispatches mcp_connect, mcp_tools, and mcp_call with untrusted wrapping", async () => {
+		const tool = new ColabTool({ cwd: tmpDir } as any, profileDir, {
+			getAuthStatus: () => ({ linked: true, email: "pro@example.com" }),
+			connectMcp: async opts => ({
+				connected: true,
+				port: 41001,
+				url: opts.url ?? "https://colab.research.google.com/notebooks/empty.ipynb",
+				serverInfo: {
+					protocolVersion: "2024-11-05",
+					serverInfo: { name: "ColabMCP", version: "1.0.0" },
+				},
+				tools: [
+					{ name: "get_cells", description: "Gets notebook cells" },
+					{ name: "run_code_cell", description: "Executes a code cell" },
+				],
+			}),
+			listMcpTools: async opts => ({
+				url: opts.url ?? "https://colab.research.google.com/notebooks/empty.ipynb",
+				tools: [{ name: "get_cells", description: "Gets notebook cells" }],
+			}),
+			callMcpTool: async opts => ({
+				url: opts.url ?? "https://colab.research.google.com/notebooks/empty.ipynb",
+				toolName: opts.name,
+				result: {
+					content: [{ type: "text", text: JSON.stringify({ echoArgs: opts.arguments ?? {} }) }],
+					structuredContent: { echoArgs: opts.arguments ?? {} },
+				},
+			}),
+		});
+
+		await expect(tool.execute("m0", { action: "mcp_call" })).rejects.toThrow(/requires 'mcp_tool_name'/);
+
+		const conn = await tool.execute("m1", { action: "mcp_connect" });
+		expect((conn.details as { connected: boolean; port: number }).connected).toBe(true);
+		expect((conn.details as { port: number }).port).toBe(41001);
+		expect(conn.content.map(c => (c.type === "text" ? c.text : "")).join("")).toContain("ColabMCP");
+
+		const listed = await tool.execute("m2", { action: "mcp_tools" });
+		expect((listed.details as { toolCount: number }).toolCount).toBe(1);
+		const listedText = listed.content.map(c => (c.type === "text" ? c.text : "")).join("");
+		expect(listedText).toContain("get_cells");
+		expect(listedText).toContain("untrusted");
+
+		const called = await tool.execute("m3", {
+			action: "mcp_call",
+			mcp_tool_name: "get_cells",
+			mcp_arguments: { includeOutputs: true },
+		});
+		expect((called.details as { toolName: string }).toolName).toBe("get_cells");
+		const callText = called.content.map(c => (c.type === "text" ? c.text : "")).join("");
+		expect(callText).toContain('"includeOutputs":true');
+		expect(callText).toContain("untrusted");
+	});
 });
