@@ -5,14 +5,57 @@
  * turn/tool events for live progress and status streaming.
  */
 
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
 import { getSubagentDefinition } from "./builtin-subagents";
 import { runSubagentQaReviews, type SubagentQaReviewRequest, type SubagentQaReviewResult } from "./subagent-qa";
 
+const execFileAsync = promisify(execFile);
+
 export { runSubagentQaReviews, type SubagentQaReviewRequest, type SubagentQaReviewResult };
+
+/**
+ * Collect git diff (or session-supplied diff) for automated subagent QA review.
+ */
+export async function collectSubagentDiff(session?: any, cwd?: string): Promise<string | undefined> {
+	try {
+		const sessionDiff =
+			typeof session?.getDiff === "function" ? await session.getDiff() : session?.diff;
+		if (typeof sessionDiff === "string" && sessionDiff.trim().length > 0) {
+			return sessionDiff;
+		}
+	} catch {
+		// Fall back to workspace git diff
+	}
+
+	const targetCwd = cwd || (typeof session?.cwd === "string" ? session.cwd : undefined);
+	if (!targetCwd) return undefined;
+
+	const execOpts = { cwd: targetCwd, maxBuffer: 512 * 1024, timeout: 10_000 };
+	try {
+		const { stdout } = await execFileAsync("git", ["diff", "HEAD"], execOpts);
+		if (stdout && stdout.trim().length > 0) {
+			return stdout;
+		}
+	} catch {
+		// Unborn HEAD or git diff HEAD unavailable; try unstaged + cached diffs
+	}
+
+	try {
+		const [unstaged, cached] = await Promise.all([
+			execFileAsync("git", ["diff"], execOpts).then(r => r.stdout).catch(() => ""),
+			execFileAsync("git", ["diff", "--cached"], execOpts).then(r => r.stdout).catch(() => ""),
+		]);
+		const combined = [cached.trim(), unstaged.trim()].filter(Boolean).join("\n");
+		return combined.length > 0 ? combined : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 export interface SubagentLaunchOptions {
 	typeName?: string;
@@ -320,7 +363,7 @@ export class SubagentRunner {
 		wireAgentEndEvent(this.registry, conversationId, session);
 
 		if (opts.prompt && typeof session?.prompt === "function") {
-			this.runBackgroundExecution(conversationId, session, opts);
+			this.runBackgroundExecution(conversationId, session, { ...opts, cwd: effectiveCwd });
 		}
 
 		return {
@@ -337,7 +380,7 @@ export class SubagentRunner {
 	runBackgroundExecution(
 		conversationId: string,
 		session: any,
-		opts: { prompt?: string; parentId?: string; role?: string },
+		opts: { prompt?: string; parentId?: string; role?: string; cwd?: string },
 	): void {
 		void (async () => {
 			if (session) {
@@ -366,10 +409,7 @@ export class SubagentRunner {
 
 					// Parallel Two-Stage QA Review check if code diff is present
 					try {
-						const diff =
-							typeof (session as any)?.getDiff === "function"
-								? await (session as any).getDiff()
-								: (session as any)?.diff;
+						const diff = await collectSubagentDiff(session, opts.cwd);
 						if (diff && typeof diff === "string" && diff.trim().length > 0) {
 							const qaResult = await runSubagentQaReviews({
 								subagentId: conversationId,

@@ -27,6 +27,7 @@ const ProcedureSkillsParamsSchema = z.object({
 export class ProcedureSkillsTool implements AgentTool<typeof ProcedureSkillsParamsSchema> {
 	readonly name = "procedure_skills";
 	readonly label = "Procedure Skills";
+	readonly loadMode = "discoverable" as const;
 	readonly description =
 		"Save, search, and auto-repair reusable multi-step web/app workflows (automatically stripped of personal data).";
 	readonly parameters = ProcedureSkillsParamsSchema;

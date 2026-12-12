@@ -50,7 +50,7 @@ export class RunCommandTool implements AgentTool<typeof runCommandSchema, BashTo
 	readonly description = runCommandDescription;
 	readonly parameters = runCommandSchema;
 	readonly strict = true;
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Command execution tool matching agy run_command schema";
 
 	constructor(private readonly session: ToolSession) {}

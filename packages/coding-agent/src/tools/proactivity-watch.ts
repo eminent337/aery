@@ -23,6 +23,7 @@ const ProactivityWatchParamsSchema = z.object({
 export class ProactivityWatchTool implements AgentTool<typeof ProactivityWatchParamsSchema> {
 	readonly name = "proactivity_watch";
 	readonly label = "Proactivity Watch";
+	readonly loadMode = "discoverable" as const;
 	readonly description =
 		"Register and check change-only watched sources. Suppresses noisy alerts when content is unchanged and reports only real changes.";
 	readonly parameters = ProactivityWatchParamsSchema;

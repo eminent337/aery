@@ -122,7 +122,7 @@ export type LinkedInToolParams = z.infer<typeof linkedinSchema>;
 export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly name = "linkedin";
 	readonly label = "LinkedIn";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post/comment/react/connect/edit with approval";
 	readonly description =
 		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, delete_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, list_skills, delete_skill, add_experience, list_experience, edit_experience, delete_experience, add_education, add_publication, add_project, add_certification, list_section, delete_section_item). " +

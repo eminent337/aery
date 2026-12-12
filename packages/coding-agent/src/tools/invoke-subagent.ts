@@ -20,7 +20,7 @@ const invokeSubagentSchema = z.object({
 	TypeName: z
 		.string()
 		.describe(
-			"Type name of the subagent to invoke. Built-in types: 'self', 'research', 'image-generator'. Use 'inherit' for a direct copy of the current agent.",
+			"Type name of the subagent to invoke. Built-in types: 'self', 'research', 'verifier', 'image-generator'. Use 'inherit' for a direct copy of the current agent.",
 		),
 	Role: z.string().describe("A 2-5 word description of the subagent's role (e.g. 'Codebase Researcher')."),
 	Prompt: z.string().describe("A clear, actionable task description for the subagent."),
@@ -43,7 +43,7 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 	readonly approval = "exec" as const;
 	readonly label = "Invoke Subagent";
 	readonly description =
-		"Launch a subagent. It runs in the background and sends you a message when it completes. Returns a conversationId you can pass to send_message to communicate with it. Built-in types: 'self' (full parent capabilities), 'research' (read-only codebase explorer), 'image-generator' (visual asset creator).";
+		"Launch a subagent. It runs in the background and sends you a message when it completes. Returns a conversationId you can pass to send_message to communicate with it. Built-in types: 'self' (full parent capabilities), 'research' (read-only codebase explorer), 'verifier' (independent adversarial test/diff verifier), 'image-generator' (visual asset creator).";
 	readonly parameters = invokeSubagentSchema;
 	readonly strict = true;
 	readonly loadMode = "essential" as const;

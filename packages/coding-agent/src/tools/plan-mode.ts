@@ -4,6 +4,8 @@ import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import * as z from "zod/v4";
 import type { ToolSession } from ".";
 
+const PREVIOUS_MODEL_BEFORE_PLAN = new WeakMap<ToolSession, string>();
+
 const enterPlanModeSchema = z.object({
 	focus: z
 		.string()
@@ -15,6 +17,7 @@ export interface EnterPlanModeDetails {
 	message: string;
 	active: boolean;
 	focus?: string;
+	model?: string;
 }
 
 export class EnterPlanModeTool implements AgentTool<typeof enterPlanModeSchema, EnterPlanModeDetails> {
@@ -38,9 +41,24 @@ export class EnterPlanModeTool implements AgentTool<typeof enterPlanModeSchema, 
 			if (state) state.enabled = true;
 		}
 
+		let switchedModel: string | undefined;
+		try {
+			const modelState = this.session.getModelState?.();
+			if (modelState?.roles.includes("plan") && this.session.setModel) {
+				if (modelState.currentModel && !PREVIOUS_MODEL_BEFORE_PLAN.has(this.session)) {
+					PREVIOUS_MODEL_BEFORE_PLAN.set(this.session, modelState.currentModel);
+				}
+				const result = await this.session.setModel({ model: "plan", persist: false });
+				switchedModel = result?.applied || "plan";
+			}
+		} catch {
+			// Non-fatal if switching to the plan model fails
+		}
+
 		const focusNote = params.focus ? `\nFocus: ${params.focus}` : "";
-		const message = `Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.${focusNote}`;
-		const instructions = `${message}\n\nIn plan mode, you should:\n1. Thoroughly explore the codebase using read, grep, find, and semantic tools\n2. Identify similar patterns and existing architectural boundaries\n3. Consider multiple implementation approaches and their trade-offs\n4. Ask clarifying questions if multiple viable directions exist\n5. Formulate a step-by-step implementation strategy\n6. When ready, call exit_plan_mode with your full plan to present it for user review\n\nImportant: Do not write or edit production files yet. This is a read-only exploration and architecture design phase.`;
+		const modelNote = switchedModel ? `\nActive model switched to 'plan' role (${switchedModel}).` : "";
+		const message = `Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.${focusNote}${modelNote}`;
+		const instructions = `${message}\n\nIn plan mode, you should:\n1. Thoroughly explore the codebase using read, search, find, ast_grep, and lsp tools\n2. Identify similar patterns, existing helpers, and architectural boundaries\n3. Consider multiple implementation approaches and their trade-offs\n4. Ask clarifying questions with ask_question if key requirements are ambiguous\n5. Formulate a concrete step-by-step plan naming exact files and verification commands\n6. When ready, call exit_plan_mode with your full plan to present it for user approval\n\nImportant: Do not write or edit production files yet. This is a read-only exploration and design phase.`;
 
 		return {
 			content: [{ type: "text", text: instructions }],
@@ -48,6 +66,7 @@ export class EnterPlanModeTool implements AgentTool<typeof enterPlanModeSchema, 
 				message,
 				active: true,
 				focus: params.focus,
+				model: switchedModel,
 			},
 		};
 	}
@@ -66,6 +85,7 @@ export interface ExitPlanModeDetails {
 	plan: string;
 	planPath?: string;
 	approved: boolean;
+	restoredModel?: string;
 }
 
 export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, ExitPlanModeDetails> {
@@ -89,9 +109,23 @@ export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, Ex
 			if (state) state.enabled = false;
 		}
 
+		let restoredModel: string | undefined;
+		const previousModel = PREVIOUS_MODEL_BEFORE_PLAN.get(this.session);
+		if (previousModel) {
+			PREVIOUS_MODEL_BEFORE_PLAN.delete(this.session);
+			if (this.session.setModel) {
+				try {
+					const result = await this.session.setModel({ model: previousModel, persist: false });
+					restoredModel = result?.applied || previousModel;
+				} catch {
+					// Non-fatal if restoring pre-plan model fails
+				}
+			}
+		}
+
 		let planPath: string | undefined;
 		try {
-			const cwd = process.cwd();
+			const cwd = this.session.cwd || process.cwd();
 			const targetDir = path.join(cwd, ".aery", "plans");
 			await fs.mkdir(targetDir, { recursive: true });
 			const safeTitle = (params.title || "implementation-plan").toLowerCase().replace(/[^a-z0-9_-]/g, "-");
@@ -99,9 +133,10 @@ export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, Ex
 			await fs.writeFile(planPath, params.plan, "utf-8");
 		} catch {}
 
-		const message = "Plan submitted successfully. Exited read-only plan mode.";
+		const modelNote = restoredModel ? `\nRestored execution model: ${restoredModel}` : "";
+		const message = `Plan submitted successfully. Exited read-only plan mode.${modelNote}`;
 		const pathMsg = planPath ? `\nSaved plan copy: ${planPath}` : "";
-		const outputText = `${message}${pathMsg}\n\nProposed Implementation Plan:\n<DO_NOT_COMPACT_THIS>\n${params.plan}\n</DO_NOT_COMPACT_THIS>\n\nPlease review the plan above. If approved, implementation will proceed.`;
+		const outputText = `${message}${pathMsg}\n\nProposed Implementation Plan:\n<DO_NOT_COMPACT_THIS>\n${params.plan}\n</DO_NOT_COMPACT_THIS>\n\nExecution Protocol (if approved):\n- Track progress step-by-step with todo_write (mark one step in_progress, transition completed -> pending).\n- Carry out the plan in order and verify every change against real tests or live checks.\n- Apply the 2-strike rule: if an approach or verification fails twice, stop and re-plan via enter_plan_mode rather than guessing a third workaround.\n- For multi-file or risky edits, run an independent verification pass (such as invoke_subagent with TypeName: "verifier") before finishing.`;
 
 		return {
 			content: [{ type: "text", text: outputText }],
@@ -110,6 +145,7 @@ export class ExitPlanModeTool implements AgentTool<typeof exitPlanModeSchema, Ex
 				plan: params.plan,
 				planPath,
 				approved: true,
+				restoredModel,
 			},
 		};
 	}

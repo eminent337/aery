@@ -23,6 +23,7 @@ const OwnerMemoryParamsSchema = z.object({
 export class OwnerMemoryTool implements AgentTool<typeof OwnerMemoryParamsSchema> {
 	readonly name = "owner_memory";
 	readonly label = "Owner Memory";
+	readonly loadMode = "discoverable" as const;
 	readonly description =
 		"Read, search, or archive verified owner-curated memory notes (about, preferences, people, routines, lessons). External tool output can never write to owner memory.";
 	readonly parameters = OwnerMemoryParamsSchema;

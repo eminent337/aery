@@ -1979,6 +1979,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const toolContextStore = new ToolContextStore(getSessionContext);
 
 		const registeredTools = extensionRunner.getAllRegisteredTools();
+		const explicitCustomToolNames = new Set(options.customTools?.map(t => (isCustomTool(t) ? t.name : t.name)) ?? []);
+		const implicitExtensionToolNames = new Set(
+			registeredTools.map(t => t.definition.name).filter(name => !explicitCustomToolNames.has(name)),
+		);
 		const allCustomTools = [
 			...registeredTools,
 			...(options.customTools?.map(tool => {
@@ -2225,6 +2229,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// from the initial set unless they were explicitly requested or restored from persistence.
 		// The model finds them via search_tool_bm25 and activates them on demand.
 		if (effectiveDiscoveryMode === "all") {
+			// Keep implicitly discovered extension tools searchable via search_tool_bm25 rather than crowding initial context
+			for (const name of implicitExtensionToolNames) {
+				const extTool = toolRegistry.get(name);
+				if (extTool && !(extTool as { loadMode?: string }).loadMode) {
+					(extTool as { loadMode?: "essential" | "discoverable" }).loadMode = "discoverable";
+				}
+			}
 			const essentialBuiltinNames = new Set(computeEssentialBuiltinNames(settings));
 			const explicitlyRequestedToolNames = new Set(options.toolNames?.map(name => name.toLowerCase()) ?? []);
 			// Back-compat: persisted activations live under selectedMCPToolNames today (built-in

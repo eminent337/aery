@@ -643,13 +643,29 @@ export type BuiltinToolLoadMode = "essential" | "discoverable";
 /** Default essential tool names when tools.essentialOverride is empty. */
 export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = [
 	"read",
-	"run_command",
 	"edit",
 	"write",
 	"search",
 	"find",
 	"bash",
+	"todo_write",
 	"ask_question",
+	"enter_plan_mode",
+	"exit_plan_mode",
+	"task",
+	"invoke_subagent",
+	"run_workflow",
+	"search_web",
+	"search_tool_bm25",
+	"ast_grep",
+	"ast_edit",
+	"desktop_control",
+	"browser",
+	"render_widget",
+	"swarm",
+	"post_message",
+	"read_board",
+	"swarm_wait",
 ] as const;
 
 /**

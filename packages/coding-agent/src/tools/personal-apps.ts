@@ -131,6 +131,7 @@ const PersonalAppsParamsSchema = z.object({
 export class PersonalAppsTool implements AgentTool<typeof PersonalAppsParamsSchema> {
 	readonly name = "personal_apps";
 	readonly label = "Personal Apps";
+	readonly loadMode = "discoverable" as const;
 	readonly description =
 		"Deterministic personal assistant utilities: exact calendar availability/buffer math (calendar_gaps) and structured morning call briefs (call_brief).";
 	readonly parameters = PersonalAppsParamsSchema;

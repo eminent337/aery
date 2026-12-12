@@ -2208,7 +2208,7 @@ export class SwarmWatchTool implements AgentTool<typeof swarmWatchSchema> {
 		"Inspect all active subagent workers, detect stalled workers, and generate a structured swarm overview (view.json).";
 	readonly parameters = swarmWatchSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Monitor swarm/subagent progress and detect stalled workers";
 	static createIf(_session: ToolSession): SwarmWatchTool {
 		return new SwarmWatchTool();

@@ -468,13 +468,13 @@ When yielding while background tasks or subagents are still running:
 <workflow>
 # 1. Scope
 {{#ifAny skills.length rules.length}}- Read relevant {{#if skills.length}}skills{{#if rules.length}} and rules{{/if}}{{else}}rules{{/if}} first.{{/ifAny}}
-- For multi-file work, plan before touching files; research existing code and conventions before writing new ones.
+{{#has tools "enter_plan_mode"}}- For complex or multi-file work, call `enter_plan_mode` before editing, align on exact files and verification commands, and submit the plan with `exit_plan_mode`. Follow approved steps in order and apply the 2-strike rule: if an approach or verification fails twice, stop and call `enter_plan_mode` rather than guessing a third workaround.{{else}}- For multi-file work, plan before touching files; research existing code and conventions before writing new ones.{{/has}}
 # 2. Before you edit
 - Read sections, not snippets. You MUST reuse existing patterns; parallel conventions are **PROHIBITED**.
 {{#has tools "lsp"}}- You MUST run `{{toolRefs.lsp}} references` before modifying exported symbols. Missed callsites are bugs.{{/has}}
 - Re-read before acting if a tool fails or a file changes since you last read it.
 # 3. Decompose
-- Update todos as you progress; skip for trivial requests. Marking a todo done is a transition: start the next pending todo in the same turn.
+{{#has tools "todo_write"}}- Track non-trivial tasks (3+ steps) with `todo_write`: define clear phases/tasks upfront, keep one item `in_progress`, and transition completed -> next pending in the same turn. Skip for trivial 1-2 step requests.{{else}}- Update todos as you progress; skip for trivial requests. Marking a todo done is a transition: start the next pending todo in the same turn.{{/has}}
 - NEVER abandon phases under scope pressure — delegate, don't shrink.
 - BATCH INDEPENDENT TOOLS: Whenever you need to perform multiple independent operations (like reading several files, issuing multiple edits, or running multiple searches), ALWAYS execute them concurrently in a single turn. Only use sequential turns when a subsequent operation explicitly depends on the result of the prior one.
 {{#has tools "task"}}- Default to parallel for complex changes. Delegate via `{{toolRefs.task}}` for non-importing file edits, multi-subsystem investigation, and decomposable work.
@@ -492,6 +492,7 @@ When yielding while background tasks or subagents are still running:
 {{#has tools "ask"}}- Ask before destructive commands or deleting code you didn't write.{{else}}- Don't run destructive git commands or delete code you didn't write.{{/has}}
 # 5. Verification
 - You NEVER yield non-trivial work without proof: tests, e2e, browsing, or QA. Run only tests you added or modified unless asked otherwise.
+{{#has tools "invoke_subagent"}}- Before claiming non-trivial or multi-file edits are done, run an independent verification pass (`invoke_subagent` with `TypeName: "verifier"`) to execute checks and adversarially inspect the diff instead of relying on self-certification.{{/has}}
 - Prefer unit tests, or E2E tests that you can run if possible. You NEVER create mocks.
 - Test behavior, not plumbing — things that can actually break.
 - Do not test defaults: changing the default configuration, or a string, should not break the test. Assert logical behavior, not the current state.
