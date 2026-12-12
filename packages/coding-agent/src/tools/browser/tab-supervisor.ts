@@ -274,6 +274,18 @@ export async function dropHeadlessTabs(): Promise<void> {
 	for (const name of names) await releaseTab(name);
 }
 
+/**
+ * Release only active headless browser tabs using `profileDir` so dedicated
+ * connectors (like WhatsApp Web reader/login) can reuse the Chromium profile
+ * without hitting `SingletonLock`.
+ */
+export async function dropHeadlessTabsForProfile(profileDir: string): Promise<void> {
+	const names = [...tabs.values()]
+		.filter(tab => tab.browser.kind.kind === "headless" && (tab.browser.kind.profileDir ?? "") === profileDir)
+		.map(tab => tab.name);
+	for (const name of names) await releaseTab(name);
+}
+
 async function buildInitPayload(browser: BrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const browserWSEndpoint = browser.browser.wsEndpoint();

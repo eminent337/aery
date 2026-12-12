@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@aryee337/aery-core";
 import { getAgentDir, prompt, untilAborted } from "@aryee337/aery-utils";
@@ -9,9 +10,23 @@ import { executeVaultBrowserSignIn } from "../security/vault-browser";
 import { enforceInlineByteCap } from "../session/streaming-output";
 import { truncateForPrompt } from "./approval";
 import { acquireBrowser, type BrowserHandle, type BrowserKind, type BrowserKindTag } from "./browser/registry";
-import { getBrowserProfileDir, launchHeadlessBrowser } from "./browser/launch";
+import {
+	getBrowserProfileDir,
+	isWhatsAppWebUrl,
+	launchHeadlessBrowser,
+	resolveBrowserProfileDirForUrl,
+} from "./browser/launch";
 import type { Observation, ScreenshotResult } from "./browser/tab-protocol";
-import { acquireTab, dropHeadlessTabs, getTab, releaseAllTabs, releaseTab, runInTab } from "./browser/tab-supervisor";
+import {
+	acquireTab,
+	dropHeadlessTabs,
+	dropHeadlessTabsForProfile,
+	getTab,
+	releaseAllTabs,
+	releaseTab,
+	runInTab,
+	type TabSession,
+} from "./browser/tab-supervisor";
 import {
 	attachContinuousEyeFrame,
 	getContinuousEyeSession,
@@ -91,7 +106,7 @@ export interface BrowserToolDetails {
 	liveEye?: { at?: number; continuous?: boolean; viewDesc?: string };
 }
 
-function resolveBrowserKind(params: BrowserParams, session: ToolSession): BrowserKind {
+function resolveBrowserKind(params: BrowserParams, session: ToolSession, existingTab?: TabSession): BrowserKind {
 	const app = params.app;
 	if (app?.cdp_url) {
 		return { kind: "connected", cdpUrl: app.cdp_url.replace(/\/+$/, "") };
@@ -101,7 +116,10 @@ function resolveBrowserKind(params: BrowserParams, session: ToolSession): Browse
 		return { kind: "spawned", path: exe };
 	}
 	const headless = session.settings.get("browser.headless") as boolean;
-	return { kind: "headless", headless };
+	const existingProfileDir =
+		existingTab?.browser.kind.kind === "headless" ? existingTab.browser.kind.profileDir : undefined;
+	const profileDir = params.url ? resolveBrowserProfileDirForUrl(params.url) : existingProfileDir;
+	return { kind: "headless", headless, ...(profileDir ? { profileDir } : {}) };
 }
 
 /**
@@ -215,15 +233,23 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 				await assertPublicUrl(params.url);
 			}
 		}
-		const kind = resolveBrowserKind(params, this.session);
+		const existing = getTab(name);
+		const kind = resolveBrowserKind(params, this.session, existing);
 		details.browser = kind.kind;
 
-		// If a tab with this name already exists on a different browser kind, fail fast — caller must close first.
-		const existing = getTab(name);
+		// If a tab with this name already exists on a different browser kind, release headless profile switches seamlessly or fail fast on kind mismatch.
 		if (existing && !sameBrowserKind(existing.browser.kind, kind)) {
-			throw new ToolError(
-				`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}). Close it first.`,
-			);
+			if (
+				existing.browser.kind.kind === "headless" &&
+				kind.kind === "headless" &&
+				existing.browser.kind.headless === kind.headless
+			) {
+				await releaseTab(name, { kill: false });
+			} else {
+				throw new ToolError(
+					`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}). Close it first.`,
+				);
+			}
 		}
 
 		const browser = await untilAborted(signal, () =>
@@ -618,9 +644,11 @@ return await page.evaluate(() => {
 		}
 		await assertPublicUrl(targetUrl);
 
+		const isWaWeb = isWhatsAppWebUrl(targetUrl);
+		const profileDir = isWaWeb ? path.join(getAgentDir(), "whatsapp-web-profile") : getBrowserProfileDir();
 		// Release headless tabs first so the persistent profile SingletonLock is free.
 		await dropHeadlessTabs();
-		const profileDir = getBrowserProfileDir();
+		await dropHeadlessTabsForProfile(profileDir);
 		const waitMs = Math.min(Math.max((params.timeout ?? 180) * 1000, 15_000), 300_000);
 
 		const browser = await launchHeadlessBrowser({
@@ -629,6 +657,7 @@ return await page.evaluate(() => {
 			viewport: params.viewport ? { ...params.viewport, deviceScaleFactor: params.viewport.scale ?? 1 } : undefined,
 		});
 		let lastUrl = targetUrl;
+		let linkedMarkerWritten = false;
 		try {
 			const pages = await browser.pages();
 			const page = pages[0] ?? (await browser.newPage());
@@ -653,6 +682,20 @@ return await page.evaluate(() => {
 				try {
 					const current = page.url();
 					if (current && current !== "about:blank") lastUrl = current;
+					if (isWaWeb && !linkedMarkerWritten) {
+						const ready = await page
+							.evaluate(
+								() =>
+									Boolean((document as any).querySelector("#pane-side")) ||
+									Boolean((document as any).querySelector('div[aria-label="Chat list"]')),
+							)
+							.catch(() => false);
+						if (ready) {
+							fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+							fs.writeFileSync(path.join(profileDir, ".linked"), new Date().toISOString(), { mode: 0o600 });
+							linkedMarkerWritten = true;
+						}
+					}
 				} catch {
 					// Page may have navigated or closed
 				}
@@ -698,7 +741,9 @@ function describeKind(kind: BrowserKind): string {
 
 function sameBrowserKind(a: BrowserKind, b: BrowserKind): boolean {
 	if (a.kind !== b.kind) return false;
-	if (a.kind === "headless" && b.kind === "headless") return a.headless === b.headless;
+	if (a.kind === "headless" && b.kind === "headless") {
+		return a.headless === b.headless && (a.profileDir ?? "") === (b.profileDir ?? "");
+	}
 	if (a.kind === "spawned" && b.kind === "spawned") return a.path === b.path;
 	if (a.kind === "connected" && b.kind === "connected") return a.cdpUrl === b.cdpUrl;
 	return false;

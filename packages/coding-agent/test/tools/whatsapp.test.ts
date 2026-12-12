@@ -19,6 +19,7 @@ import {
 	pickBestWhatsAppWebRow,
 	toWhatsAppWebSearchQuery,
 } from "@aryee337/aery/connectors/whatsapp-web";
+import { isWhatsAppWebUrl, resolveBrowserProfileDirForUrl } from "@aryee337/aery/tools/browser/launch";
 import { WhatsAppTool } from "@aryee337/aery/tools/whatsapp";
 
 describe("WhatsAppTool & Web connector", () => {
@@ -301,5 +302,29 @@ describe("WhatsAppTool & Web connector", () => {
 		expect(readTargets[1]).toBe("+233 55 955 0641");
 		expect(read1.content[0]?.type === "text" ? read1.content[0].text : "").toContain("invoice");
 		expect(read2.content[0]?.type === "text" ? read2.content[0].text : "").toContain("invoice");
+	});
+
+	it("routes web.whatsapp.com URLs in BrowserTool to Connect whatsapp-web-profile when linked", () => {
+		expect(isWhatsAppWebUrl("https://web.whatsapp.com/")).toBe(true);
+		expect(isWhatsAppWebUrl("https://web.whatsapp.com/send?phone=233559550641")).toBe(true);
+		expect(isWhatsAppWebUrl("https://example.com/")).toBe(false);
+		expect(isWhatsAppWebUrl(undefined)).toBe(false);
+
+		const fakeAgentDir = path.join(tmpDir, "agent-dir");
+		fs.mkdirSync(fakeAgentDir, { recursive: true });
+		expect(resolveBrowserProfileDirForUrl("https://web.whatsapp.com/", fakeAgentDir)).toBeUndefined();
+
+		const linkedWaProfile = path.join(fakeAgentDir, "whatsapp-web-profile");
+		fs.mkdirSync(linkedWaProfile, { recursive: true });
+		fs.writeFileSync(path.join(linkedWaProfile, ".linked"), new Date().toISOString());
+		expect(resolveBrowserProfileDirForUrl("https://web.whatsapp.com/", fakeAgentDir)).toBe(linkedWaProfile);
+		expect(resolveBrowserProfileDirForUrl("https://gmail.com/", fakeAgentDir)).toBeUndefined();
+
+		const defaultOnlyAgentDir = path.join(tmpDir, "agent-dir-default");
+		const defaultWaSubdir = path.join(defaultOnlyAgentDir, "whatsapp-web-profile", "Default");
+		fs.mkdirSync(defaultWaSubdir, { recursive: true });
+		expect(resolveBrowserProfileDirForUrl("https://web.whatsapp.com/", defaultOnlyAgentDir)).toBe(
+			path.join(defaultOnlyAgentDir, "whatsapp-web-profile"),
+		);
 	});
 });

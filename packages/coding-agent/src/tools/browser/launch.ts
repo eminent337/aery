@@ -231,6 +231,32 @@ export function getBrowserProfileDir(): string {
 	return path.join(getAgentDir(), "browser-profile");
 }
 
+/**
+ * Returns `true` when `url` points to WhatsApp Web (`https://web.whatsapp.com/...`).
+ */
+export function isWhatsAppWebUrl(url?: string): boolean {
+	if (!url?.trim()) return false;
+	try {
+		return new URL(url.trim()).hostname.toLowerCase() === "web.whatsapp.com";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * When opening `web.whatsapp.com` in the agent browser, reuse the Connect-linked
+ * WhatsApp Web Chromium profile (`~/.aery/agent/whatsapp-web-profile`) if present
+ * so the user isn't asked to scan a second QR code.
+ */
+export function resolveBrowserProfileDirForUrl(url?: string, agentDir = getAgentDir()): string | undefined {
+	if (!isWhatsAppWebUrl(url)) return undefined;
+	const waProfile = path.join(agentDir, "whatsapp-web-profile");
+	if (fs.existsSync(path.join(waProfile, ".linked")) || fs.existsSync(path.join(waProfile, "Default"))) {
+		return waProfile;
+	}
+	return undefined;
+}
+
 function isProfileLocked(profileDir: string): boolean {
 	const lockPath = path.join(profileDir, "SingletonLock");
 	try {

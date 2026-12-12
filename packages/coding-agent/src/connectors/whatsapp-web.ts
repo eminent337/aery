@@ -12,6 +12,7 @@ import * as path from "node:path";
 import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
+import { dropHeadlessTabsForProfile } from "../tools/browser/tab-supervisor";
 import {
 	extractWhatsAppPhoneDigits,
 	matchesPhoneDigits,
@@ -80,6 +81,7 @@ function clearStaleWhatsAppLock(profileDir: string): number | null {
 
 async function launchWhatsAppChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+	await dropHeadlessTabsForProfile(options.profileDir).catch(() => {});
 	const lockDeadline = Date.now() + 3_000;
 	let activePid = clearStaleWhatsAppLock(options.profileDir);
 	while (activePid !== null && Date.now() < lockDeadline) {

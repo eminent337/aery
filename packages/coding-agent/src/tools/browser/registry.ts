@@ -7,7 +7,7 @@ import { findFreeCdpPort, findReusableCdp, gracefulKillTreeOnce, killExistingByP
 import { BROWSER_PROTOCOL_TIMEOUT_MS, launchHeadlessBrowser, loadPuppeteer, type UserAgentOverride } from "./launch";
 
 export type BrowserKind =
-	| { kind: "headless"; headless: boolean }
+	| { kind: "headless"; headless: boolean; profileDir?: string }
 	| { kind: "spawned"; path: string }
 	| { kind: "connected"; cdpUrl: string };
 
@@ -29,7 +29,7 @@ const browsers = new Map<string, BrowserHandle>();
 function browserKey(kind: BrowserKind): string {
 	switch (kind.kind) {
 		case "headless":
-			return `headless:${kind.headless ? "1" : "0"}`;
+			return `headless:${kind.headless ? "1" : "0"}${kind.profileDir ? `:${kind.profileDir}` : ""}`;
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":
@@ -60,7 +60,11 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 
 async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
 	if (kind.kind === "headless") {
-		const browser = await launchHeadlessBrowser({ headless: kind.headless, viewport: opts.viewport });
+		const browser = await launchHeadlessBrowser({
+			headless: kind.headless,
+			viewport: opts.viewport,
+			...(kind.profileDir ? { userDataDir: kind.profileDir } : {}),
+		});
 		return {
 			key: browserKey(kind),
 			kind,
