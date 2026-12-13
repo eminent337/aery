@@ -1,3 +1,4 @@
+import { runAutoDream } from "../memory/auto-dream";
 import { appendProjectMemory, loadProjectMemory } from "../memory/project-memory";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
@@ -135,6 +136,7 @@ export const memoryCommand: SlashCommandSpec = {
 	subcommands: [
 		{ name: "show", description: "Display currently stored facts in MEMORY.md" },
 		{ name: "add", description: "Add a persistent fact to MEMORY.md", usage: "<fact>" },
+		{ name: "dream", description: "Consolidate and deduplicate facts across sessions into MEMORY.md" },
 	],
 	allowArgs: true,
 	handle: async (command, runtime) => {
@@ -146,6 +148,15 @@ export const memoryCommand: SlashCommandSpec = {
 			if (!fact) return usage("Usage: /memory add <fact text>", runtime);
 			const saved = await appendProjectMemory(fact, runtime.cwd);
 			await runtime.output(`Saved fact to project memory (${saved}): ${fact}`);
+			return commandConsumed();
+		}
+
+		if (action === "dream") {
+			const res = await runAutoDream({ cwd: runtime.cwd, force: true });
+			await runtime.output(
+				`autoDream (${res.reason}): facts ${res.stats.factsBefore} -> ${res.stats.factsAfter} ` +
+					`(added=${res.stats.added}, deduplicated=${res.stats.deduplicated}, contradictionsResolved=${res.stats.contradictionsResolved})`,
+			);
 			return commandConsumed();
 		}
 
@@ -170,6 +181,15 @@ export const memoryCommand: SlashCommandSpec = {
 			}
 			const saved = await appendProjectMemory(fact, runtime.ctx.sessionManager.getCwd());
 			runtime.ctx.showStatus(`Added fact to project memory (${saved}).`);
+			runtime.ctx.editor.setText("");
+			return commandConsumed();
+		}
+
+		if (action === "dream") {
+			const res = await runAutoDream({ cwd: runtime.ctx.sessionManager.getCwd(), force: true });
+			runtime.ctx.showStatus(
+				`autoDream (${res.reason}): ${res.stats.factsBefore} -> ${res.stats.factsAfter} facts (-${res.stats.deduplicated} dup, ${res.stats.contradictionsResolved} resolved).`,
+			);
 			runtime.ctx.editor.setText("");
 			return commandConsumed();
 		}

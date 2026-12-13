@@ -1,5 +1,5 @@
 import type { ModelManagerOptions } from "../model-manager";
-import type { FetchImpl } from "../types";
+import type { FetchImpl, Model } from "../types";
 import { fetchAntigravityDiscoveryModels } from "../utils/discovery/antigravity";
 import { fetchGeminiModels } from "../utils/discovery/gemini";
 

@@ -79,7 +79,7 @@ export class FastFileSearchTool implements AgentTool<typeof fastFileSearchSchema
 				} catch {}
 				this.worker = null;
 			};
-			w.unref?.();
+			(w as unknown as { unref?: () => void }).unref?.();
 			this.worker = w;
 			return w;
 		} catch {

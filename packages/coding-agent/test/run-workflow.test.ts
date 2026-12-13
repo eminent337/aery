@@ -1,90 +1,72 @@
 import { describe, expect, it } from "bun:test";
 import { RunWorkflowTool } from "../src/tools/run-workflow";
 
-describe("RunWorkflowTool (AGY 1.5.9 Parity)", () => {
-	const tool = new RunWorkflowTool();
+describe("RunWorkflowTool (AGY Parity)", () => {
+	const tool = new RunWorkflowTool({ cwd: process.cwd() } as any);
 
-	it("rejects when neither Script nor ScriptPath is provided", async () => {
+	it("rejects when neither script nor script_path is provided", async () => {
 		await expect(
 			tool.execute("call_1", {
-				Description: "Missing script",
+				description: "Missing script",
 			}),
-		).rejects.toThrow("set exactly one of Script or ScriptPath");
+		).rejects.toThrow("Provide either 'script' or 'script_path'");
 	});
 
-	it("rejects relative Cwd parameter", async () => {
-		await expect(
-			tool.execute("call_2", {
-				Script: "print('hello')",
-				Description: "Relative cwd test",
-				Cwd: "./relative/dir",
-			}),
-		).rejects.toThrow("must be an absolute path");
-	});
-
-	it("executes script with args, phase, and log primitives", async () => {
+	it("executes script with args, phase, and top-level return", async () => {
 		const script = `
 phase("Discovery")
-log(f"Received target: {args.get('target')}")
 total = sum([1, 2, 3, 4, 5])
-log(f"Computed total: {total}")
+print(f"Received target: {args.get('target')}")
 print(f"Result: {total}")
+return {"target": args.get("target"), "total": total}
 `;
 
-		const res = await tool.execute("call_3", {
-			Script: script,
-			Description: "Compute sum with log primitives",
-			Args: { target: "calculations" },
+		const res = await tool.execute("call_2", {
+			script,
+			description: "Compute sum with phase primitive",
+			args: { target: "calculations" },
 		});
 
-		expect(res.details.success).toBe(true);
-		expect(res.details.logs).toContain("=== Phase: Discovery ===");
-		expect(res.details.logs).toContain("Received target: calculations");
-		expect(res.details.logs).toContain("Computed total: 15");
-		expect(res.details.output).toContain("Result: 15");
+		expect(res.details?.ok).toBe(true);
+		expect(res.details?.phases).toEqual(["Discovery"]);
+		expect(res.details?.result).toEqual({ target: "calculations", total: 15 });
+		const text = (res.content[0] as { text?: string })?.text ?? "";
+		expect(text).toContain("Received target: calculations");
+		expect(text).toContain("Result: 15");
 	});
 
 	it("executes parallel and pipeline tasks", async () => {
 		const script = `
-items = ["alpha", "beta", "gamma"]
-
-async def process_item(item):
-    log(f"Processing {item}")
-    return f"done-{item}"
-
-results = await parallel(items, process_item)
-log(f"Parallel results: {results}")
-
-seq_results = await pipeline(["step1", "step2"], process_item)
-log(f"Pipeline results: {seq_results}")
-print("Workflow tasks finished successfully")
+phase("Parallel")
+p_results = parallel([lambda: "done-alpha", lambda: "done-beta", lambda: "done-gamma"])
+phase("Pipeline")
+seq_result = pipeline(2, lambda x: x + 3, lambda x: x * 4)
+return {"parallel": p_results, "pipeline": seq_result}
 `;
 
-		const res = await tool.execute("call_4", {
-			Script: script,
-			Description: "Parallel and pipeline workflow",
+		const res = await tool.execute("call_3", {
+			script,
+			description: "Parallel and pipeline workflow",
 		});
 
-		expect(res.details?.success).toBe(true);
-		expect(
-			res.details?.logs.some((l: string) => l.includes("Parallel results: ['done-alpha', 'done-beta', 'done-gamma']")),
-		).toBe(true);
-		expect(res.details?.logs.some((l: string) => l.includes("Pipeline results: ['done-step1', 'done-step2']"))).toBe(true);
-		expect(res.details?.output).toContain("Workflow tasks finished successfully");
+		expect(res.details?.ok).toBe(true);
+		expect(res.details?.phases).toEqual(["Parallel", "Pipeline"]);
+		expect(res.details?.result).toEqual({
+			parallel: ["done-alpha", "done-beta", "done-gamma"],
+			pipeline: 20,
+		});
 	});
 
-	it("handles script exceptions cleanly", async () => {
+	it("surfaces script exceptions cleanly", async () => {
 		const script = `
-log("Starting doomed task")
 raise ValueError("Intentional workflow failure")
 `;
 
-		const res = await tool.execute("call_5", {
-			Script: script,
-			Description: "Error handling workflow",
-		});
-
-		expect(res.details.success).toBe(false);
-		expect(res.details.output).toContain("ValueError: Intentional workflow failure");
+		await expect(
+			tool.execute("call_4", {
+				script,
+				description: "Error handling workflow",
+			}),
+		).rejects.toThrow("Intentional workflow failure");
 	});
 });

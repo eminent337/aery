@@ -12,7 +12,40 @@ import { evaluateOutsideWorkspaceFileAction, type FileEditKind } from "../securi
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@aryee337/aery-core";
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
-export type ApprovalMode = "always-ask" | "write" | "yolo" | "proceed-in-sandbox";
+export type ApprovalMode =
+	| "always-ask"
+	| "write"
+	| "yolo"
+	| "proceed-in-sandbox"
+	| "default"
+	| "acceptEdits"
+	| "plan"
+	| "dontAsk"
+	| "bypassPermissions";
+
+export const VALID_APPROVAL_MODES: readonly ApprovalMode[] = [
+	"always-ask",
+	"write",
+	"yolo",
+	"proceed-in-sandbox",
+	"default",
+	"acceptEdits",
+	"plan",
+	"dontAsk",
+	"bypassPermissions",
+] as const;
+
+const MODE_ALIAS_MAP = new Map<string, ApprovalMode>(
+	VALID_APPROVAL_MODES.map(mode => [mode.toLowerCase(), mode]),
+);
+
+/**
+ * Normalize a CLI or config approval/permission mode string into a canonical ApprovalMode.
+ */
+export function normalizeApprovalMode(raw: string | undefined): ApprovalMode | undefined {
+	if (!raw) return undefined;
+	return MODE_ALIAS_MAP.get(raw.trim().toLowerCase());
+}
 
 type ApprovalSubject = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 
@@ -34,9 +67,14 @@ const TIER_RANK: Record<ToolTier, number> = {
 
 const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
 	"always-ask": "read",
+	default: "read",
+	dontAsk: "read",
+	plan: "read",
 	write: "write",
+	acceptEdits: "write",
 	yolo: "exec",
 	"proceed-in-sandbox": "exec",
+	bypassPermissions: "exec",
 };
 
 const DEFAULT_PROMPT_TRUNCATE_CHARS = 2000;
@@ -119,13 +157,29 @@ export function resolveApproval(
 	const decision = getToolDecision(tool, args);
 	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
 
-	if (mode === "yolo" || mode === "proceed-in-sandbox") {
+	if (mode === "yolo" || mode === "proceed-in-sandbox" || mode === "bypassPermissions") {
 		return { policy: userPolicy ?? "allow", tier: decision.tier, override: false };
 	}
 
 	if (decision.override) {
 		if (userPolicy === "deny") {
 			return { policy: "deny", tier: decision.tier, override: true };
+		}
+		if (mode === "dontAsk") {
+			return {
+				policy: "deny",
+				tier: decision.tier,
+				override: true,
+				reason: decision.reason ?? `Blocked by permission mode "dontAsk" (non-interactive).`,
+			};
+		}
+		if (mode === "plan" && decision.tier !== "read") {
+			return {
+				policy: "deny",
+				tier: decision.tier,
+				override: true,
+				reason: `Blocked by permission mode "plan" (read-only).`,
+			};
 		}
 		return {
 			policy: "prompt",
@@ -136,11 +190,19 @@ export function resolveApproval(
 	}
 
 	if (userPolicy) {
+		if (mode === "dontAsk" && userPolicy === "prompt") {
+			return {
+				policy: "deny",
+				tier: decision.tier,
+				override: false,
+				reason: `Blocked by permission mode "dontAsk" (non-interactive).`,
+			};
+		}
 		return { policy: userPolicy, tier: decision.tier, override: false };
 	}
 
 	// Smart Auto-Mode outside-workspace & protected-path guard
-	if (mode === "write") {
+	if (mode === "write" || mode === "acceptEdits") {
 		const fileKind = FILE_TOOL_KINDS[tool.name];
 		const targetPath = fileKind ? extractFileToolPath(args) : undefined;
 		if (fileKind && targetPath) {
@@ -171,6 +233,24 @@ export function resolveApproval(
 		return { policy: "allow", tier: decision.tier, override: false };
 	}
 
+	if (mode === "plan") {
+		return {
+			policy: "deny",
+			tier: decision.tier,
+			override: false,
+			reason: decision.reason ?? `Blocked by permission mode "plan" (read-only).`,
+		};
+	}
+
+	if (mode === "dontAsk") {
+		return {
+			policy: "deny",
+			tier: decision.tier,
+			override: false,
+			reason: decision.reason ?? `Blocked by permission mode "dontAsk" (non-interactive).`,
+		};
+	}
+
 	return {
 		policy: "prompt",
 		tier: decision.tier,
@@ -190,13 +270,15 @@ export function requiresApproval(
 	args: unknown,
 	mode: ApprovalMode,
 	userConfig: Record<string, unknown> = {},
+	workspaceRoot?: string,
 ): { required: boolean; reason?: string } {
-	const { policy, reason } = resolveApproval(tool, args, mode, userConfig);
+	const { policy, reason } = resolveApproval(tool, args, mode, userConfig, workspaceRoot);
 
 	if (policy === "deny") {
+		const reasonSuffix = reason ? `\nReason: ${reason}` : "";
 		throw new Error(
-			`Tool "${tool.name}" is blocked by user policy.\n` +
-				`To allow: remove "tools.approval.${tool.name}: deny" from config.`,
+			`Tool "${tool.name}" is blocked by policy.${reasonSuffix}\n` +
+				`To allow: set an allow override under "tools.approval.${tool.name}: allow" or change tools.approvalMode.`,
 		);
 	}
 

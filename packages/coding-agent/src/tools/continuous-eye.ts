@@ -194,7 +194,9 @@ export class ContinuousEyeSession {
 		this.createFeeder = options.createFeeder ?? (opts => new LiveScreenFeeder(opts));
 		this.scanSom = options.scanSom ?? scanLinuxSomScreen;
 		this.paintMarks = options.paintMarks ?? paintSetOfMarkJpeg;
-		this.getActiveWindowFn = options.getActiveWindow ?? getHyprlandActiveWindow;
+		this.getActiveWindowFn =
+			options.getActiveWindow ??
+			(async () => (await getHyprlandActiveWindow()) ?? null);
 	}
 
 	get isActive(): boolean {
@@ -397,7 +399,7 @@ export async function attachContinuousEyeFrame<TDetails extends Record<string, u
 			viewDesc: frame.viewDesc,
 			...(frame.marksCount !== undefined ? { marksCount: frame.marksCount } : {}),
 		},
-	} as TDetails;
+	} as unknown as TDetails;
 
 	return {
 		...result,

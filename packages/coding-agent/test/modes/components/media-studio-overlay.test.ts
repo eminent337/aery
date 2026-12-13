@@ -105,8 +105,7 @@ describe("AeryMediaStudioOverlay", () => {
 					prompt: "test kitty preview",
 					provider: "test",
 					model: "test-model",
-					createdAt: Date.now(),
-				},
+				} as any,
 			],
 			selectedIndex: 0,
 		});

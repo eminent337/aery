@@ -897,7 +897,7 @@ export async function runRootCommand(
 	if (parsedArgs.settings) {
 		try {
 			const raw = parsedArgs.settings.trim();
-			const jsonText = raw.startsWith("{") ? raw : fs.readFileSync(path.resolve(cwd, raw), "utf8");
+			const jsonText = raw.startsWith("{") ? raw : await fs.readFile(path.resolve(cwd, raw), "utf8");
 			const parsed = JSON.parse(jsonText) as Record<string, unknown>;
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 				const flatten = (obj: Record<string, unknown>, prefix = "") => {

@@ -11,9 +11,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type {
 	DeclarativeHookDef,
+	DeclarativeLifecycleEvent,
 	HookExecResult,
 	HookHandlerConfig,
 	HooksJsonFile,
+	LifecycleHookResult,
 	PostToolGateResult,
 	PreToolGateResult,
 } from "./types";
@@ -31,6 +33,20 @@ export class DeclarativeHooksEngine {
 
 	public clear(): void {
 		this.hookDefs.clear();
+	}
+
+	/**
+	 * Fast-path check so hot paths avoid serializing payloads when no matching hooks exist.
+	 */
+	public hasHooksFor(event: keyof DeclarativeHookDef): boolean {
+		for (const def of this.hookDefs.values()) {
+			if (def.enabled === false) continue;
+			const handlers = def[event];
+			if (Array.isArray(handlers) && handlers.length > 0) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -116,6 +132,14 @@ export class DeclarativeHooksEngine {
 		if (normalizedTool === "edit" || normalizedTool === "edit_file") {
 			equivalentNames.add("edit");
 			equivalentNames.add("edit_file");
+		}
+		if (normalizedTool === "write" || normalizedTool === "write_file") {
+			equivalentNames.add("write");
+			equivalentNames.add("write_file");
+		}
+		if (normalizedTool === "read" || normalizedTool === "read_file") {
+			equivalentNames.add("read");
+			equivalentNames.add("read_file");
 		}
 
 		for (const target of targets) {
@@ -269,6 +293,123 @@ export class DeclarativeHooksEngine {
 	}
 
 	/**
+	 * Executes PostToolUseFailure hooks when a tool throws or aborts with an error.
+	 */
+	public async executePostToolUseFailure(
+		toolName: string,
+		toolParams: unknown,
+		errorMessage: string,
+		workspaceDir: string,
+		lastUserInput?: string,
+	): Promise<PostToolGateResult> {
+		if (!this.hasHooksFor("PostToolUseFailure")) {
+			return { warnings: [] };
+		}
+		const inputJson = typeof toolParams === "string" ? toolParams : JSON.stringify(toolParams ?? {});
+		const stdinPayload = JSON.stringify({
+			event: "PostToolUseFailure",
+			tool: toolName,
+			input: typeof toolParams === "string" ? toolParams : (toolParams ?? {}),
+			error: errorMessage,
+			lastUserInput: lastUserInput || "",
+		});
+		const warnings: string[] = [];
+
+		for (const [hookName, def] of this.hookDefs.entries()) {
+			if (def.enabled === false || !def.PostToolUseFailure) continue;
+			for (const group of def.PostToolUseFailure) {
+				if (!this.matches(group.matcher, toolName)) continue;
+				for (const handler of group.hooks) {
+					const result = await this.runHandler(
+						handler,
+						workspaceDir,
+						{
+							...this.getPluginEnv(def),
+							AERY_EVENT: "PostToolUseFailure",
+							AGY_EVENT: "PostToolUseFailure",
+							AERY_TOOL_NAME: toolName,
+							AGY_TOOL_NAME: toolName,
+							AERY_TOOL_INPUT: inputJson,
+							AGY_TOOL_INPUT: inputJson,
+							AERY_TOOL_ERROR: errorMessage,
+							AERY_LAST_USER_INPUT: lastUserInput || "",
+							AERY_WORKSPACE: workspaceDir,
+							AGY_WORKSPACE: workspaceDir,
+						},
+						stdinPayload,
+					);
+					if (!result.success && (result.stderr || result.stdout)) {
+						warnings.push(
+							`Hook '${hookName}' warning on failed '${toolName}': ${(result.stderr || result.stdout).trim()}`,
+						);
+					}
+				}
+			}
+		}
+
+		return { warnings };
+	}
+
+	/**
+	 * Executes a general declarative lifecycle event (SessionEnd, UserPromptSubmit,
+	 * PreCompact, PostCompact, SubagentStart, SubagentStop, WorktreeCreate, WorktreeRemove, etc.).
+	 */
+	public async executeLifecycleEvent(
+		event: DeclarativeLifecycleEvent,
+		workspaceDir: string,
+		extraEnv?: Record<string, string>,
+		stdinPayload?: string,
+		options?: { blockOnFailure?: boolean },
+	): Promise<LifecycleHookResult> {
+		if (!this.hasHooksFor(event)) {
+			return { allowed: true, warnings: [] };
+		}
+		const warnings: string[] = [];
+		const payload =
+			stdinPayload ??
+			JSON.stringify({
+				event,
+				workspace: workspaceDir,
+				...(extraEnv ?? {}),
+			});
+
+		for (const [hookName, def] of this.hookDefs.entries()) {
+			if (def.enabled === false) continue;
+			const handlers = def[event];
+			if (!handlers || handlers.length === 0) continue;
+
+			for (const handler of handlers) {
+				const result = await this.runHandler(
+					handler,
+					workspaceDir,
+					{
+						...this.getPluginEnv(def),
+						...(extraEnv ?? {}),
+						AERY_EVENT: event,
+						AGY_EVENT: event,
+						AERY_WORKSPACE: workspaceDir,
+						AGY_WORKSPACE: workspaceDir,
+					},
+					payload,
+				);
+				if (!result.success) {
+					const detail = result.stderr.trim() || result.stdout.trim() || `Exit code ${result.exitCode}`;
+					if (options?.blockOnFailure) {
+						return {
+							allowed: false,
+							reason: `Hook '${hookName}' blocked '${event}': ${detail}`,
+							warnings,
+						};
+					}
+					warnings.push(`Hook '${hookName}' warning on '${event}': ${detail}`);
+				}
+			}
+		}
+
+		return { allowed: true, warnings };
+	}
+
+	/**
 	 * Executes PreInvocation hooks.
 	 */
 	public async executePreInvocation(workspaceDir: string): Promise<void> {
@@ -369,6 +510,7 @@ export class DeclarativeHooksEngine {
 					exitCode: 124,
 				});
 			}, timeoutMs);
+			timer.unref?.();
 
 			if (stdinData && child.stdin) {
 				try {

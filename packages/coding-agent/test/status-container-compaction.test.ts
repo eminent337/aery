@@ -6,6 +6,7 @@ class MockLoader implements Component {
 	stop(): void {
 		this.stopped = true;
 	}
+	invalidate(): void {}
 	render(): string[] {
 		return ["working..."];
 	}

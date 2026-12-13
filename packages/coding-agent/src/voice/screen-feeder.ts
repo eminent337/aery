@@ -204,7 +204,7 @@ export class LiveScreenFeeder extends EventEmitter {
 		if (this.inFlightPromise) {
 			await this.inFlightPromise;
 		}
-		if (!this.running || this.source === "off") return null;
+		if (!this.running || (this.source as string) === "off") return null;
 		this.lastFrameHash = undefined;
 		return this.sampleTick();
 	}

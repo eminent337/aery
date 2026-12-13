@@ -58,6 +58,14 @@ export class PermissionEngine {
 	}
 
 	/**
+	 * Fast-path check indicating whether any permission rules or workspace boundary
+	 * restrictions are currently active.
+	 */
+	public hasRestrictions(): boolean {
+		return this.rules.length > 0 || !this.allowNonWorkspaceAccess;
+	}
+
+	/**
 	 * Checks if a command execution is allowed.
 	 */
 	public checkCommand(rawCommand: string): PermissionEvaluationResult {
@@ -190,6 +198,123 @@ export class PermissionEngine {
 		};
 	}
 
+	/**
+	 * Checks if accessing a URL is allowed under `url(...)` permission rules.
+	 */
+	public checkUrl(rawUrl: string): PermissionEvaluationResult {
+		const normalized = rawUrl.trim();
+		if (!normalized) return { allowed: true };
+
+		for (const rule of this.rules) {
+			if (rule.action === "url" && rule.effect === "deny") {
+				if (this.matchUrl(rule.pattern, normalized)) {
+					return {
+						allowed: false,
+						reason: `URL blocked by explicit deny rule: ${rule.raw}`,
+						matchedRule: rule,
+					};
+				}
+			}
+		}
+
+		const allowRules = this.rules.filter(r => r.action === "url" && r.effect === "allow");
+		if (allowRules.length === 0) {
+			return { allowed: true };
+		}
+
+		for (const rule of allowRules) {
+			if (this.matchUrl(rule.pattern, normalized)) {
+				return { allowed: true, matchedRule: rule };
+			}
+		}
+
+		return {
+			allowed: false,
+			reason: `URL '${normalized}' not granted in url(...) allowlist.`,
+		};
+	}
+
+	/**
+	 * Universal entry point for enforcing PermissionEngine across any tool invocation.
+	 */
+	public evaluateToolCall(toolName: string, params: unknown, activeWorkspace?: string): PermissionEvaluationResult {
+		if (!this.hasRestrictions()) {
+			return { allowed: true };
+		}
+
+		const rec =
+			params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
+		const name = toolName.toLowerCase();
+
+		if (name === "bash" || name === "run_command") {
+			const command = typeof rec.command === "string" ? rec.command : "";
+			return command ? this.checkCommand(command) : { allowed: true };
+		}
+
+		const resolveTarget = (rawPath: string): string => {
+			if (path.isAbsolute(rawPath) || !activeWorkspace) return rawPath;
+			return path.resolve(activeWorkspace, rawPath);
+		};
+
+		if (
+			name === "read" ||
+			name === "read_file" ||
+			name === "find" ||
+			name === "search" ||
+			name === "ast_grep" ||
+			name === "list_dir"
+		) {
+			const rawPath = rec.path ?? rec.Path ?? rec.file_path ?? rec.filePath ?? rec.directory;
+			if (typeof rawPath === "string" && rawPath.trim().length > 0) {
+				return this.checkFileAccess(resolveTarget(rawPath.trim()), "read", activeWorkspace);
+			}
+			return { allowed: true };
+		}
+
+		if (
+			name === "write" ||
+			name === "write_file" ||
+			name === "edit" ||
+			name === "edit_file" ||
+			name === "ast_edit" ||
+			name === "delete" ||
+			name === "notebook_edit"
+		) {
+			const rawPath = rec.path ?? rec.Path ?? rec.file_path ?? rec.filePath;
+			if (typeof rawPath === "string" && rawPath.trim().length > 0) {
+				return this.checkFileAccess(resolveTarget(rawPath.trim()), "write", activeWorkspace);
+			}
+			return { allowed: true };
+		}
+
+		if (name === "call_mcp_tool") {
+			const serverName = typeof rec.server_name === "string" ? rec.server_name.trim() : "";
+			const mcpTool = typeof rec.tool_name === "string" ? rec.tool_name.trim() : "";
+			if (serverName && mcpTool) {
+				return this.checkMcp(serverName, mcpTool);
+			}
+			return { allowed: true };
+		}
+
+		if (toolName.startsWith("mcp__")) {
+			const rest = toolName.slice("mcp__".length);
+			const sep = rest.indexOf("__");
+			if (sep > 0) {
+				return this.checkMcp(rest.slice(0, sep), rest.slice(sep + 2));
+			}
+		}
+
+		if (name === "fetch" || name === "web_fetch" || name === "search_web" || name === "browser") {
+			const rawUrl = rec.url ?? rec.uri;
+			if (typeof rawUrl === "string" && rawUrl.trim().length > 0) {
+				return this.checkUrl(rawUrl.trim());
+			}
+			return { allowed: true };
+		}
+
+		return { allowed: true };
+	}
+
 	private parseRule(raw: string, effect: "allow" | "deny"): ParsedPermissionRule | null {
 		const trimmed = raw.trim();
 		const match = trimmed.match(/^([a-zA-Z_]+)\((.*)\)$/);
@@ -255,6 +380,25 @@ export class PermissionEngine {
 		const full = `${server}/${tool}`;
 		if (pattern === full) return true;
 		if (pattern === `${server}/*`) return true;
+		return false;
+	}
+
+	private matchUrl(pattern: string, targetUrl: string): boolean {
+		if (pattern === "*" || pattern === "**") return true;
+		if (pattern.includes("*")) {
+			const regexStr = `^${pattern
+				.split("*")
+				.map(s => escapeRegex(s))
+				.join(".*")}$`;
+			if (new RegExp(regexStr, "i").test(targetUrl)) return true;
+		}
+		if (targetUrl.startsWith(pattern)) return true;
+		try {
+			const parsed = new URL(targetUrl);
+			if (parsed.hostname === pattern || parsed.hostname.endsWith(`.${pattern}`)) {
+				return true;
+			}
+		} catch {}
 		return false;
 	}
 }

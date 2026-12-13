@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 import { AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
 import { getSubagentDefinition } from "./builtin-subagents";
 import { runSubagentQaReviews, type SubagentQaReviewRequest, type SubagentQaReviewResult } from "./subagent-qa";
+import { DeclarativeHooksEngine } from "../extensibility/declarative-hooks/engine";
 import { sanitizeUnifiedDiff } from "../utils/diff-sanitizer";
 
 const execFileAsync = promisify(execFile);
@@ -426,6 +427,17 @@ export class SubagentRunner {
 		// wireAgentEndEvent only listens for terminal agent_end without duplicate subscriptions.
 		wireAgentEndEvent(this.registry, conversationId, session);
 
+		const startHooks = DeclarativeHooksEngine.getInstance();
+		if (startHooks.hasHooksFor("SubagentStart")) {
+			await startHooks
+				.executeLifecycleEvent("SubagentStart", effectiveCwd, {
+					AERY_SUBAGENT_ID: conversationId,
+					AERY_SUBAGENT_TYPE: opts.typeName,
+					AERY_SUBAGENT_ROLE: opts.role,
+				})
+				.catch(() => {});
+		}
+
 		let execPromise: Promise<{ status: "completed" | "error" | "aborted"; output: string }> | undefined;
 		if (opts.prompt && typeof session?.prompt === "function") {
 			execPromise = this.runBackgroundExecution(conversationId, session, { ...opts, cwd: effectiveCwd });
@@ -468,6 +480,7 @@ export class SubagentRunner {
 			if (session) {
 				(session as any).__sentParentMessage = false;
 			}
+			let outcomeStatus: "completed" | "error" | "aborted" = "completed";
 			try {
 				if (opts.prompt && typeof session?.prompt === "function") {
 					await session.prompt(opts.prompt);
@@ -560,8 +573,19 @@ export class SubagentRunner {
 						}
 					}
 				}
-				return { status: isAborted ? "aborted" : "error", output: errText };
+				outcomeStatus = isAborted ? "aborted" : "error";
+				return { status: outcomeStatus, output: errText };
 			} finally {
+				const stopHooks = DeclarativeHooksEngine.getInstance();
+				if (stopHooks.hasHooksFor("SubagentStop")) {
+					await stopHooks
+						.executeLifecycleEvent("SubagentStop", opts.cwd || process.cwd(), {
+							AERY_SUBAGENT_ID: conversationId,
+							AERY_SUBAGENT_STATUS: outcomeStatus,
+							AERY_SUBAGENT_ROLE: opts.role ?? "Subagent",
+						})
+						.catch(() => {});
+				}
 				const currentStatus = this.registry.get(conversationId)?.status;
 				if (currentStatus !== "aborted") {
 					this.registry.setStatus(conversationId, "idle");
@@ -774,6 +798,17 @@ export class SubagentRunner {
 
 			this.registry.attachSession(conversationId, session, sessionFile);
 			wireAgentEndEvent(this.registry, conversationId, session);
+
+			const launchHooks = DeclarativeHooksEngine.getInstance();
+			if (launchHooks.hasHooksFor("SubagentStart")) {
+				await launchHooks
+					.executeLifecycleEvent("SubagentStart", effectiveCwd, {
+						AERY_SUBAGENT_ID: conversationId,
+						AERY_SUBAGENT_TYPE: opts.typeName,
+						AERY_SUBAGENT_ROLE: opts.role,
+					})
+					.catch(() => {});
+			}
 
 			let subExec: Promise<{ status: "completed" | "error" | "aborted"; output: string }> | undefined;
 			if (opts.prompt && typeof session?.prompt === "function") {

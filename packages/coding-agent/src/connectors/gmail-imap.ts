@@ -316,7 +316,7 @@ export class GmailImapClient {
 
 			let stepIndex = 0;
 			let buffer = "";
-			socket.on("error", err => reject(err));
+			socket.on("error", (err: unknown) => reject(err));
 			socket.on("data", (chunk: string) => {
 				buffer += chunk;
 				const lines = buffer.split("\r\n");

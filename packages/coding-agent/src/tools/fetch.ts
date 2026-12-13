@@ -516,15 +516,15 @@ function parseFeedToMarkdown(content: string, maxItems = 10): string {
 		// Try RSS
 		const channel = doc.querySelector("channel");
 		if (channel) {
-			const title = cleanFeedText(channel.querySelector("title")?.text || "RSS Feed");
-			const items = channel.querySelectorAll("item").slice(0, maxItems);
+			const title = cleanFeedText(channel.querySelector("title")?.textContent || "RSS Feed");
+			const items = Array.from(channel.querySelectorAll("item")).slice(0, maxItems);
 
 			let md = `# ${title}\n\n`;
 			for (const item of items) {
-				const itemTitle = cleanFeedText(item.querySelector("title")?.text || "Untitled");
-				const link = cleanFeedText(item.querySelector("link")?.text || "");
-				const pubDate = cleanFeedText(item.querySelector("pubDate")?.text || "");
-				const desc = cleanFeedText(item.querySelector("description")?.text || "");
+				const itemTitle = cleanFeedText(item.querySelector("title")?.textContent || "Untitled");
+				const link = cleanFeedText(item.querySelector("link")?.textContent || "");
+				const pubDate = cleanFeedText(item.querySelector("pubDate")?.textContent || "");
+				const desc = cleanFeedText(item.querySelector("description")?.textContent || "");
 
 				md += `## ${itemTitle}\n`;
 				if (pubDate) md += `*${pubDate}*\n\n`;
@@ -538,16 +538,16 @@ function parseFeedToMarkdown(content: string, maxItems = 10): string {
 		// Try Atom
 		const feed = doc.querySelector("feed");
 		if (feed) {
-			const title = cleanFeedText(feed.querySelector("title")?.text || "Atom Feed");
-			const entries = feed.querySelectorAll("entry").slice(0, maxItems);
+			const title = cleanFeedText(feed.querySelector("title")?.textContent || "Atom Feed");
+			const entries = Array.from(feed.querySelectorAll("entry")).slice(0, maxItems);
 
 			let md = `# ${title}\n\n`;
 			for (const entry of entries) {
-				const entryTitle = cleanFeedText(entry.querySelector("title")?.text || "Untitled");
+				const entryTitle = cleanFeedText(entry.querySelector("title")?.textContent || "Untitled");
 				const link = entry.querySelector("link")?.getAttribute("href") || "";
-				const updated = cleanFeedText(entry.querySelector("updated")?.text || "");
+				const updated = cleanFeedText(entry.querySelector("updated")?.textContent || "");
 				const summary = cleanFeedText(
-					entry.querySelector("summary")?.text || entry.querySelector("content")?.text || "",
+					entry.querySelector("summary")?.textContent || entry.querySelector("content")?.textContent || "",
 				);
 
 				md += `## ${entryTitle}\n`;

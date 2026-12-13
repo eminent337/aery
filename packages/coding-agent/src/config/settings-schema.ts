@@ -1660,6 +1660,18 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"memory.autoDream": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "memory",
+			group: "Progressive Memory",
+			label: "AutoDream Consolidation",
+			description:
+				"Automatically consolidate, deduplicate, and resolve contradictions across session transcripts into MEMORY.md",
+		},
+	},
+
 	"memory.progressive.maxStartupObservations": {
 		type: "number",
 		default: 5,
@@ -2475,19 +2487,34 @@ export const SETTINGS_SCHEMA = {
 	//   "yolo"       - auto-approves every tier.
 	"tools.approvalMode": {
 		type: "enum",
-		values: ["always-ask", "write", "yolo", "proceed-in-sandbox"] as const,
+		values: [
+			"always-ask",
+			"write",
+			"yolo",
+			"proceed-in-sandbox",
+			"default",
+			"acceptEdits",
+			"plan",
+			"dontAsk",
+			"bypassPermissions",
+		] as const,
 		default: "yolo",
 		ui: {
 			tab: "interaction",
 			group: "Approvals",
 			label: "Tool Approval",
 			description:
-				"Default approval behaviour for tool calls. 'Always ask' auto-approves read-only tools only. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; 'Proceed in sandbox' auto-approves inside bubblewrap container.",
+				"Default approval behaviour for tool calls. 'Always ask'/'default' auto-approves read-only tools only. 'Write'/'acceptEdits' auto-approves read and workspace-write tools. 'Plan' denies write/exec tools. 'DontAsk' denies unapproved interactive prompts. 'Yolo'/'bypassPermissions' auto-approves all tiers; 'Proceed in sandbox' auto-approves inside bubblewrap container.",
 			options: [
 				{
 					value: "always-ask",
 					label: "Always ask",
 					description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+				},
+				{
+					value: "default",
+					label: "Default",
+					description: "Auto-approve read-only tools; prompt before write or exec tools.",
 				},
 				{
 					value: "write",
@@ -2496,10 +2523,30 @@ export const SETTINGS_SCHEMA = {
 						"Auto-approve read-only and write tools; require confirmation for exec tools such as bash, eval, browser, task, and ssh.",
 				},
 				{
+					value: "acceptEdits",
+					label: "Accept Edits",
+					description: "Auto-approve read and in-workspace file edits while prompting for exec tools.",
+				},
+				{
+					value: "plan",
+					label: "Plan (Read-Only)",
+					description: "Allow read-only tools and block write/exec tools unless explicitly allowed.",
+				},
+				{
+					value: "dontAsk",
+					label: "Don't Ask",
+					description: "Never prompt in headless/CI mode: auto-allow read-tier or allow-listed tools, deny others.",
+				},
+				{
 					value: "yolo",
 					label: "Yolo",
 					description:
 						"Auto-approve read, write, and exec tools. User policy can still require confirmation or block calls.",
+				},
+				{
+					value: "bypassPermissions",
+					label: "Bypass Permissions",
+					description: "Auto-approve all tool tiers unless explicitly denied by policy.",
 				},
 				{
 					value: "proceed-in-sandbox",

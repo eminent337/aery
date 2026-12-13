@@ -561,13 +561,13 @@ export class GmailBrowserClient {
 			? `${String(parsedDate.getHours()).padStart(2, "0")}:${String(parsedDate.getMinutes()).padStart(2, "0")}`
 			: timeStr;
 
-		await page.mouse.click(inputInfo[0]!.x, inputInfo[0]!.y, { clickCount: 3 });
+		await page.mouse.click(inputInfo[0]!.x, inputInfo[0]!.y, { count: 3 });
 		await page.keyboard.down("Control");
 		await page.keyboard.press("a");
 		await page.keyboard.up("Control");
 		await page.keyboard.type(finalDateStr, { delay: 15 });
 
-		await page.mouse.click(inputInfo[1]!.x, inputInfo[1]!.y, { clickCount: 3 });
+		await page.mouse.click(inputInfo[1]!.x, inputInfo[1]!.y, { count: 3 });
 		await page.keyboard.down("Control");
 		await page.keyboard.press("a");
 		await page.keyboard.up("Control");
@@ -667,7 +667,7 @@ export class GmailBrowserClient {
 			if (options.to !== undefined) {
 				const toInput = await page.$('input[aria-label="To recipients"], input[peoplekit-id]');
 				if (toInput) {
-					await toInput.click({ clickCount: 3 });
+					await toInput.click({ count: 3 });
 					await page.keyboard.press("Backspace");
 					await page.evaluate((text: string) => {
 						document.execCommand("insertText", false, text);
@@ -678,7 +678,7 @@ export class GmailBrowserClient {
 			if (options.subject !== undefined) {
 				const subjInput = await page.$('input[name="subjectbox"]');
 				if (subjInput) {
-					await subjInput.click({ clickCount: 3 });
+					await subjInput.click({ count: 3 });
 					await page.keyboard.press("Backspace");
 					await page.evaluate((text: string) => {
 						document.execCommand("insertText", false, text);
@@ -761,7 +761,7 @@ export class GmailBrowserClient {
 			if (options.subject !== undefined) {
 				const subjInput = await page.$('input[name="subjectbox"]');
 				if (subjInput) {
-					await subjInput.click({ clickCount: 3 });
+					await subjInput.click({ count: 3 });
 					await page.keyboard.down("Control");
 					await page.keyboard.press("a");
 					await page.keyboard.up("Control");

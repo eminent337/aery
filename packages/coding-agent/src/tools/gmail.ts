@@ -16,6 +16,7 @@ import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
 import { TrustRulesStore } from "../security/trust-rules-store";
 import { ToolError } from "./tool-errors";
+import type { OutputMeta } from "./output-meta";
 import { toolResult } from "./tool-result";
 import { wrapUntrustedData } from "./untrusted-envelope";
 
@@ -79,6 +80,7 @@ export interface GmailToolDetails {
 	action: GmailToolParams["action"];
 	count?: number;
 	messageId?: string;
+	meta?: OutputMeta;
 }
 
 export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails> {
@@ -288,15 +290,14 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				}
 				const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
 				const gate = new TrustGate({ rules });
-				const decision = gate.evaluate(
-					{
-						action: "gmail:send",
-						args: { to: params.to, subject: params.subject },
-						confirmToken: params.confirm_token,
-					},
-					"confirm",
-				);
-				if (decision.status !== "allowed") {
+				const decision = gate.evaluate({
+					action: "gmail:send",
+					args: { to: params.to, subject: params.subject },
+					origin: "user",
+					isReadOnly: false,
+					confirmationId: params.confirm_token,
+				});
+				if (!decision.allowed) {
 					if (_ctx?.hasUI && _ctx.ui) {
 						const ALLOW = `✓ Send email to ${params.to}`;
 						const choice = await _ctx.ui.select(
@@ -401,15 +402,14 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				if (!params.draft_only) {
 					const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
 					const gate = new TrustGate({ rules });
-					const decision = gate.evaluate(
-						{
-							action: "gmail:reply",
-							args: { message_id: params.message_id },
-							confirmToken: params.confirm_token,
-						},
-						"confirm",
-					);
-					if (decision.status !== "allowed") {
+					const decision = gate.evaluate({
+						action: "gmail:reply",
+						args: { message_id: params.message_id },
+						origin: "user",
+						isReadOnly: false,
+						confirmationId: params.confirm_token,
+					});
+					if (!decision.allowed) {
 						if (_ctx?.hasUI && _ctx.ui) {
 							const ALLOW = `✓ Send reply on thread ${params.message_id}`;
 							const choice = await _ctx.ui.select(
@@ -450,15 +450,14 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				if (!params.draft_only) {
 					const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
 					const gate = new TrustGate({ rules });
-					const decision = gate.evaluate(
-						{
-							action: "gmail:forward",
-							args: { message_id: params.message_id, to: params.to },
-							confirmToken: params.confirm_token,
-						},
-						"confirm",
-					);
-					if (decision.status !== "allowed") {
+					const decision = gate.evaluate({
+						action: "gmail:forward",
+						args: { message_id: params.message_id, to: params.to },
+						origin: "user",
+						isReadOnly: false,
+						confirmationId: params.confirm_token,
+					});
+					if (!decision.allowed) {
 						if (_ctx?.hasUI && _ctx.ui) {
 							const ALLOW = `✓ Forward email to ${params.to}`;
 							const choice = await _ctx.ui.select(

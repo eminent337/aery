@@ -559,7 +559,7 @@ function wrapFetchForCch(base: FetchFn): FetchFn {
 		if (init?.body && typeof init.body === "string" && init.body.includes(CCH_PLACEHOLDER_STR)) {
 			const encoded = cchEncoder.encode(init.body);
 			const patched = patchCch(encoded);
-			return base(input, { ...init, body: patched });
+			return base(input, { ...init, body: patched as unknown as BodyInit });
 		}
 		return base(input, init);
 	};

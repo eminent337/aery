@@ -2595,16 +2595,11 @@ export class ModelRegistry {
 				// Persist refreshed access token + expiry back into AuthStorage so subsequent
 				// calls and restarts do not re-read a stale expired token from agent.db.
 				try {
-					const allStored = this.authStorage.getAllCredentials("google-antigravity");
-					if (allStored.length > 0) {
-						const updated = allStored.map(c =>
-							c.type === "oauth" &&
-							((entitledCred.email && c.email === entitledCred.email) || c.refresh === entitledCred.refresh)
-								? { ...c, access: refreshed.access, expires: refreshed.expires }
-								: c,
-						);
-						await this.authStorage.set("google-antigravity", updated);
-					}
+					this.authStorage.upsertCredential("google-antigravity", {
+						...entitledCred,
+						access: refreshed.access,
+						expires: refreshed.expires,
+					});
 				} catch {
 					// Best-effort persistence; in-memory refreshed token still succeeds.
 				}

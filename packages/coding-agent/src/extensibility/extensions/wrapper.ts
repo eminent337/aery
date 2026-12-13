@@ -6,7 +6,9 @@ import type { ImageContent, Static, TextContent, TSchema } from "@aryee337/aery-
 import type { AgentTool, AgentToolContext, AgentToolUpdateCallback } from "@aryee337/aery-core";
 import type { Settings } from "../../config/settings";
 import type { Theme } from "../../modes/theme/theme";
+import { PermissionEngine } from "../../security/permissions/permission-engine";
 import { type ApprovalMode, formatApprovalPrompt, requiresApproval } from "../../tools/approval";
+import { DeclarativeHooksEngine } from "../declarative-hooks/engine";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { RegisteredTool, ToolCallEventResult } from "./types";
@@ -119,7 +121,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const configuredMode = (settings?.get("tools.approvalMode") ?? "yolo") as ApprovalMode;
 		const approvalMode: ApprovalMode = cliAutoApprove ? "yolo" : configuredMode;
 		const userPolicies = (settings?.get("tools.approval") ?? {}) as Record<string, unknown>;
-		const approvalCheck = requiresApproval(this.tool, params, approvalMode, userPolicies);
+		const activeWorkspace = this.runner.getCwd();
+		const approvalCheck = requiresApproval(this.tool, params, approvalMode, userPolicies, activeWorkspace);
 
 		if (approvalCheck.required) {
 			// Check if UI is available
@@ -140,6 +143,25 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			]);
 			if (choice !== "Approve") {
 				throw new Error(`Tool call denied by user: ${this.tool.name}`);
+			}
+		}
+
+		// 1b. Enforce PermissionEngine across all action scopes (file_read, file_write, mcp, url, command)
+		const permEngine = PermissionEngine.getInstance();
+		if (permEngine.hasRestrictions()) {
+			const permCheck = permEngine.evaluateToolCall(this.tool.name, params, activeWorkspace);
+			if (!permCheck.allowed) {
+				throw new Error(permCheck.reason || `Tool "${this.tool.name}" blocked by PermissionEngine`);
+			}
+		}
+
+		// 1c. Declarative PreToolUse hooks for non-bash tools (bash-executor runs its own command hooks)
+		const isBashTool = this.tool.name === "bash" || this.tool.name === "run_command";
+		const hooksEngine = DeclarativeHooksEngine.getInstance();
+		if (!isBashTool && hooksEngine.hasHooksFor("PreToolUse")) {
+			const preHook = await hooksEngine.executePreToolUse(this.tool.name, params, activeWorkspace);
+			if (!preHook.allowed) {
+				throw new Error(preHook.reason || `Tool "${this.tool.name}" blocked by PreToolUse hook`);
 			}
 		}
 
@@ -177,6 +199,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				content: [{ type: "text", text: executionError.message }],
 				details: undefined as TDetails,
 			};
+		}
+
+		if (executionError) {
+			if (hooksEngine.hasHooksFor("PostToolUseFailure")) {
+				await hooksEngine
+					.executePostToolUseFailure(this.tool.name, params, executionError.message, activeWorkspace)
+					.catch(() => {});
+			}
+		} else if (!isBashTool && hooksEngine.hasHooksFor("PostToolUse")) {
+			await hooksEngine.executePostToolUse(this.tool.name, params, result, activeWorkspace).catch(() => {});
 		}
 
 		// Emit tool_result event - extensions can modify the result and error status

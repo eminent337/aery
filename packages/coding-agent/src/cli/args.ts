@@ -4,6 +4,7 @@
 import type { Effort } from "@aryee337/aery-ai";
 import { APP_NAME, logger } from "@aryee337/aery-utils";
 import { parseEffort } from "../thinking";
+import { type ApprovalMode, normalizeApprovalMode, VALID_APPROVAL_MODES } from "../tools/approval";
 import { BUILTIN_TOOL_NAMES, BUILTIN_TOOL_NAME_SET } from "../tools/builtin-manifest";
 export { getExtraHelpText, printHelp } from "./help-text";
 
@@ -50,7 +51,7 @@ export interface Args {
 	listModels?: string | true;
 	noTitle?: boolean;
 	autoApprove?: boolean;
-	approvalMode?: "always-ask" | "write" | "yolo" | "proceed-in-sandbox";
+	approvalMode?: ApprovalMode;
 	inputFormat?: "text" | "stream-json";
 	outputFormat?: "text" | "json" | "stream-json";
 	jsonSchema?: string;
@@ -268,14 +269,18 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.remoteControl = true;
 		} else if (arg === "--settings" && i + 1 < args.length) {
 			result.settings = args[++i];
-		} else if (arg === "--approval-mode" && i + 1 < args.length) {
-			const mode = args[++i];
-			if (mode === "always-ask" || mode === "write" || mode === "yolo" || mode === "proceed-in-sandbox") {
-				result.approvalMode = mode;
+		} else if ((arg === "--approval-mode" || arg === "--permission-mode") && i + 1 < args.length) {
+			const rawMode = args[++i];
+			const normalized = normalizeApprovalMode(rawMode);
+			if (normalized) {
+				result.approvalMode = normalized;
+				if (normalized === "bypassPermissions" || normalized === "yolo") {
+					result.autoApprove = true;
+				}
 			} else {
-				logger.warn("Invalid value passed to --approval-mode", {
-					value: mode,
-					validValues: ["always-ask", "write", "yolo", "proceed-in-sandbox"],
+				logger.warn("Invalid value passed to --approval-mode / --permission-mode", {
+					value: rawMode,
+					validValues: [...VALID_APPROVAL_MODES],
 				});
 			}
 		} else if (arg === "--skills" && i + 1 < args.length) {

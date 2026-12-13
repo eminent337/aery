@@ -322,7 +322,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 									text: `🔐 Opened encrypted Vault login form for ${label}: ${url}\nEnter your credentials in the browser window (or click the link above).`,
 								},
 							],
-							details: { url, label, origin: params.origin.trim() },
+							details: { url, label, origin: (params.origin ?? "").trim() },
 						});
 					},
 				});

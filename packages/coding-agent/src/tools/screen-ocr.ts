@@ -38,6 +38,10 @@ export interface OcrWordBox {
 	 *  this word sits on. Present only when parsed from TSV; used to rebuild
 	 *  the reading in order without a second tesseract pass. */
 	lineKey?: string;
+	/** Source classification such as "ocr" or "atspi". */
+	kind?: string;
+	caption?: string;
+	source?: string;
 }
 
 export interface OcrFrameResult {

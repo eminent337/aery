@@ -983,7 +983,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		store.save({ accessToken: "tok", expiresAt: Date.now() + 60_000, email: "user@gmail.com" });
 
 		const calls: Array<{ url: string; method: string }> = [];
-		const mockFetch: typeof fetch = async (input, init) => {
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			const method = init?.method ?? "GET";
 			calls.push({ url, method });
@@ -1014,7 +1014,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 				return new Response("", { status: 204 });
 			}
 			return new Response("not found", { status: 404 });
-		};
+		}) as unknown as typeof fetch;
 
 		const client = new GmailClient(store, mockFetch);
 		const drafts = await client.listDrafts(5);

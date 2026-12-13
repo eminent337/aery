@@ -50,16 +50,6 @@ import type {
 	WorkerInitPayload,
 } from "./tab-protocol";
 
-declare global {
-	interface Element extends HTMLElement {}
-	function getComputedStyle(element: Element): Record<string, unknown>;
-	var innerWidth: number;
-	var innerHeight: number;
-	var document: {
-		elementFromPoint(x: number, y: number): Element | null;
-	};
-}
-
 const INTERACTIVE_AX_ROLES = new Set([
 	"button",
 	"link",
@@ -347,7 +337,7 @@ async function resolveActionableQueryHandlerClickTarget(handles: ElementHandle[]
 
 async function isClickActionable(handle: ElementHandle): Promise<ActionabilityResult> {
 	return (await handle.evaluate(el => {
-		const element = el as HTMLElement;
+		const element = el as unknown as globalThis.HTMLElement;
 		const style = globalThis.getComputedStyle(element);
 		if (style.display === "none") return { ok: false as const, reason: "display:none" };
 		if (style.visibility === "hidden") return { ok: false as const, reason: "visibility:hidden" };
@@ -364,7 +354,11 @@ async function isClickActionable(handle: ElementHandle): Promise<ActionabilityRe
 		const y = Math.floor((top + bottom) / 2);
 		const topEl = globalThis.document.elementFromPoint(x, y);
 		if (!topEl) return { ok: false as const, reason: "elementFromPoint-null" };
-		if (topEl === element || element.contains(topEl) || (topEl as Element).contains(element))
+		if (
+			topEl === (element as unknown as globalThis.Element) ||
+			element.contains(topEl) ||
+			topEl.contains(element as unknown as globalThis.Node)
+		)
 			return { ok: true as const, x, y };
 		return { ok: false as const, reason: "obscured" };
 	})) as ActionabilityResult;

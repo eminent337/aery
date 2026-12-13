@@ -210,6 +210,10 @@ export class ExtensionRunner {
 		this.#uiContext = noOpUIContext;
 	}
 
+	getCwd(): string {
+		return this.cwd;
+	}
+
 	initialize(
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,

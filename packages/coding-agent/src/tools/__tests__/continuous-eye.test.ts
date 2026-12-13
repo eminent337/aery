@@ -145,9 +145,19 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 	it("paints Set-of-Mark badges, resolves mark_id to exact pixels, and guards against window switch", async () => {
 		let activeAddr = "0xaaa";
 		const fakeSom: CompressedSomScreen = {
-			screenWidth: 1920,
-			screenHeight: 1080,
-			activeWindow: { address: "0xaaa", title: "Browser", class: "firefox", x: 0, y: 0, width: 1920, height: 1080 },
+			displayWidth: 1920,
+			displayHeight: 1080,
+			activeWindow: {
+				address: "0xaaa",
+				title: "Browser",
+				class: "firefox",
+				atX: 0,
+				atY: 0,
+				width: 1920,
+				height: 1080,
+				displayWidth: 1920,
+				displayHeight: 1080,
+			},
 			elements: new Map([
 				[
 					1,
@@ -186,7 +196,7 @@ describe("ContinuousEyeSession lifecycle and auto-attach", () => {
 				},
 			],
 			text: '[1] button "Submit" clickable (450, 220)',
-			stabilityHash: "abc123",
+			stabilityHash: 123456,
 		};
 
 		const paintedJpeg = makeFakeJpeg(999);

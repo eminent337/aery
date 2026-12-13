@@ -30,6 +30,7 @@ import {
 import { buildEyeGeometry, describeEyeTarget, type EyeRegion, shouldUseFocusedFrame } from "./live-eye";
 import { ObservationController, type ObservationSnapshot, type WindowRect } from "./live-observe";
 import { type OcrWordBox, ocrFrame } from "./screen-ocr";
+import { groundWindowWithAtspi } from "./grounding";
 import { formatScrollReadDigest, normalizeOcrConfidence, scrollFrameQuality } from "./scroll-reading";
 /**
  * Desktop Control & Screen Vision Tool.
@@ -186,7 +187,11 @@ export const desktopControlSchema = z
 				// Direct & Semantic Ref Actions
 				"click",
 				"live_click",
+				"live_move",
+				"live_drag",
 				"type",
+				"paste",
+				"clipboard_paste",
 				"set_value",
 				"toggle",
 				"select",
@@ -663,9 +668,12 @@ export const desktopControlSchema = z
 		}
 	});
 
-export type DesktopControlParams =
-	| z.infer<typeof desktopControlSchema>
-	| (Record<string, unknown> & { action: string });
+export type DesktopControlParams = Omit<z.infer<typeof desktopControlSchema>, "action"> & {
+	/** Widened: internal aliases (click_at, type_text, live_mode_on, ...) are normalized at runtime. */
+	action: string;
+	window?: string;
+	[key: string]: unknown;
+};
 
 async function runCmd(
 	cmd: string,
@@ -2941,6 +2949,8 @@ export interface ClickTarget {
 	w: number;
 	h: number;
 	confidence: number;
+	source?: string;
+	kind?: string;
 }
 
 /** How many word boxes to surface per reading. A dense window easily
@@ -4093,7 +4103,9 @@ export function normalizeBatchStep(
 	};
 
 	// 1. Action aliases (preserve semantic accessibility ref actions directly)
-	const hasRef = typeof (step as { ref?: unknown }).ref === "string" && (step as { ref: string }).ref.trim().length > 0;
+	const hasRef =
+		typeof (step as unknown as { ref?: unknown }).ref === "string" &&
+		(step as unknown as { ref: string }).ref.trim().length > 0;
 	if (step.action === "focus") step.action = "focus_window";
 	else if (step.action === "click" && !hasRef) step.action = "live_click";
 	else if (step.action === "type" && !hasRef) step.action = "live_type";
@@ -6546,7 +6558,7 @@ $.CGEventPost($.kCGHIDEventTap, event);`;
 							cap.frame,
 						);
 					}
-					const newTargets = clickTargetsFromOcr(words, cap.frame, win.xwayland ? "frame" : "physical");
+					const newTargets = clickTargetsFromOcr(words, cap.frame, win.xwayland ? "scaled" : "physical");
 					if (newTargets.length > 0) {
 						rememberClickTargets(newTargets, cap.frame);
 					}
@@ -7101,7 +7113,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							}
 						}
 					}
-					completed.push(step);
+					completed.push(step as unknown as Record<string, unknown>);
 				}
 
 				const resultDetails: Record<string, unknown> = {

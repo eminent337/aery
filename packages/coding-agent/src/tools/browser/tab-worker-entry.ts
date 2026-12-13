@@ -6,7 +6,7 @@ if (!parentPort) throw new Error("tab-worker-entry: missing parentPort");
 
 const transport: Transport = {
 	send(msg, transferList) {
-		parentPort!.postMessage(msg, transferList ?? []);
+		parentPort!.postMessage(msg, (transferList ?? []) as any);
 	},
 	onMessage(handler) {
 		const wrap = (message: unknown): void => handler(message as WorkerOutbound | WorkerInbound);

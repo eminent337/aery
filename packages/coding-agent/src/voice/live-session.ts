@@ -593,19 +593,20 @@ export class LiveSessionController extends EventEmitter {
 
 		const responses = await Promise.all(
 			calls.map(async call => {
-				const id = call.id || `${call.name}-${Date.now()}`;
+				const toolName = call.name ?? "";
+				const id = call.id || `${toolName}-${Date.now()}`;
 				const ctrl = new AbortController();
 				this.inFlightTools.set(id, ctrl);
-				this.emit("toolStart", { id, name: call.name, args: call.args });
+				this.emit("toolStart", { id, name: toolName, args: call.args });
 
 				try {
-					const result = await this.executeTool(call.name, call.args ?? {}, ctrl.signal);
-					this.emit("toolEnd", { id, name: call.name, result });
-					return { id, name: call.name, response: result };
+					const result = await this.executeTool(toolName, call.args ?? {}, ctrl.signal);
+					this.emit("toolEnd", { id, name: toolName, result });
+					return { id, name: toolName, response: result };
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
-					this.emit("toolEnd", { id, name: call.name, error: message });
-					return { id, name: call.name, response: { error: message } };
+					this.emit("toolEnd", { id, name: toolName, error: message });
+					return { id, name: toolName, response: { error: message } };
 				} finally {
 					this.inFlightTools.delete(id);
 				}

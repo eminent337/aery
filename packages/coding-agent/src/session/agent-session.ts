@@ -162,6 +162,7 @@ import type { TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
+import { DeclarativeHooksEngine } from "../extensibility/declarative-hooks/engine";
 import type {
 	ExtensionCommandContext,
 	ExtensionRunner,
@@ -190,7 +191,7 @@ import type { Goal, GoalModeState } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls";
 import type { IrcMessage } from "../irc/bus";
-import { ProgressiveMemoryCoordinator, type ToolExecutionRecord } from "../memory";
+import { ProgressiveMemoryCoordinator, runAutoDream, type ToolExecutionRecord } from "../memory";
 import { resolveMemoryBackend } from "../memory-backend";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { containsOrchestrate, ORCHESTRATE_NOTICE } from "../modes/orchestrate";
@@ -3554,6 +3555,24 @@ export class AgentSession {
 			this.#unsubscribePrivacyPolicy = undefined;
 		}
 		this.#eventListeners = [];
+
+		const cwd = this.sessionManager.getCwd();
+		const sessionFile = this.sessionManager.getSessionFile();
+		if (this.settings.get("memory.autoDream") === true && sessionFile) {
+			await runAutoDream({ cwd, sessionFiles: [sessionFile] }).catch(err => {
+				logger.debug("autoDream consolidation on dispose skipped/failed", { error: String(err) });
+			});
+		}
+
+		const hooksEngine = DeclarativeHooksEngine.getInstance();
+		if (hooksEngine.hasHooksFor("SessionEnd")) {
+			await hooksEngine
+				.executeLifecycleEvent("SessionEnd", cwd, { AERY_SESSION_ID: this.sessionId })
+				.catch(() => {});
+		}
+		if (hooksEngine.hasHooksFor("Stop")) {
+			await hooksEngine.executeStop(cwd).catch(() => {});
+		}
 	}
 
 	#closeAllProviderSessions(reason: string): void {
@@ -4976,6 +4995,22 @@ export class AgentSession {
 		// Expand file-based prompt templates if requested
 		const expandedText = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
 
+		if (!options?.synthetic) {
+			const hooksEngine = DeclarativeHooksEngine.getInstance();
+			if (hooksEngine.hasHooksFor("UserPromptSubmit")) {
+				const hookRes = await hooksEngine.executeLifecycleEvent(
+					"UserPromptSubmit",
+					this.sessionManager.getCwd(),
+					{ AERY_USER_PROMPT: expandedText.slice(0, 4000) },
+					JSON.stringify({ event: "UserPromptSubmit", prompt: expandedText }),
+					{ blockOnFailure: true },
+				);
+				if (!hookRes.allowed) {
+					throw new Error(hookRes.reason || "Prompt blocked by UserPromptSubmit hook");
+				}
+			}
+		}
+
 		// Magic keywords ("ultrathink", "orchestrate"): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
@@ -5170,7 +5205,7 @@ export class AgentSession {
 					this.conversationStore.create({
 						id: this.sessionId,
 						title: expandedText.split("\n")[0]?.slice(0, 80) || "Aery Session",
-						workspace: this.cwd,
+						workspace: this.sessionManager.getCwd(),
 						initialPrompt: expandedText.slice(0, 500),
 					});
 				}
@@ -7056,6 +7091,20 @@ export class AgentSession {
 				throw new Error("Nothing to compact (session too small)");
 			}
 
+			const hooksEngine = DeclarativeHooksEngine.getInstance();
+			if (hooksEngine.hasHooksFor("PreCompact")) {
+				const preCompact = await hooksEngine.executeLifecycleEvent(
+					"PreCompact",
+					this.sessionManager.getCwd(),
+					{ AERY_COMPACT_MODE: "manual" },
+					undefined,
+					{ blockOnFailure: true },
+				);
+				if (!preCompact.allowed) {
+					throw new CompactionCancelledError();
+				}
+			}
+
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
 			let preserveData: Record<string, unknown> | undefined;
@@ -7189,6 +7238,14 @@ export class AgentSession {
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
 				});
+			}
+			if (hooksEngine.hasHooksFor("PostCompact")) {
+				await hooksEngine
+					.executeLifecycleEvent("PostCompact", this.sessionManager.getCwd(), {
+						AERY_COMPACT_MODE: "manual",
+						AERY_TOKENS_BEFORE: String(tokensBefore),
+					})
+					.catch(() => {});
 			}
 
 			const compactionResult: CompactionResult = {
@@ -7648,6 +7705,83 @@ export class AgentSession {
 		return tokens;
 	}
 
+	/**
+	 * Zero-LLM cache-aware microCompact: prunes stale tool outputs and elides low-value
+	 * spans when context grows past threshold OR when the provider prompt cache has expired.
+	 */
+	async runMicroCompact(options?: {
+		force?: boolean;
+		thresholdPercent?: number;
+		cacheExpiryMs?: number;
+		nowMs?: number;
+		messages?: AgentMessage[];
+	}): Promise<{
+		ran: boolean;
+		reason: "threshold" | "cache_expired" | "forced" | "skipped";
+		prunedCount: number;
+		tokensSaved: number;
+		shakeTokensFreed: number;
+	}> {
+		const messages = options?.messages ?? this.agent.state.messages;
+		const model = this.model;
+		const contextWindow = model?.contextWindow ?? 0;
+		const configuredThreshold = this.settings.get("compaction.thresholdPercent");
+		const thresholdPercent =
+			options?.thresholdPercent ??
+			(typeof configuredThreshold === "number" && configuredThreshold > 0 ? configuredThreshold : 45);
+		const cacheExpiryMs = options?.cacheExpiryMs ?? 5 * 60 * 1000;
+		const nowMs = options?.nowMs ?? Date.now();
+
+		let lastAssistantAt: number | undefined;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i] as { role?: string; timestamp?: unknown };
+			if (msg?.role === "assistant" && typeof msg.timestamp === "number") {
+				lastAssistantAt = msg.timestamp;
+				break;
+			}
+		}
+
+		const contextTokens = this.#estimatePendingPromptTokens(messages);
+		const cacheTimestamps =
+			lastAssistantAt !== undefined ? { lastAssistantAt, userPromptAt: nowMs } : undefined;
+		const effectiveWindow = contextWindow > 0 ? contextWindow : 200_000;
+		const proactiveConfig: ProactivePruneConfig = {
+			contextWindow: effectiveWindow,
+			thresholdPercent,
+			cacheExpiryMs,
+		};
+
+		const forced = options?.force === true;
+		const cacheExpired = Boolean(cacheTimestamps && nowMs - cacheTimestamps.lastAssistantAt > cacheExpiryMs);
+		const thresholdExceeded =
+			contextWindow > 0 && contextTokens > contextWindow * (thresholdPercent / 100);
+		const shouldRun =
+			forced ||
+			(contextWindow > 0 && shouldProactivePrune(contextTokens, cacheTimestamps, proactiveConfig)) ||
+			cacheExpired;
+
+		if (!shouldRun) {
+			return { ran: false, reason: "skipped", prunedCount: 0, tokensSaved: 0, shakeTokensFreed: 0 };
+		}
+
+		const reason: "threshold" | "cache_expired" | "forced" = forced
+			? "forced"
+			: thresholdExceeded
+				? "threshold"
+				: "cache_expired";
+
+		logger.debug("microCompact triggered", { reason, contextTokens, contextWindow });
+		const shakeResult = await this.shake("elide", { config: DEFAULT_SHAKE_CONFIG });
+		const pruneResult = await this.#pruneToolOutputs();
+		return {
+			ran: true,
+			reason,
+			prunedCount: pruneResult?.prunedCount ?? 0,
+			tokensSaved: pruneResult?.tokensSaved ?? 0,
+			shakeTokensFreed: shakeResult.tokensFreed,
+		};
+	}
+
 	async #runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
 		const model = this.model;
 		if (!model) return;
@@ -7656,31 +7790,7 @@ export class AgentSession {
 		const compactionSettings = this.settings.getGroup("compaction");
 		const contextTokens = this.#estimatePendingPromptTokens(messages);
 
-		// Proactive pruning: cheap shake+prune before expensive LLM summarization.
-		// Ported from AGY continuous compaction pattern — runs before every prompt
-		// to keep context lean without full compaction.
-		const configuredThreshold = this.settings.get("compaction.thresholdPercent");
-		const thresholdPercent =
-			typeof configuredThreshold === "number" && configuredThreshold > 0 ? configuredThreshold : 45;
-
-		const proactiveConfig: ProactivePruneConfig = {
-			contextWindow,
-			thresholdPercent,
-			cacheExpiryMs: 5 * 60 * 1000, // Anthropic prompt cache TTL
-		};
-		if (shouldProactivePrune(contextTokens, undefined, proactiveConfig)) {
-			logger.debug("Proactive pruning triggered before prompt", {
-				contextTokens,
-				contextWindow,
-			});
-			const shakeResult = await this.shake("elide", { config: DEFAULT_SHAKE_CONFIG });
-			let reclaimedTokens = shakeResult.tokensFreed;
-			const pruneResult = await this.#pruneToolOutputs();
-			if (pruneResult) reclaimedTokens += pruneResult.tokensSaved;
-			if (reclaimedTokens > 0) {
-				logger.debug("Proactive pruning reclaimed tokens", { reclaimedTokens });
-			}
-		}
+		await this.runMicroCompact({ messages });
 
 		const envCompactOverride = process.env.AERY_AUTO_COMPACT_OVERRIDE ?? process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
 		if (
@@ -8842,6 +8952,27 @@ export class AgentSession {
 				return false;
 			}
 
+			const autoHooks = DeclarativeHooksEngine.getInstance();
+			if (autoHooks.hasHooksFor("PreCompact")) {
+				const preCompact = await autoHooks.executeLifecycleEvent(
+					"PreCompact",
+					this.sessionManager.getCwd(),
+					{ AERY_COMPACT_MODE: "auto", AERY_COMPACT_REASON: reason },
+					undefined,
+					{ blockOnFailure: true },
+				);
+				if (!preCompact.allowed) {
+					await this.#emitSessionEvent({
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					});
+					return false;
+				}
+			}
+
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
 			let preserveData: Record<string, unknown> | undefined;
@@ -9029,6 +9160,14 @@ export class AgentSession {
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
 				});
+			}
+			if (autoHooks.hasHooksFor("PostCompact")) {
+				await autoHooks
+					.executeLifecycleEvent("PostCompact", this.sessionManager.getCwd(), {
+						AERY_COMPACT_MODE: "auto",
+						AERY_TOKENS_BEFORE: String(tokensBefore),
+					})
+					.catch(() => {});
 			}
 
 			const result: CompactionResult = {

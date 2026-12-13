@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import { getWorktreesDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
+import { DeclarativeHooksEngine } from "../extensibility/declarative-hooks/engine";
 import {
 	claimPrewarmedWorktree,
 	prewarmWorktree,
@@ -111,6 +112,17 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 
 		const prewarmNote = claimedPrewarmed ? " (claimed pre-warmed worktree)" : "";
 		const message = `Successfully entered isolated git worktree${prewarmNote}.\nIsolated working directory: ${targetPath}\nParent repository: ${repo.repoRoot}\nAll edits and commands will execute in isolation from the main workspace.`;
+
+		const hooks = DeclarativeHooksEngine.getInstance();
+		if (hooks.hasHooksFor("WorktreeCreate")) {
+			await hooks
+				.executeLifecycleEvent("WorktreeCreate", targetPath, {
+					AERY_WORKTREE_PATH: targetPath,
+					AERY_WORKTREE_NAME: worktreeName,
+					AERY_WORKTREE_PARENT: repo.repoRoot,
+				})
+				.catch(() => {});
+		}
 
 		return {
 			content: [{ type: "text", text: message }],
@@ -259,6 +271,17 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 			? `\nStale worktree scan (${pruned.dryRun ? "dry-run" : "pruned"}): removed=${pruned.removed.length}/${pruned.scanned}, freedBytes=${pruned.freedBytes}`
 			: "";
 		const message = `Exited worktree${cleanupMsg}.\nRestored working directory: ${parentRepo}${pruneText}`;
+
+		const hooks = DeclarativeHooksEngine.getInstance();
+		if (hooks.hasHooksFor("WorktreeRemove")) {
+			await hooks
+				.executeLifecycleEvent("WorktreeRemove", parentRepo, {
+					AERY_WORKTREE_PATH: currentPath,
+					AERY_WORKTREE_CLEANED_UP: cleanedUp ? "true" : "false",
+					AERY_WORKTREE_PARENT: parentRepo,
+				})
+				.catch(() => {});
+		}
 
 		return {
 			content: [{ type: "text", text: message }],

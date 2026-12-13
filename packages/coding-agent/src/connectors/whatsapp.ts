@@ -178,7 +178,7 @@ export interface WhatsAppTransportAdapter {
 		onQr: (qrPayload: string) => void;
 		onMessage: (msg: WhatsAppIncomingMessage) => Promise<void> | void;
 	}): Promise<void>;
-	sendMessage(jid: string, text: string): Promise<void>;
+	sendMessage(jid: string, text: string): Promise<string | void>;
 	disconnect(): Promise<void>;
 }
 

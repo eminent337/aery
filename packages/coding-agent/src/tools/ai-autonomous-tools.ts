@@ -1023,7 +1023,7 @@ export class CronManageTool implements AgentTool<typeof cronManageSchema> {
 						jobs
 							.map(
 								j =>
-									`- [${j.id}] "${j.schedule}" enabled=${j.enabled} session=${j.sessionId}${j.prompt ? ` prompt="${j.prompt.slice(0, 80)}"` : ""}`,
+									`- [${j.id}] "${j.schedule}" enabled=${j.enabled} session=${j.sessionId}${(j as { prompt?: string; message?: string }).prompt || (j as { message?: string }).message ? ` prompt="${((j as { prompt?: string; message?: string }).prompt ?? (j as { message?: string }).message ?? "").slice(0, 80)}"` : ""}`,
 							)
 							.join("\n"),
 					);

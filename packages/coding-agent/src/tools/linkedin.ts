@@ -12,6 +12,7 @@
  * - `create_post`: publish a LinkedIn feed post (gated by 1-click TUI approval / TrustGate).
  */
 
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aery-core";
 import { getAgentDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
@@ -186,20 +187,17 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 			}
 			return;
 		}
-		const gate = new TrustGate(new TrustRulesStore());
+		const rules = new TrustRulesStore(path.join(getAgentDir(), "trust-rules.json")).toStandingRules();
+		const gate = new TrustGate({ rules });
 		const decision = gate.evaluate({
-			toolName: "linkedin",
-			action: actionName,
-			target: "linkedin.com",
-			confirmToken,
+			action: `linkedin:${actionName}`,
+			args: { target: "linkedin.com" },
+			origin: "user",
+			isReadOnly: false,
+			confirmationId: confirmToken,
 		});
-		if (decision.decision === "deny") {
-			throw new ToolError(decision.reason);
-		}
-		if (decision.decision === "confirm") {
-			throw new ToolError(
-				`${decision.reason} Re-run with confirm_token="${decision.confirmToken}" after explicit user approval.`,
-			);
+		if (!decision.allowed) {
+			throw new ToolError(decision.message || `LinkedIn ${actionName} blocked by TrustGate (${decision.reason}).`);
 		}
 	}
 

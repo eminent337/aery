@@ -76,6 +76,7 @@ import {
 	loadCustomCommands as loadCustomCommandsInternal,
 } from "./extensibility/custom-commands";
 import { discoverAndLoadCustomTools } from "./extensibility/custom-tools";
+import { DeclarativeHooksEngine } from "./extensibility/declarative-hooks/engine";
 import type { CustomTool, CustomToolContext, CustomToolSessionEvent } from "./extensibility/custom-tools/types";
 import {
 	discoverAndLoadExtensions,
@@ -2748,6 +2749,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						session.yieldQueue.enqueue<McpNotificationEntry>("mcp-notification", { serverName, uri });
 					}, debounceMs),
 				);
+			});
+		}
+
+		const hooksEngine = DeclarativeHooksEngine.getInstance();
+		if (hooksEngine.hasHooksFor("SessionStart")) {
+			await hooksEngine.executeSessionStart(cwd).catch(error => {
+				logger.warn("SessionStart declarative hook failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
 			});
 		}
 

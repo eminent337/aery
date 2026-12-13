@@ -173,7 +173,10 @@ async function runPdftotextFallback(filePath: string, signal?: AbortSignal): Pro
 	}, PDFTOTEXT_TIMEOUT_MS);
 
 	try {
-		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+		const [stdout, exitCode] = await Promise.all([
+			new Response(typeof proc.stdout === "number" ? null : proc.stdout).text(),
+			proc.exited,
+		]);
 		if (aborted) throw new ToolAbortError();
 		if (exitCode !== 0) return null;
 		const trimmed = stdout.replace(/\f/g, "").trim();

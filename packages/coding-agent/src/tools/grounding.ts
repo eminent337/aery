@@ -65,9 +65,9 @@ export async function groundingFrame(
 	let timeoutMs = 30_000;
 	try {
 		const s = settings ?? SettingsClass.instance;
-		backend = s.get("tools.grounding.backend");
-		serverUrl = s.get("tools.grounding.omniparser.serverUrl");
-		timeoutMs = opts.timeoutMs ?? s.get("tools.grounding.omniparser.timeoutMs");
+		backend = String(s.get("tools.grounding.backend" as any) ?? "tesseract");
+		serverUrl = s.get("tools.grounding.omniparser.serverUrl" as any) as string | undefined;
+		timeoutMs = opts.timeoutMs ?? Number(s.get("tools.grounding.omniparser.timeoutMs" as any) ?? 30_000);
 	} catch {
 		// Settings not initialized (e.g. an early tool call). Tesseract is the
 		// proven path, so an unavailable singleton must not change behavior.
@@ -377,8 +377,8 @@ export async function groundWindowWithAtspi(
 		if (frame.physW <= 0 || frame.physH <= 0) return vision;
 
 		const s = settings ?? SettingsClass.instance;
-		if (!s.get("tools.grounding.atspi.enabled")) return vision;
-		const timeoutMs = s.get("tools.grounding.atspi.timeoutMs");
+		if (!s.get("tools.grounding.atspi.enabled" as any)) return vision;
+		const timeoutMs = Number(s.get("tools.grounding.atspi.timeoutMs" as any) ?? 3000);
 
 		// AT-SPI hands back WINDOW-relative pixels, so the conversion has to
 		// place the window inside the captured frame before scaling. For a

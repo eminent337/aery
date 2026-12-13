@@ -187,7 +187,7 @@ async function initTurndown(): Promise<TurndownService> {
 	});
 	turndown.use(gfm);
 	turndown.addRule("strikethrough", {
-		filter: ["del", "s", "strike"],
+		filter: ["del", "s", "strike" as unknown as keyof HTMLElementTagNameMap],
 		replacement(content) {
 			return `~~${content}~~`;
 		},

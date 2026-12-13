@@ -251,7 +251,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 	}
 
 	private async sendAudioTurn(pcm16k: Buffer): Promise<void> {
-		const wav = pcmToWav(pcm16k, 16000, 1, 16);
+		const wav = pcmToWav(pcm16k, 16000, 1);
 		const parts: ConversationPart[] = [];
 		if (this.latestScreenJpeg) {
 			parts.push({ inlineData: { mimeType: "image/jpeg", data: this.latestScreenJpeg } });
@@ -332,7 +332,7 @@ export class AntigravityLiveTransport extends EventEmitter {
 					const fc = functionCalls[i]!;
 					const sig = thoughtSignatures[i] || "skip_thought_signature_validator";
 					modelParts.push({
-						functionCall: { name: fc.name, args: fc.args ?? {}, id: fc.id },
+						functionCall: { name: fc.name ?? "", args: fc.args ?? {}, id: fc.id },
 						thoughtSignature: sig,
 					});
 				}
