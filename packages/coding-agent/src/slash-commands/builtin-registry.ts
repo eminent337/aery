@@ -2494,26 +2494,38 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: Set<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
 /**
- * Slash commands hidden from the user-facing `/` autocomplete menu to keep the menu lean:
- * - Settings/internal clutter: `fallback`, `ultrareview`/`ultraview`, `worktree`, `tree`, `hotkeys`
- * - Agent-owned autonomous modes (invoked automatically by Aery): `debug`, `ultraplan`, `fork`, `boost`
+ * Curated user-facing `/` autocomplete menu (19 essential commands).
+ * All other builtin commands remain callable if typed explicitly or triggered by
+ * Aery/tests, but stay out of the `/` dropdown to prevent command overload.
  */
-const HIDDEN_USER_SLASH_COMMANDS = new Set([
-	"fallback",
-	"ultrareview",
-	"ultraview",
-	"worktree",
-	"tree",
-	"hotkeys",
-	"debug",
-	"ultraplan",
-	"fork",
-	"boost",
+const VISIBLE_USER_SLASH_COMMANDS = new Set([
+	// Core session
+	"new",
+	"resume",
+	"compact",
+	"retry",
+	"btw",
+	"exit",
+	// Model & account
+	"model",
+	"settings",
+	"login",
+	"usage",
+	// Modes, plugins & live tools
+	"plan",
+	"swarm",
+	"browsercast",
+	"live",
+	"memory",
+	"mcp",
+	"learn",
+	"studio",
+	"plugin",
 ]);
 
 /** Builtin command metadata used for slash-command autocomplete and help text. */
 export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.filter(
-	command => !command.hidden && !HIDDEN_USER_SLASH_COMMANDS.has(command.name),
+	command => !command.hidden && VISIBLE_USER_SLASH_COMMANDS.has(command.name),
 ).map(command => ({
 	name: command.name,
 	description: command.description,
