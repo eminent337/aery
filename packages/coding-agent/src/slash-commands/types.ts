@@ -83,6 +83,8 @@ export interface TuiSlashCommandRuntime {
 /** Unified slash-command spec consumed by both TUI and ACP dispatchers. */
 export interface SlashCommandSpec extends BuiltinSlashCommand {
 	aliases?: string[];
+	/** Hide from the user-facing `/` autocomplete menu (e.g. agent-owned or settings-managed commands). */
+	hidden?: boolean;
 	/** When false, the dispatcher refuses to handle invocations that include arguments. */
 	allowArgs?: boolean;
 	/**

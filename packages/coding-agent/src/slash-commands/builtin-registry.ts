@@ -2493,16 +2493,34 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: Set<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
+/**
+ * Slash commands hidden from the user-facing `/` autocomplete menu to keep the menu lean:
+ * - Settings/internal clutter: `fallback`, `ultrareview`/`ultraview`, `worktree`, `tree`, `hotkeys`
+ * - Agent-owned autonomous modes (invoked automatically by Aery): `debug`, `ultraplan`, `fork`, `boost`
+ */
+const HIDDEN_USER_SLASH_COMMANDS = new Set([
+	"fallback",
+	"ultrareview",
+	"ultraview",
+	"worktree",
+	"tree",
+	"hotkeys",
+	"debug",
+	"ultraplan",
+	"fork",
+	"boost",
+]);
+
 /** Builtin command metadata used for slash-command autocomplete and help text. */
-export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.map(
-	command => ({
-		name: command.name,
-		description: command.description,
-		subcommands: command.subcommands,
-		inlineHint: command.inlineHint,
-		customCompletions: command.customCompletions,
-	}),
-);
+export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.filter(
+	command => !command.hidden && !HIDDEN_USER_SLASH_COMMANDS.has(command.name),
+).map(command => ({
+	name: command.name,
+	description: command.description,
+	subcommands: command.subcommands,
+	inlineHint: command.inlineHint,
+	customCompletions: command.customCompletions,
+}));
 
 /**
  * Build getArgumentCompletions from declarative subcommand definitions.
