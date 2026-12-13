@@ -361,8 +361,8 @@ export const DISCOVERABLE_BUILTIN_SPECS: Record<string, DiscoverableBuiltinSpec>
 	"whatsapp": {
 		"name": "whatsapp",
 		"label": "WhatsApp",
-		"summary": "Full WhatsApp tool: list/unread chats, search/read messages, send text/files/polls/reactions by contact, group, unsaved phone, or @username",
-		"schemaKeys": []
+		"summary": "Full WhatsApp tool: list/unread chats, filtered read_messages (date/sender/query/media_only), native in-chat search_messages, send text/files/polls/reactions by contact, group, unsaved phone, or @username",
+		"schemaKeys": ["action", "chat", "date", "sender", "query", "media_only", "to", "text", "file_path", "limit"]
 	},
 	"checkpoint": {
 		"name": "checkpoint",

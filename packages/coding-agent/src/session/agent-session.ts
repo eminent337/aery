@@ -3494,6 +3494,10 @@ export class AgentSession {
 		} catch (error) {
 			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
 		}
+		try {
+			const { closeWarmWhatsAppWebSession } = await import("../connectors/whatsapp-web");
+			await closeWarmWhatsAppWebSession();
+		} catch {}
 		// Abort post-prompt work so the drain below can complete. Without this, a
 		// deferred-handoff task that has already advanced into
 		// `await this.handoff(...) → generateHandoff(...)` keeps awaiting a live LLM stream
