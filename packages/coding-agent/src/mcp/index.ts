@@ -7,6 +7,8 @@
 
 // Client
 export * from "./client";
+// Connector Catalog
+export * from "./connector-catalog";
 // Config
 export * from "./config";
 export * from "./config-writer";
@@ -16,6 +18,8 @@ export { callMCP, parseSSE } from "./json-rpc";
 export * from "./loader";
 // Manager
 export * from "./manager";
+// MCPB / DXT Installer
+export * from "./mcpb-installer";
 // OAuth Discovery
 export * from "./oauth-discovery";
 // Tool bridge

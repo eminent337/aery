@@ -533,6 +533,29 @@ export class MCPManager {
 		};
 	}
 
+	/**
+	 * Dynamically connect or replace a single MCP server without dropping tools from
+	 * already-connected servers.
+	 */
+	async connectDynamicServer(
+		name: string,
+		config: MCPServerConfig,
+		source?: SourceMeta,
+	): Promise<MCPLoadResult> {
+		if (this.#connections.has(name)) {
+			await this.disconnectServer(name);
+		}
+		const preservedTools = this.#tools.filter(
+			t => (t as unknown as { mcpServerName?: string }).mcpServerName !== name,
+		);
+		const result = await this.connectServers({ [name]: config }, source ? { [name]: source } : {});
+		const merged = [...preservedTools, ...result.tools];
+		sortMCPToolsByName(merged);
+		this.#tools = merged;
+		this.#onToolsChanged?.(this.#tools);
+		return result;
+	}
+
 	#replaceServerTools(name: string, tools: CustomTool<TSchema, MCPToolDetails>[]): void {
 		this.#tools = this.#tools.filter(t => !t.name.startsWith(`mcp__${name}_`));
 		this.#tools.push(...tools);

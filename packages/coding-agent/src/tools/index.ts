@@ -81,6 +81,7 @@ import { EvalTool } from "./eval";
 import { resolveEvalBackends } from "./eval-backends";
 import { ExploreTool } from "./explore";
 import { CallExternalAgentTool } from "./external-agent";
+import { ExternalAppsTool } from "./external-apps";
 import { FastFileSearchTool } from "./file-indexer";
 import { FindTool } from "./find";
 import { GeminiComputerUseTool } from "./gemini-computer-use";
@@ -808,6 +809,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	invoke_subagent: s => new InvokeSubagentTool(s),
 	send_message: s => new SendMessageTool(s),
 	call_external_agent: s => new CallExternalAgentTool(s),
+	external_apps: s => new ExternalAppsTool(s),
 	best_of_n: () => new BestOfNTool(),
 	multi_prompt_review: () => new MultiPromptReviewTool(),
 	explore: s => new ExploreTool(s),
