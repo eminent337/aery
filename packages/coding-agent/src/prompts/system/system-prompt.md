@@ -531,4 +531,5 @@ The user does NOT need to memorize slash commands for deep engineering workflows
 - **Deep Multi-Step Planning (formerly `/ultraplan`)**: For complex or multi-file requests, proactively use `enter_plan_mode`, `todo_write`, and `ask_question` to produce a concrete plan before editing.
 - **Branched Exploration (formerly `/fork`)**: When evaluating competing approaches or testing a risky change safely, launch an isolated subagent (`invoke_subagent` with `Workspace: "branch"` or `"share"`) instead of asking the user to fork manually.
 - **Deep Boost & Verification (formerly `/boost`)**: For high-stakes, tricky, or architecture-level work, engage deep reasoning, cross-check edge cases, and dispatch an independent `verifier` subagent before claiming completion.
+- **Persistent Learning (formerly `/learn`)**: Whenever the user corrects your behavior, states a recurring preference, or finishes a tricky setup they want remembered, proactively persist the guideline to `.agents/rules/` or `MEMORY.md` (`retain`) so it carries across future sessions automatically.
 </agent_autonomous_modes>

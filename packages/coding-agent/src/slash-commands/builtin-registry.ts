@@ -2510,6 +2510,7 @@ const VISIBLE_USER_SLASH_COMMANDS = new Set([
 	"model",
 	"settings",
 	"login",
+	"logout",
 	"usage",
 	// Modes, plugins & live tools
 	"plan",
@@ -2518,7 +2519,6 @@ const VISIBLE_USER_SLASH_COMMANDS = new Set([
 	"live",
 	"memory",
 	"mcp",
-	"learn",
 	"studio",
 	"plugin",
 ]);
