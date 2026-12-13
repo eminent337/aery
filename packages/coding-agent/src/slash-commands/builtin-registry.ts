@@ -2494,7 +2494,7 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: Set<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
 /**
- * Curated user-facing `/` autocomplete menu (19 essential commands).
+ * Curated user-facing `/` autocomplete menu (17 essential commands).
  * All other builtin commands remain callable if typed explicitly or triggered by
  * Aery/tests, but stay out of the `/` dropdown to prevent command overload.
  */
@@ -2502,8 +2502,8 @@ const VISIBLE_USER_SLASH_COMMANDS = new Set([
 	// Core session
 	"new",
 	"resume",
+	"drop",
 	"compact",
-	"retry",
 	"btw",
 	"exit",
 	// Model & account
@@ -2511,13 +2511,11 @@ const VISIBLE_USER_SLASH_COMMANDS = new Set([
 	"settings",
 	"login",
 	"logout",
-	"usage",
-	// Modes, plugins & live tools
-	"plan",
+	// Live views, plugins & studio
+	"hub",
 	"swarm",
 	"browsercast",
 	"live",
-	"memory",
 	"mcp",
 	"studio",
 	"plugin",
