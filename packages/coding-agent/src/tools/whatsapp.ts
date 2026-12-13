@@ -43,6 +43,7 @@ import {
 	type WhatsAppChatSummary,
 } from "../connectors/whatsapp";
 import {
+	filterWhatsAppMessages,
 	getWhatsAppWebProfileDir,
 	isWhatsAppWebLinked,
 	listWhatsAppWebChats,
@@ -106,7 +107,26 @@ const whatsappSchema = z.object({
 	selectable_count: z.number().int().min(1).max(12).optional().describe("Max selectable choices for action='send_poll' (default 1)"),
 	numbers: z.array(z.string()).optional().describe("Phone numbers to check registration for action='check_number'"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
-	query: z.string().optional().describe("Search text for action='search_messages', or name/phone/@username filter for action='list_chats'"),
+	query: z
+		.string()
+		.optional()
+		.describe(
+			"Search text for action='search_messages', keyword filter inside action='read_messages', or name/phone/@username filter for action='list_chats'",
+		),
+	date: z
+		.string()
+		.optional()
+		.describe(
+			"Optional date filter for action='read_messages' (e.g. 'today', 'yesterday', 'Thursday', '2026-12-10', '12/10/2026', '10 Dec')",
+		),
+	sender: z
+		.string()
+		.optional()
+		.describe("Optional sender filter for action='read_messages' (e.g. 'Daddy' or 'You')"),
+	media_only: z
+		.boolean()
+		.optional()
+		.describe("If true for action='read_messages', return only messages with images, videos, documents, voice notes, or stickers"),
 	unread_only: z.boolean().optional().describe("Filter action='list_chats' to unread chats only"),
 	limit: z.number().int().min(1).max(100).optional().describe("Max chats/messages/matches to return (default 25/20)"),
 	refresh: z.boolean().optional().describe("Force fresh sync of WhatsApp groups/chats or messages"),
@@ -500,21 +520,30 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			}
 
 			// Prefer on-demand WhatsApp Web reader when linked so full previous history is readable without caching other chats
+			const readFilterQuery = params.chat?.trim() || params.to?.trim() ? params.query?.trim() : undefined;
+			const hasFilters = Boolean(params.date?.trim() || params.sender?.trim() || readFilterQuery || params.media_only);
 			if (webLinked) {
 				const webRes = await this.#deps.readWhatsAppWebMessages({
 					profileDir: webProfileDir,
 					chat: chatLabel,
 					limit: params.limit,
+					date: params.date?.trim() || undefined,
+					sender: params.sender?.trim() || undefined,
+					query: readFilterQuery || undefined,
+					mediaOnly: params.media_only,
 					signal,
 				});
 				if (webRes.messages.length === 0) {
 					const reason = webRes.syncingOlderMessages
 						? `WhatsApp Web opened "${webRes.chatName}", but WhatsApp is still "Syncing older messages" from your phone. Keep WhatsApp open on your phone for a moment (or open whatsapp(action="connect_web") briefly) so older history finishes syncing, then try again.`
-						: `No readable text messages found in ${webRes.chatName} on WhatsApp Web.`;
+						: hasFilters
+							? `No messages matched your filters in ${webRes.chatName} on WhatsApp Web.`
+							: `No readable text messages found in ${webRes.chatName} on WhatsApp Web.`;
 					return toolResult<Record<string, unknown>>({
 						chatName: webRes.chatName,
 						count: 0,
 						source: "web",
+						filtered: hasFilters,
 						syncingOlderMessages: Boolean(webRes.syncingOlderMessages),
 					})
 						.text(reason)
@@ -528,6 +557,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					chatName: webRes.chatName,
 					count: webRes.messages.length,
 					source: "web",
+					filtered: hasFilters,
 					...(webRes.syncingOlderMessages ? { syncingOlderMessages: true } : {}),
 				})
 					.text(`${wrapUntrustedData(`whatsapp:messages:${webRes.chatName}`, formatted)}${syncNotice}`)
@@ -537,17 +567,32 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			const res = await this.#deps.readWhatsAppMessages({
 				authDir: this.#authDir,
 				chat: targetChat,
-				limit: params.limit,
+				limit: hasFilters ? Math.max((params.limit ?? 20) * 3, 60) : params.limit,
 				refresh: params.refresh,
 			});
-			if (res.messages.length === 0) {
-				return toolResult<Record<string, unknown>>({ jid: res.jid, chatName: res.chatName, count: 0 })
+			const filteredMessages = hasFilters
+				? filterWhatsAppMessages(res.messages, {
+						date: params.date,
+						sender: params.sender,
+						query: readFilterQuery,
+						mediaOnly: params.media_only,
+					}).slice(-(params.limit ?? 20))
+				: res.messages;
+			if (filteredMessages.length === 0) {
+				return toolResult<Record<string, unknown>>({
+					jid: res.jid,
+					chatName: res.chatName,
+					count: 0,
+					filtered: hasFilters,
+				})
 					.text(
-						`No messages captured yet for ${res.chatName} (${res.jid}). Link WhatsApp Web (action="connect_web") to read full previous history on demand, or keep the Live WhatsApp Listener running for new messages.`,
+						hasFilters
+							? `No cached messages matched your filters in ${res.chatName} (${res.jid}).`
+							: `No messages captured yet for ${res.chatName} (${res.jid}). Link WhatsApp Web (action="connect_web") to read full previous history on demand, or keep the Live WhatsApp Listener running for new messages.`,
 					)
 					.done();
 			}
-			const formatted = res.messages
+			const formatted = filteredMessages
 				.map(m => {
 					const ts = new Date(m.timestamp).toISOString().replace("T", " ").slice(0, 16);
 					const who = m.fromMe ? "You" : m.sender;
@@ -558,7 +603,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			return toolResult<Record<string, unknown>>({
 				jid: res.jid,
 				chatName: res.chatName,
-				count: res.messages.length,
+				count: filteredMessages.length,
+				filtered: hasFilters,
 			})
 				.text(wrapUntrustedData(`whatsapp:messages:${res.chatName}`, formatted))
 				.done();

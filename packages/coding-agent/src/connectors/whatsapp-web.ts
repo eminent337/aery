@@ -23,7 +23,220 @@ import {
 
 export const WHATSAPP_WEB_URL = "https://web.whatsapp.com/";
 
+const WHATSAPP_WARM_IDLE_MS = 5 * 60 * 1000;
 const whatsappProfileLocks = new Map<string, Promise<void>>();
+const warmWhatsAppSessions = new Map<
+	string,
+	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout> }
+>();
+
+let exitHookRegistered = false;
+function ensureWarmExitCleanup(): void {
+	if (exitHookRegistered) return;
+	exitHookRegistered = true;
+	process.once("exit", () => {
+		for (const session of warmWhatsAppSessions.values()) {
+			if (session.idleTimer) clearTimeout(session.idleTimer);
+			try {
+				session.browser.process()?.kill("SIGTERM");
+			} catch {}
+		}
+		warmWhatsAppSessions.clear();
+	});
+}
+
+/**
+ * Close and evict one (or all) warm headless WhatsApp Web sessions.
+ */
+export async function closeWarmWhatsAppWebSession(profileDir?: string): Promise<void> {
+	const targets = profileDir ? [profileDir] : Array.from(warmWhatsAppSessions.keys());
+	for (const dir of targets) {
+		const session = warmWhatsAppSessions.get(dir);
+		if (!session) continue;
+		warmWhatsAppSessions.delete(dir);
+		if (session.idleTimer) clearTimeout(session.idleTimer);
+		ProjectorBridge.getInstance().unregisterPage("whatsapp");
+		await session.browser.close().catch(() => {});
+	}
+}
+
+function scheduleWarmSessionIdleClose(profileDir: string): void {
+	const session = warmWhatsAppSessions.get(profileDir);
+	if (!session) return;
+	if (session.idleTimer) clearTimeout(session.idleTimer);
+	session.idleTimer = setTimeout(() => {
+		void closeWarmWhatsAppWebSession(profileDir);
+	}, WHATSAPP_WARM_IDLE_MS);
+	session.idleTimer.unref?.();
+}
+
+export interface ParsedCalendarDate {
+	isoDate: string;
+	year: number;
+	month: number;
+	day: number;
+}
+
+const WEEKDAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
+const MONTH_MAP: Record<string, number> = {
+	jan: 1,
+	january: 1,
+	feb: 2,
+	february: 2,
+	mar: 3,
+	march: 3,
+	apr: 4,
+	april: 4,
+	may: 5,
+	jun: 6,
+	june: 6,
+	jul: 7,
+	july: 7,
+	aug: 8,
+	august: 8,
+	sep: 9,
+	sept: 9,
+	september: 9,
+	oct: 10,
+	october: 10,
+	nov: 11,
+	november: 11,
+	dec: 12,
+	december: 12,
+};
+
+function makeCalendarDate(year: number, month: number, day: number): ParsedCalendarDate | null {
+	if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+	const isoDate = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+	return { isoDate, year, month, day };
+}
+
+function calendarDateFromJsDate(d: Date): ParsedCalendarDate {
+	return {
+		isoDate: `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
+		year: d.getFullYear(),
+		month: d.getMonth() + 1,
+		day: d.getDate(),
+	};
+}
+
+/**
+ * Parse a user/agent date filter such as "today", "yesterday", "Thursday",
+ * "2026-12-10", "12/10/2026", or "10 Dec" into a normalized calendar date.
+ */
+export function parseWhatsAppDateFilter(input: string, now = new Date()): ParsedCalendarDate | null {
+	const raw = input.trim().toLowerCase();
+	if (!raw) return null;
+
+	const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+	if (raw === "today") return calendarDateFromJsDate(base);
+	if (raw === "yesterday") {
+		base.setDate(base.getDate() - 1);
+		return calendarDateFromJsDate(base);
+	}
+
+	const weekdayIdx = WEEKDAY_NAMES.indexOf(raw as (typeof WEEKDAY_NAMES)[number]);
+	if (weekdayIdx >= 0) {
+		const diff = (base.getDay() - weekdayIdx + 7) % 7;
+		base.setDate(base.getDate() - diff);
+		return calendarDateFromJsDate(base);
+	}
+
+	// ISO: YYYY-MM-DD
+	const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw);
+	if (isoMatch) {
+		return makeCalendarDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+	}
+
+	// US/WhatsApp: M/D/YYYY or M/D/YY
+	const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/.exec(raw);
+	if (slashMatch) {
+		const y = Number(slashMatch[3]) < 100 ? 2000 + Number(slashMatch[3]) : Number(slashMatch[3]);
+		return makeCalendarDate(y, Number(slashMatch[1]), Number(slashMatch[2]));
+	}
+
+	// "10 Dec", "10th December 2026"
+	const dmyMatch = /^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)(?:,?\s+(\d{4}))?$/.exec(raw);
+	if (dmyMatch && MONTH_MAP[dmyMatch[2]!]) {
+		const y = dmyMatch[3] ? Number(dmyMatch[3]) : now.getFullYear();
+		return makeCalendarDate(y, MONTH_MAP[dmyMatch[2]!]!, Number(dmyMatch[1]));
+	}
+
+	// "Dec 10", "December 10th, 2026"
+	const mdyMatch = /^([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?$/.exec(raw);
+	if (mdyMatch && MONTH_MAP[mdyMatch[1]!]) {
+		const y = mdyMatch[3] ? Number(mdyMatch[3]) : now.getFullYear();
+		return makeCalendarDate(y, MONTH_MAP[mdyMatch[1]!]!, Number(mdyMatch[2]));
+	}
+
+	return null;
+}
+
+/**
+ * Extract a calendar date from a formatted WhatsApp message header such as
+ * `[7:03 PM, 12/10/2026] ...` or `[Thursday] ...`.
+ */
+export function extractCalendarDateFromMessageText(text: string, now = new Date()): ParsedCalendarDate | null {
+	const headerMatch = /^\[([^\]]+)\]/.exec(text.trim());
+	if (!headerMatch?.[1]) return null;
+	const header = headerMatch[1].trim();
+	const slashInHeader = /(\d{1,2}\/\d{1,2}\/\d{2,4})/.exec(header);
+	if (slashInHeader?.[1]) {
+		return parseWhatsAppDateFilter(slashInHeader[1], now);
+	}
+	const isoInHeader = /(\d{4}-\d{1,2}-\d{1,2})/.exec(header);
+	if (isoInHeader?.[1]) {
+		return parseWhatsAppDateFilter(isoInHeader[1], now);
+	}
+	return parseWhatsAppDateFilter(header, now);
+}
+
+export interface WhatsAppMessageFilterOptions {
+	date?: string;
+	sender?: string;
+	query?: string;
+	mediaOnly?: boolean;
+}
+
+/**
+ * Filter WhatsApp messages by calendar date, sender, text query, and/or media attachment presence.
+ */
+export function filterWhatsAppMessages(
+	messages: WhatsAppCachedMessage[],
+	filters: WhatsAppMessageFilterOptions,
+	now = new Date(),
+): WhatsAppCachedMessage[] {
+	const targetDate = filters.date?.trim() ? parseWhatsAppDateFilter(filters.date.trim(), now) : null;
+	const senderNeedle = filters.sender?.trim().toLowerCase() ?? "";
+	const queryNeedle = filters.query?.trim().toLowerCase() ?? "";
+	const mediaOnly = Boolean(filters.mediaOnly);
+
+	if (!targetDate && !senderNeedle && !queryNeedle && !mediaOnly) {
+		return messages;
+	}
+
+	return messages.filter(m => {
+		if (targetDate) {
+			const msgDate =
+				extractCalendarDateFromMessageText(m.text, now) ??
+				(Number.isFinite(m.timestamp) && m.timestamp > 0 ? calendarDateFromJsDate(new Date(m.timestamp)) : null);
+			if (!msgDate || msgDate.isoDate !== targetDate.isoDate) return false;
+		}
+		if (senderNeedle) {
+			const who = (m.fromMe ? "you" : m.sender).toLowerCase();
+			if (!who.includes(senderNeedle) && !m.sender.toLowerCase().includes(senderNeedle)) return false;
+		}
+		if (queryNeedle) {
+			if (!m.text.toLowerCase().includes(queryNeedle) && !m.sender.toLowerCase().includes(queryNeedle)) {
+				return false;
+			}
+		}
+		if (mediaOnly) {
+			if (!/\[(image|video|voice message|document|sticker)\b/i.test(m.text)) return false;
+		}
+		return true;
+	});
+}
 
 async function withWhatsAppWebLock<T>(profileDir: string, fn: () => Promise<T>): Promise<T> {
 	const prev = whatsappProfileLocks.get(profileDir) ?? Promise.resolve();
@@ -170,6 +383,7 @@ export async function runWhatsAppWebLogin(options: {
 	onOpened?: (url: string) => void;
 }): Promise<{ profileDir: string }> {
 	const timeoutMs = options.timeoutMs ?? 240_000;
+	await closeWarmWhatsAppWebSession(options.profileDir);
 	const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: false });
 	try {
 		const pages = await browser.pages();
@@ -667,6 +881,35 @@ export async function listWhatsAppWebChats(options: {
 }
 
 async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise<string> {
+	// Fast path: if the requested chat is already open in `#main header`, skip searching `#pane-side`!
+	const currentHeader = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const ignoreRe =
+				/^(click here for contact info|tap here for contact info|business account|online|typing\.{0,3}|recording audio\.{0,3}|last seen\b.*|ic-[a-z-]+)$/i;
+			const spans = Array.from(
+				doc.querySelectorAll('#main header span[dir="auto"], #main header span[title]') as Iterable<any>,
+			);
+			for (const el of spans) {
+				const raw = ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
+				if (raw && !ignoreRe.test(raw)) return raw;
+			}
+			return "";
+		})
+		.catch(() => "");
+	if (currentHeader) {
+		const targetLower = rawTarget.trim().toLowerCase();
+		const headerLower = currentHeader.toLowerCase();
+		const targetDigits = extractWhatsAppPhoneDigits(rawTarget);
+		const headerDigits = extractWhatsAppPhoneDigits(currentHeader);
+		if (
+			headerLower === targetLower ||
+			(targetDigits.length >= 9 && headerDigits.length >= 9 && matchesPhoneDigits(headerDigits, targetDigits))
+		) {
+			return currentHeader;
+		}
+	}
+
 	const primarySearch = toWhatsAppWebSearchQuery(rawTarget);
 	if (!(await typeIntoWhatsAppWebSearchBox(page, primarySearch))) {
 		throw new Error("Could not find WhatsApp Web search input.");
@@ -807,34 +1050,74 @@ async function withWhatsAppWebPage<T>(
 	signal?: AbortSignal,
 ): Promise<T> {
 	throwIfWhatsAppAborted(signal);
+	ensureWarmExitCleanup();
 	return withWhatsAppWebLock(profileDir, async () => {
 		throwIfWhatsAppAborted(signal);
-		const browser = await launchWhatsAppChromium({ profileDir, headless: true });
+		let session = warmWhatsAppSessions.get(profileDir);
+		let reused = false;
+		if (session) {
+			if (session.idleTimer) {
+				clearTimeout(session.idleTimer);
+				session.idleTimer = undefined;
+			}
+			const alive =
+				session.browser.connected &&
+				!session.page.isClosed() &&
+				(await isWhatsAppWebChatListReady(session.page).catch(() => false));
+			if (alive) {
+				reused = true;
+			} else {
+				await closeWarmWhatsAppWebSession(profileDir);
+				session = undefined;
+			}
+		}
+
+		if (!session) {
+			const browser = await launchWhatsAppChromium({ profileDir, headless: true });
+			const pages = await browser.pages();
+			const page = pages[0] ?? (await browser.newPage());
+			session = { browser, page };
+			warmWhatsAppSessions.set(profileDir, session);
+			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page, async () => {
+				await closeWarmWhatsAppWebSession(profileDir);
+			});
+		}
+
+		const activeSession = session;
+		let abortedMidCall = false;
 		let onAbort: (() => void) | undefined;
 		if (signal) {
 			onAbort = () => {
-				void browser.close().catch(() => {});
+				abortedMidCall = true;
+				void closeWarmWhatsAppWebSession(profileDir);
 			};
 			if (signal.aborted) {
-				await browser.close().catch(() => {});
+				abortedMidCall = true;
+				await closeWarmWhatsAppWebSession(profileDir);
 				throw new Error("WhatsApp Web operation aborted.");
 			}
 			signal.addEventListener("abort", onAbort, { once: true });
 		}
+
 		try {
-			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
+			if (!reused) {
+				throwIfWhatsAppAborted(signal);
+				await activeSession.page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+				throwIfWhatsAppAborted(signal);
+				await waitAndLoadWhatsAppWebReady(activeSession.page);
+			}
 			throwIfWhatsAppAborted(signal);
-			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-			throwIfWhatsAppAborted(signal);
-			await waitAndLoadWhatsAppWebReady(page);
-			throwIfWhatsAppAborted(signal);
-			return await fn(page);
+			return await fn(activeSession.page);
+		} catch (err) {
+			if (abortedMidCall || !activeSession.browser.connected || activeSession.page.isClosed()) {
+				await closeWarmWhatsAppWebSession(profileDir);
+			}
+			throw err;
 		} finally {
 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-			ProjectorBridge.getInstance().unregisterPage("whatsapp");
-			await browser.close().catch(() => {});
+			if (!abortedMidCall && warmWhatsAppSessions.get(profileDir) === activeSession) {
+				scheduleWarmSessionIdleClose(profileDir);
+			}
 		}
 	});
 }
@@ -1133,11 +1416,12 @@ async function readMainChatHistoryIncremental(
 	matchedName: string,
 	maxCount: number,
 	signal?: AbortSignal,
+	stopBeforeIsoDate?: string,
 ): Promise<WhatsAppCachedMessage[]> {
 	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
 	const seenKeys = new Set<string>();
 	let collected: WhatsAppCachedMessage[] = [];
-	const maxScrollSteps = maxCount <= 15 ? 2 : 10;
+	const maxScrollSteps = stopBeforeIsoDate ? 12 : maxCount <= 15 ? 2 : 10;
 
 	for (let step = 0; step <= maxScrollSteps; step++) {
 		throwIfWhatsAppAborted(signal);
@@ -1153,7 +1437,20 @@ async function readMainChatHistoryIncremental(
 			const converted = materializeScrapedMessages(unseen, matchedName, mediaDir);
 			collected = step === 0 ? converted : [...converted, ...collected];
 		}
-		if (collected.length >= maxCount || step === maxScrollSteps) break;
+		if (stopBeforeIsoDate && collected.length > 0) {
+			// Early-stop scrolling as soon as the oldest scraped message is strictly earlier than the target date.
+			let oldestIso: string | undefined;
+			for (const msg of collected) {
+				const parsed = extractCalendarDateFromMessageText(msg.text);
+				if (parsed && (!oldestIso || parsed.isoDate < oldestIso)) {
+					oldestIso = parsed.isoDate;
+				}
+			}
+			if (oldestIso && oldestIso < stopBeforeIsoDate) {
+				break;
+			}
+		}
+		if ((!stopBeforeIsoDate && collected.length >= maxCount) || step === maxScrollSteps) break;
 		let moved = await scrollMainChatUpOneStep(page);
 		if (!moved && collected.length <= 3 && step === 0) {
 			// Give WhatsApp Web's virtualized message list one upward wheel nudge + hydration beat
@@ -1190,7 +1487,142 @@ async function readMainChatHistoryIncremental(
 		await sleepAbortable(650, signal);
 	}
 
-	return collected.slice(-maxCount);
+	return stopBeforeIsoDate ? collected : collected.slice(-maxCount);
+}
+
+/**
+ * Use WhatsApp Web's native in-chat search drawer (`#main header` Search icon)
+ * to query messages inside the currently open chat without blind scrolling.
+ * Returns `null` if the search drawer could not be opened.
+ */
+async function searchInsideMainChatDrawer(
+	page: Page,
+	chatName: string,
+	query: string,
+	maxCount: number,
+	signal?: AbortSignal,
+): Promise<WhatsAppCachedMessage[] | null> {
+	throwIfWhatsAppAborted(signal);
+	const opened = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const header = doc.querySelector("#main header");
+			if (!header) return false;
+			const btn =
+				header.querySelector('button[aria-label*="Search" i]') ??
+				header.querySelector('[role="button"][aria-label*="Search" i]') ??
+				header.querySelector('[data-icon="search-alt"]')?.closest?.('button, [role="button"]') ??
+				header.querySelector('[data-icon="search"]')?.closest?.('button, [role="button"]');
+			if (!btn || typeof btn.click !== "function") return false;
+			btn.click();
+			return true;
+		})
+		.catch(() => false);
+	if (!opened) return null;
+
+	await sleepAbortable(500, signal);
+
+	// Locate the search textbox inside the right-hand drawer (to the right of `#pane-side`)
+	const inputCoords = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const candidates = Array.from(
+				doc.querySelectorAll('input[type="text"], div[contenteditable="true"][role="textbox"], [role="textbox"]'),
+			) as any[];
+			let best: { x: number; y: number } | null = null;
+			for (const el of candidates) {
+				if (el.closest?.("#side") || el.closest?.("#main footer")) continue;
+				const r = el.getBoundingClientRect?.();
+				if (!r || r.width < 80 || r.height < 16) continue;
+				// Right-side drawer sits on the right half of the viewport
+				if (r.left > 420 && r.top < 260) {
+					best = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+					break;
+				}
+			}
+			return best;
+		})
+		.catch(() => null);
+
+	if (!inputCoords) {
+		await page.keyboard.press("Escape").catch(() => {});
+		return null;
+	}
+
+	try {
+		await page.mouse.click(inputCoords.x, inputCoords.y);
+		await page.keyboard.down("Control");
+		await page.keyboard.press("a");
+		await page.keyboard.up("Control");
+		await page.keyboard.press("Backspace");
+		await page.keyboard.type(query, { delay: 20 });
+		await page.keyboard.press("Enter");
+
+		const deadline = Date.now() + 4_500;
+		let rows: Array<{ dateLabel: string; text: string }> = [];
+		while (Date.now() < deadline) {
+			throwIfWhatsAppAborted(signal);
+			await sleepAbortable(450, signal);
+			const snap = await page
+				.evaluate((limit: number) => {
+					const doc = document as any;
+					const items = Array.from(doc.querySelectorAll('[role="listitem"], [role="row"]')) as any[];
+					const found: Array<{ dateLabel: string; text: string }> = [];
+					const seen = new Set<string>();
+					for (const el of items) {
+						if (el.closest?.("#side") || el.closest?.("#main")) continue;
+						const r = el.getBoundingClientRect?.();
+						if (!r || r.left < 420 || r.width < 120 || r.height < 36) continue;
+						const raw = String(el.innerText ?? "").replace(/\s+/g, " ").trim();
+						if (!raw || /^search for messages/i.test(raw) || /^no messages found/i.test(raw)) continue;
+						if (seen.has(raw)) continue;
+						seen.add(raw);
+						const lines = String(el.innerText ?? "")
+							.split("\n")
+							.map((s: string) => s.trim())
+							.filter(Boolean);
+						const dateLabel = lines.length >= 2 ? lines[0]! : "";
+						const body = lines.length >= 2 ? lines.slice(1).join(" ") : raw;
+						found.push({ dateLabel, text: body });
+						if (found.length >= limit) break;
+					}
+					const bodyText = String(doc.body?.innerText ?? "");
+					const noResults = /no messages found/i.test(bodyText);
+					return { found, noResults };
+				}, maxCount)
+				.catch(() => ({ found: [] as Array<{ dateLabel: string; text: string }>, noResults: false }));
+			if (snap.found.length > 0) {
+				rows = snap.found;
+				break;
+			}
+			if (snap.noResults) break;
+		}
+
+		return rows.map((r, idx) => ({
+			id: `wa-search-${Date.now()}-${idx}`,
+			jid: chatName,
+			sender: chatName,
+			fromMe: false,
+			text: r.dateLabel ? `[${r.dateLabel}] ${r.text}` : r.text,
+			timestamp: Date.now(),
+		}));
+	} finally {
+		// Close the in-chat search drawer so the warm session stays clean for the next call
+		await page.keyboard.press("Escape").catch(() => {});
+		await page
+			.evaluate(() => {
+				const doc = document as any;
+				const closeBtns = Array.from(doc.querySelectorAll('button[aria-label="Close" i], [role="button"][aria-label="Close" i]')) as any[];
+				for (const b of closeBtns) {
+					const r = b.getBoundingClientRect?.();
+					if (r && r.left > 420 && r.top < 140 && typeof b.click === "function") {
+						b.click();
+						break;
+					}
+				}
+			})
+			.catch(() => {});
+	}
 }
 
 async function waitForMainChatMessagesSync(
@@ -1286,6 +1718,10 @@ export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
 	chat: string;
 	limit?: number;
+	date?: string;
+	sender?: string;
+	query?: string;
+	mediaOnly?: boolean;
 	signal?: AbortSignal;
 }): Promise<{ chatName: string; messages: WhatsAppCachedMessage[]; syncingOlderMessages?: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
@@ -1294,15 +1730,48 @@ export async function readWhatsAppWebMessages(options: {
 		);
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
+	const parsedDate = options.date?.trim() ? parseWhatsAppDateFilter(options.date.trim()) : null;
+	const hasFilters = Boolean(parsedDate || options.sender?.trim() || options.query?.trim() || options.mediaOnly);
+
 	return withWhatsAppWebPage(
 		options.profileDir,
 		async page => {
 			const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
 			await waitForMainChatMessagesSync(page, 25_000, options.signal);
-			const messages = await readMainChatHistoryIncremental(page, matchedName, maxCount, options.signal);
+
+			// Fast native in-chat search when filtering strictly by keyword query (no image OCR/media_only/date)
+			if (options.query?.trim() && !parsedDate && !options.mediaOnly && !options.sender?.trim()) {
+				const nativeHits = await searchInsideMainChatDrawer(
+					page,
+					matchedName,
+					options.query.trim(),
+					maxCount,
+					options.signal,
+				);
+				if (nativeHits && nativeHits.length > 0) {
+					return { chatName: matchedName, messages: nativeHits.slice(-maxCount) };
+				}
+			}
+
+			const scanDepth = hasFilters ? Math.max(maxCount * 3, 60) : maxCount;
+			const rawMessages = await readMainChatHistoryIncremental(
+				page,
+				matchedName,
+				scanDepth,
+				options.signal,
+				parsedDate?.isoDate,
+			);
+			const messages = hasFilters
+				? filterWhatsAppMessages(rawMessages, {
+						date: options.date,
+						sender: options.sender,
+						query: options.query,
+						mediaOnly: options.mediaOnly,
+					}).slice(-maxCount)
+				: rawMessages.slice(-maxCount);
 
 			const syncingOlderMessages =
-				messages.length <= 2 &&
+				rawMessages.length <= 2 &&
 				(await page
 					.evaluate(() =>
 						/syncing older messages|older messages from your phone/i.test(
@@ -1349,6 +1818,19 @@ export async function searchWhatsAppWebMessages(options: {
 		async page => {
 			if (options.chat?.trim()) {
 				const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+				// Try WhatsApp Web's native in-chat search drawer first to avoid blind scrolling
+				const nativeMatches = await searchInsideMainChatDrawer(page, chatName, needle, maxCount, options.signal);
+				if (nativeMatches && nativeMatches.length > 0) {
+					return {
+						scope: "chat",
+						chatName,
+						matches: nativeMatches.slice(-maxCount).map(m => ({
+							chatName,
+							sender: m.fromMe ? "You" : m.sender,
+							text: m.text,
+						})),
+					};
+				}
 				const scanLimit = Math.min(Math.max(maxCount * 4, 80), 150);
 				await waitForMainChatMessagesSync(page, 25_000, options.signal);
 				const all = await readMainChatHistoryIncremental(page, chatName, scanLimit, options.signal);

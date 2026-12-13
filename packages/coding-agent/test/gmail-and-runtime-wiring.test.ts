@@ -1046,4 +1046,36 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			wa.execute("w-ed-3", { action: "delete_message", to: "+233559999999", message_id: "msg1" }),
 		).rejects.toThrow(/blocked by TrustGate/);
 	});
+
+	test("WhatsApp date/sender/query/media filters parse dates accurately and filter messages", async () => {
+		const {
+			parseWhatsAppDateFilter,
+			extractCalendarDateFromMessageText,
+			filterWhatsAppMessages,
+		} = await import("../src/connectors/whatsapp-web");
+
+		const sundayDec13 = new Date(2026, 11, 13, 12, 0, 0);
+		expect(parseWhatsAppDateFilter("today", sundayDec13)?.isoDate).toBe("2026-12-13");
+		expect(parseWhatsAppDateFilter("yesterday", sundayDec13)?.isoDate).toBe("2026-12-12");
+		expect(parseWhatsAppDateFilter("Thursday", sundayDec13)?.isoDate).toBe("2026-12-10");
+		expect(parseWhatsAppDateFilter("12/10/2026", sundayDec13)?.isoDate).toBe("2026-12-10");
+		expect(parseWhatsAppDateFilter("10th December", sundayDec13)?.isoDate).toBe("2026-12-10");
+		expect(parseWhatsAppDateFilter("2026-12-10", sundayDec13)?.isoDate).toBe("2026-12-10");
+
+		expect(
+			extractCalendarDateFromMessageText("[7:04 PM, 12/10/2026] [Image saved to /tmp/a.jpg] Hello", sundayDec13)?.isoDate,
+		).toBe("2026-12-10");
+
+		const sample = [
+			{ id: "1", jid: "Daddy", sender: "Daddy", fromMe: false, text: "[7:03 PM, 12/10/2026] E. P Church Crossing over", timestamp: 0 },
+			{ id: "2", jid: "Daddy", sender: "Daddy", fromMe: false, text: "[7:04 PM, 12/10/2026] [Image saved to /tmp/a.jpg] Host", timestamp: 0 },
+			{ id: "3", jid: "Daddy", sender: "You", fromMe: true, text: "[7:06 PM, 12/10/2026] Okay Daddy", timestamp: 0 },
+			{ id: "4", jid: "Daddy", sender: "Daddy", fromMe: false, text: "[1:51 AM, 12/13/2026] Sunday prayers tonight", timestamp: 0 },
+		];
+
+		expect(filterWhatsAppMessages(sample, { date: "Thursday" }, sundayDec13).map(m => m.id)).toEqual(["1", "2", "3"]);
+		expect(filterWhatsAppMessages(sample, { date: "Thursday", mediaOnly: true }, sundayDec13).map(m => m.id)).toEqual(["2"]);
+		expect(filterWhatsAppMessages(sample, { date: "Thursday", sender: "You" }, sundayDec13).map(m => m.id)).toEqual(["3"]);
+		expect(filterWhatsAppMessages(sample, { query: "prayers" }, sundayDec13).map(m => m.id)).toEqual(["4"]);
+	});
 });
