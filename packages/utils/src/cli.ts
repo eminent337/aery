@@ -347,6 +347,12 @@ export interface CommandEntry {
 	name: string;
 	load: () => Promise<CommandCtor>;
 	aliases?: string[];
+	/** Optional static description used for top-level `--help` without importing the module. */
+	description?: string;
+	/** Optional static hidden flag used by top-level `--help` to skip loading hidden commands. */
+	hidden?: boolean;
+	/** Mark the default root command whose flags/examples render inline in top-level `--help`. */
+	defaultCommand?: boolean;
 }
 
 export interface RunOptions {
@@ -377,7 +383,7 @@ export async function run(opts: RunOptions): Promise<void> {
 
 	// Top-level help
 	if (commandId === "--help" || commandId === "-h" || commandId === "help" || commandId === "") {
-		const config = await loadAllCommands(opts);
+		const config = await loadHelpCommands(opts);
 		if (opts.help) {
 			await opts.help(config);
 		} else {
@@ -394,10 +400,8 @@ export async function run(opts: RunOptions): Promise<void> {
 
 	// Per-command help
 	if (commandArgv.includes("--help") || commandArgv.includes("-h")) {
-		const config = await loadAllCommands(opts);
-		// Resolve aliases for help too
 		const entry = findEntry(opts.commands, commandId);
-		const Cmd = entry ? config.commands.get(entry.name) : undefined;
+		const Cmd = entry ? await entry.load() : undefined;
 		if (Cmd) {
 			renderCommandHelp(bin, entry!.name, Cmd);
 		} else {
@@ -421,12 +425,25 @@ export async function run(opts: RunOptions): Promise<void> {
 	await instance.run();
 }
 
-/** Resolve all command loaders for help/alias display. */
-async function loadAllCommands(opts: RunOptions): Promise<CliConfig> {
+/** Resolve command descriptors for top-level help without eagerly importing every subcommand. */
+async function loadHelpCommands(opts: RunOptions): Promise<CliConfig> {
 	const commands = new Map<string, CommandCtor>();
-	const loaded = await Promise.all(opts.commands.map(async e => [e.name, await e.load()] as const));
-	for (const [name, Cmd] of loaded) {
-		commands.set(name, Cmd);
+	const toLoad: CommandEntry[] = [];
+	for (const entry of opts.commands) {
+		if (!entry.defaultCommand && entry.description !== undefined) {
+			commands.set(entry.name, {
+				description: entry.description,
+				hidden: Boolean(entry.hidden),
+			} as unknown as CommandCtor);
+		} else {
+			toLoad.push(entry);
+		}
+	}
+	if (toLoad.length > 0) {
+		const loaded = await Promise.all(toLoad.map(async e => [e.name, await e.load()] as const));
+		for (const [name, Cmd] of loaded) {
+			commands.set(name, Cmd);
+		}
 	}
 	return { bin: opts.bin, version: opts.version, commands };
 }

@@ -263,7 +263,7 @@ describe("AGY Workflow Parity Upgrades", () => {
 			expect(activeNames).toContain("exit_plan_mode");
 			expect(activeNames).toContain("invoke_subagent");
 			expect(activeNames).toContain("search_tool_bm25");
-			expect(activeNames).toContain("swarm");
+			expect(activeNames).not.toContain("swarm");
 			expect(activeNames).toContain("explicit_sdk_custom_tool");
 
 			expect(activeNames).not.toContain("run_command");
@@ -287,7 +287,7 @@ describe("AGY Workflow Parity Upgrades", () => {
 			// Demoted built-in and extension tools remain discoverable via search_tool_bm25
 			const bm25Tool = session.agent.state.tools.find(t => t.name === "search_tool_bm25");
 			expect(bm25Tool).toBeDefined();
-			const searchRes = await bm25Tool!.execute("bm25-1", { query: "dummy_extension_tool linkedin run_command" });
+			const searchRes = await bm25Tool!.execute("bm25-1", { query: "dummy_extension_tool swarm linkedin run_command" });
 			const searchText = (searchRes.content[0] as { text: string }).text;
 			expect(searchText).toContain("dummy_extension_tool");
 		} finally {

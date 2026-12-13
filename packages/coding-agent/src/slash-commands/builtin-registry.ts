@@ -2410,7 +2410,10 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "swarm",
 		description: "Inspect or toggle the live 3-pane native Swarm Board (Alt+S)",
-		handler: async () => {
+		handler: async (_command?: unknown, ctx?: { session?: { activateDiscoveredTools?: (names: string[]) => Promise<string[]> } }) => {
+			if (ctx?.session?.activateDiscoveredTools) {
+				await ctx.session.activateDiscoveredTools(["swarm", "post_message", "read_board", "swarm_wait"]);
+			}
 			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
 			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
 			if (!snap) {
@@ -2433,6 +2436,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			};
 		},
 		handle: async (_command, runtime) => {
+			if (runtime.session?.activateDiscoveredTools) {
+				await runtime.session.activateDiscoveredTools(["swarm", "post_message", "read_board", "swarm_wait"]);
+			}
 			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
 			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
 			const msg = snap
@@ -2442,6 +2448,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			return commandConsumed();
 		},
 		handleTui: async (_command, runtime) => {
+			if (runtime.ctx.session?.activateDiscoveredTools) {
+				await runtime.ctx.session.activateDiscoveredTools(["swarm", "post_message", "read_board", "swarm_wait"]);
+			}
 			const { NativeSwarmRuntime } = await import("../swarm/native-swarm-runtime");
 			const snap = NativeSwarmRuntime.getActive()?.getSnapshot();
 			const msg = snap

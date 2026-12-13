@@ -6852,7 +6852,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 	readonly description = desktopControlDescription;
 	readonly parameters = desktopControlSchema;
 	readonly strict = true;
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary =
 		"Desktop vision + live app-control (screenshots, window mgmt, and live_* click/type/key/drag/scroll on the focused window via ydotool/wtype/xdotool; opt-in app-control mode)";
 

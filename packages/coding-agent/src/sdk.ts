@@ -145,33 +145,29 @@ import {
 	selectDiscoverableToolNamesByServer,
 	summarizeDiscoverableTools,
 } from "./tool-discovery/tool-index";
+import { EditTool } from "./edit";
+import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp";
+import { BashTool } from "./tools/bash";
+import { EvalTool } from "./tools/eval";
+import { FindTool } from "./tools/find";
+import { isImageProviderPreference, setPreferredImageProvider } from "./tools/image-gen";
+import { ReadTool } from "./tools/read";
 import {
-	BashTool,
 	BUILTIN_TOOLS,
 	computeEssentialBuiltinNames,
+	createSessionTools,
 	createTools,
-	discoverStartupLspServers,
-	EditTool,
-	EvalTool,
-	FindTool,
-	getSearchTools,
 	HIDDEN_TOOLS,
-	isImageProviderPreference,
-	isSearchProviderPreference,
-	type LspStartupServerInfo,
-	loadSshTool,
-	ReadTool,
-	ResolveTool,
-	renderSearchToolBm25Description,
-	SearchTool,
-	setPreferredImageProvider,
-	setPreferredSearchProvider,
-	type Tool,
-	type ToolSession,
-	WebSearchTool,
-	WriteTool,
-	warmupLspServers,
-} from "./tools";
+} from "./tools/registry";
+import { ResolveTool } from "./tools/resolve";
+import { SearchTool } from "./tools/search";
+import { renderSearchToolBm25Description } from "./tools/search-tool-bm25";
+import { loadSshTool } from "./tools/ssh";
+import type { LazyBuiltinToolLoader, Tool, ToolSession } from "./tools/types";
+import { WriteTool } from "./tools/write";
+import { getSearchTools, WebSearchTool } from "./web/search";
+import { setPreferredSearchProvider } from "./web/search/provider";
+import { isSearchProviderPreference } from "./web/search/types";
 import { ToolContextStore } from "./tools/context";
 import { getImageGenTools } from "./tools/image-gen";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
@@ -411,7 +407,7 @@ export type { Skill } from "./extensibility/skills";
 export type { FileSlashCommand } from "./extensibility/slash-commands";
 export type { MCPManager, MCPServerConfig, MCPServerConnection, MCPToolsLoadResult } from "./mcp";
 export type { AgentSession } from "./session/agent-session";
-export type { Tool } from "./tools";
+export type { Tool } from "./tools/types";
 export { buildDirectoryTree, buildWorkspaceTree, type DirectoryTree, type WorkspaceTree } from "./workspace-tree";
 
 export {
@@ -1711,8 +1707,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		};
 
+		// Resolve effective discovery mode upfront so discoverable built-in tools stay lazy when mode === "all".
+		const toolsDiscoveryModeSetting = settings.get("tools.discoveryMode");
+		let effectiveDiscoveryMode: "off" | "mcp-only" | "all";
+		if (toolsDiscoveryModeSetting === "off") {
+			effectiveDiscoveryMode = "off";
+		} else if (toolsDiscoveryModeSetting === "mcp-only") {
+			effectiveDiscoveryMode = "mcp-only";
+		} else if (toolsDiscoveryModeSetting === "all") {
+			effectiveDiscoveryMode = "all";
+		} else {
+			// "auto" (default): protect context by keeping canonical essential tools
+			// eagerly loaded and active, while routing extended/specialized tools to BM25 discovery.
+			effectiveDiscoveryMode = "all";
+		}
+
 		// Create built-in tools (already wrapped with meta notice formatting)
-		const builtinTools = await logger.time("createAllTools", createTools, toolSession, options.toolNames);
+		const { tools: builtinTools, lazyLoaders: lazyToolLoaders } = await logger.time(
+			"createAllTools",
+			createSessionTools,
+			toolSession,
+			{
+				toolNames: options.toolNames,
+				eagerDiscoverable: effectiveDiscoveryMode !== "all",
+				persistedDiscoveredNames: existingSession.selectedMCPToolNames,
+			},
+		);
 
 		// Discover MCP tools from .mcp.json files
 		let mcpManager: MCPManager | undefined = options.mcpManager;
@@ -2005,12 +2025,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		for (const tool of wrappedExtensionTools) {
 			toolRegistry.set(tool.name, tool);
+			lazyToolLoaders.delete(tool.name);
 		}
 		// Wrap every tool with `ExtensionToolWrapper` so the per-tool approval gate runs on every
 		// call site, regardless of whether any user extensions are loaded. See the runner-construction
 		// comment above for the safety invariant this enforces.
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
+		}
+		const wrappedLazyToolLoaders = new Map<string, LazyBuiltinToolLoader>();
+		for (const [name, loader] of lazyToolLoaders) {
+			wrappedLazyToolLoaders.set(name, {
+				...loader,
+				load: async () => {
+					const loaded = await loader.load();
+					return loaded ? (new ExtensionToolWrapper(loaded, extensionRunner) as unknown as Tool) : null;
+				},
+			});
 		}
 		if (model?.provider === "cursor") {
 			toolRegistry.delete("edit");
@@ -2035,7 +2066,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		const reloadSshTool = async (): Promise<AgentTool | null> => {
 			if (!requestedToolNameSet.has("ssh")) return null;
-			const sshTool = (await loadSshTool({
+			const { loadSshTool: loadSsh } = await import("./tools/ssh");
+			const sshTool = (await loadSsh({
 				...toolSession,
 				cwd: sessionManager.getCwd(),
 			})) as unknown as AgentTool | null;
@@ -2064,7 +2096,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				? filterBySource(collectDiscoverableTools(tools.values()), "mcp")
 				: [];
 			const activeToolNames = new Set(toolNames);
-			const discoverableBuiltinTools: DiscoverableTool[] =
+			const loadedDiscoverableBuiltins: DiscoverableTool[] =
 				effectiveDiscoveryMode === "all"
 					? collectDiscoverableTools(
 							Array.from(tools.values()).filter(
@@ -2073,6 +2105,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							{ source: "builtin" },
 						)
 					: [];
+			const unloadedLazyBuiltins: DiscoverableTool[] =
+				effectiveDiscoveryMode === "all"
+					? Array.from(wrappedLazyToolLoaders.values())
+							.filter(loader => !activeToolNames.has(loader.name) && !tools.has(loader.name))
+							.map(loader => loader.descriptor)
+					: [];
+			const discoverableBuiltinTools: DiscoverableTool[] = [
+				...loadedDiscoverableBuiltins,
+				...unloadedLazyBuiltins,
+			];
 			const discoverableToolsForDesc: DiscoverableTool[] = [...discoverableBuiltinTools, ...discoverableMCPTools];
 			const discoverableToolSummary = summarizeDiscoverableTools(discoverableToolsForDesc);
 			const hasDiscoverableTools =
@@ -2132,7 +2174,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			};
 		};
 
-		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
+		const toolNamesFromRegistry = [...new Set([...toolRegistry.keys(), ...wrappedLazyToolLoaders.keys()])];
 		const explicitlyRequestedToolNames = options.toolNames
 			? [...new Set(options.toolNames.map(name => name.toLowerCase()))]
 			: undefined;
@@ -2150,26 +2192,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		// When IRC is enabled and an agent specifies an explicit tool list, ensure `irc` is retained
 		// so team mode swarm communication and inter-agent collaboration works seamlessly.
-		if (explicitlyRequestedToolNames && toolRegistry.has("irc") && !explicitlyRequestedToolNames.includes("irc")) {
+		if (
+			explicitlyRequestedToolNames &&
+			(toolRegistry.has("irc") || wrappedLazyToolLoaders.has("irc")) &&
+			!explicitlyRequestedToolNames.includes("irc")
+		) {
 			explicitlyRequestedToolNames.push("irc");
 		}
 		const requestedToolNames = explicitlyRequestedToolNames ?? toolNamesFromRegistry;
-		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
+		const normalizedRequested = requestedToolNames.filter(
+			name => toolRegistry.has(name) || wrappedLazyToolLoaders.has(name),
+		);
 		const requestedToolNameSet = new Set(normalizedRequested);
-		// Effective discovery mode: tools.discoveryMode takes precedence; mcp.discoveryMode is back-compat alias.
-		const toolsDiscoveryModeSetting = settings.get("tools.discoveryMode");
-		let effectiveDiscoveryMode: "off" | "mcp-only" | "all";
-		if (toolsDiscoveryModeSetting === "off") {
-			effectiveDiscoveryMode = "off";
-		} else if (toolsDiscoveryModeSetting === "mcp-only") {
-			effectiveDiscoveryMode = "mcp-only";
-		} else if (toolsDiscoveryModeSetting === "all") {
-			effectiveDiscoveryMode = "all";
-		} else {
-			// "auto" (default): protect context by keeping canonical essential tools
-			// eagerly loaded and active, while routing extended/specialized tools to BM25 discovery.
-			effectiveDiscoveryMode = "all";
-		}
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off"; // back-compat: true when any discovery active
 		const defaultInactiveToolNames = new Set(
 			registeredTools.filter(tool => tool.definition.defaultInactive).map(tool => tool.definition.name),
@@ -2514,6 +2548,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
 			toolRegistry,
+			lazyToolLoaders: wrappedLazyToolLoaders,
 			transformContext,
 			onPayload,
 			onResponse,

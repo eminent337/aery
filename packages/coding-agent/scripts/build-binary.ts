@@ -56,6 +56,8 @@ async function main(): Promise<void> {
 					"../stats/src/sync-worker.ts",
 					"./src/tools/browser/tab-worker-entry.ts",
 					"./src/eval/js/worker-entry.ts",
+					"./src/tools/file-indexer-worker.ts",
+					"./src/tools/conversation-search-worker.ts",
 					// Legacy aery-* extension compat entrypoints served by
 					// `upstream-compat.ts`. These are reached via computed bunfs paths
 					// (which `--compile`'s static analyzer cannot trace), so each must be

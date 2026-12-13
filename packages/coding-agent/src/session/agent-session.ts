@@ -236,6 +236,12 @@ import {
 	isMCPToolName,
 	selectDiscoverableToolNamesByServer,
 } from "../tool-discovery/tool-index";
+
+export interface LazySessionToolLoader {
+	name: string;
+	descriptor: DiscoverableTool;
+	load: () => Promise<AgentTool | null>;
+}
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { GitCheckpointService } from "@aryee337/aery-core/checkpoint";
 import { SessionCheckpointCoordinator } from "../checkpoint";
@@ -401,6 +407,8 @@ export interface AgentSessionConfig {
 	modelRegistry: ModelRegistry;
 	/** Tool registry for LSP and settings */
 	toolRegistry?: Map<string, AgentTool>;
+	/** Deferred lazy loaders for discoverable built-in tools */
+	lazyToolLoaders?: Map<string, LazySessionToolLoader>;
 	/** Current session pre-LLM message transform pipeline */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	/** Provider payload hook used by the active session request path */
@@ -1051,6 +1059,8 @@ export class AgentSession {
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
+	#lazyToolLoaders: Map<string, LazySessionToolLoader>;
+	#lazyToolLoadsInFlight = new Map<string, Promise<AgentTool | null>>();
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
@@ -1258,6 +1268,7 @@ export class AgentSession {
 		this.#advisorReadOnlyTools = config.advisorReadOnlyTools;
 		this.#validateRetryFallbackChains();
 		this.#toolRegistry = config.toolRegistry ?? new Map();
+		this.#lazyToolLoaders = config.lazyToolLoaders ?? new Map();
 		this.#requestedToolNames = config.requestedToolNames;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#onPayload = config.onPayload;
@@ -3817,7 +3828,7 @@ export class AgentSession {
 	 * Get all configured tool names (built-in via --tools or default, plus custom tools).
 	 */
 	getAllToolNames(): string[] {
-		return Array.from(this.#toolRegistry.keys());
+		return [...new Set([...this.#toolRegistry.keys(), ...this.#lazyToolLoaders.keys()])];
 	}
 
 	#getEditModeSession() {
@@ -3906,13 +3917,47 @@ export class AgentSession {
 	#collectDiscoverableBuiltinTools(): DiscoverableTool[] {
 		const activeNames = new Set(this.getActiveToolNames());
 		const result: DiscoverableTool[] = [];
+		const seen = new Set<string>();
 		for (const tool of this.#toolRegistry.values()) {
 			if (tool.loadMode !== "discoverable") continue;
+			if (isMCPToolName(tool.name)) continue;
 			if (activeNames.has(tool.name)) continue;
 			const collected = collectDiscoverableTools([tool], { source: "builtin" });
-			result.push(...collected);
+			for (const entry of collected) {
+				seen.add(entry.name);
+				result.push(entry);
+			}
+		}
+		for (const loader of this.#lazyToolLoaders.values()) {
+			if (activeNames.has(loader.name) || this.#toolRegistry.has(loader.name) || seen.has(loader.name)) continue;
+			seen.add(loader.name);
+			result.push(loader.descriptor);
 		}
 		return result;
+	}
+
+	async #materializeLazyTool(name: string): Promise<AgentTool | null> {
+		const existing = this.#toolRegistry.get(name);
+		if (existing) return existing;
+		const loader = this.#lazyToolLoaders.get(name);
+		if (!loader) return null;
+		const inflight = this.#lazyToolLoadsInFlight.get(name);
+		if (inflight) return inflight;
+		const promise = (async () => {
+			try {
+				const loaded = await loader.load();
+				if (loaded) {
+					this.#toolRegistry.set(loaded.name, loaded);
+					this.#lazyToolLoaders.delete(name);
+					this.#lazyToolLoaders.delete(loaded.name);
+				}
+				return loaded;
+			} finally {
+				this.#lazyToolLoadsInFlight.delete(name);
+			}
+		})();
+		this.#lazyToolLoadsInFlight.set(name, promise);
+		return promise;
 	}
 
 	getDiscoverableToolSearchIndex(): DiscoverableToolSearchIndex {
@@ -3950,9 +3995,15 @@ export class AgentSession {
 			activated.push(...activatedMcp);
 		}
 
-		// Activate non-MCP tools (built-ins that are in the registry but not currently active)
+		// Activate non-MCP tools (built-ins that are in the registry or lazy loaders, not currently active)
 		if (nonMcpNames.length > 0) {
 			const currentActiveNames = new Set(this.getActiveToolNames());
+			const missingLazy = nonMcpNames.filter(
+				name => !this.#toolRegistry.has(name) && this.#lazyToolLoaders.has(name),
+			);
+			if (missingLazy.length > 0) {
+				await Promise.all(missingLazy.map(name => this.#materializeLazyTool(name)));
+			}
 			const newlyAdded: string[] = [];
 			for (const name of nonMcpNames) {
 				if (this.#toolRegistry.has(name) && !currentActiveNames.has(name)) {
@@ -4091,6 +4142,10 @@ export class AgentSession {
 		options?: { persistMCPSelection?: boolean; previousSelectedMCPToolNames?: string[] },
 	): Promise<void> {
 		toolNames = [...new Set(toolNames.map(name => name.toLowerCase()))];
+		const missingLazy = toolNames.filter(name => !this.#toolRegistry.has(name) && this.#lazyToolLoaders.has(name));
+		if (missingLazy.length > 0) {
+			await Promise.all(missingLazy.map(name => this.#materializeLazyTool(name)));
+		}
 		const previousSelectedMCPToolNames = options?.previousSelectedMCPToolNames ?? this.getSelectedMCPToolNames();
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];

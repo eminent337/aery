@@ -79,7 +79,7 @@ export class SwarmTool implements AgentTool<typeof swarmSchema> {
 	readonly name = "swarm";
 	readonly approval = "exec" as const;
 	readonly label = "Native Swarm";
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Spawn, monitor, hot-swap models on, and coordinate a Native Swarm team";
 	readonly description =
 		"Manage a multi-agent Native Swarm on a shared blackboard: add workers (`workspace: 'inherit'|'share'|'branch'`, `n`/`tasks` fan-out, `fork`), check status, list/hot-swap models across 40+ providers (`models`/`model`), subscribe channels, or `kill` finished workers.";
@@ -208,7 +208,7 @@ const postMessageSchema = z.object({
 export class PostMessageTool implements AgentTool<typeof postMessageSchema> {
 	readonly name = "post_message";
 	readonly label = "Post Swarm Message";
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Post a message with @mentions or @#channel tags to the shared swarm board";
 	readonly description =
 		"Append a message to the shared swarm board (`board.jsonl`) and immediately wake any @mentioned worker, @#channel subscribers, or @all.";
@@ -244,7 +244,7 @@ const readBoardSchema = z.object({
 export class ReadBoardTool implements AgentTool<typeof readBoardSchema> {
 	readonly name = "read_board";
 	readonly label = "Read Swarm Board";
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Read messages and roster status from the shared swarm blackboard";
 	readonly description =
 		"Read messages from the shared swarm blackboard (`since` sequence number, optional `channel`, `mentions_only`, `status: true`).";
@@ -287,7 +287,7 @@ const swarmWaitSchema = z.object({
 export class SwarmWaitTool implements AgentTool<typeof swarmWaitSchema> {
 	readonly name = "swarm_wait";
 	readonly label = "Wait for Swarm Wakeup";
-	readonly loadMode = "essential" as const;
+	readonly loadMode = "discoverable" as const;
 	readonly summary = "Sleep at zero token cost until a swarm @mention or broadcast wakes you";
 	readonly description =
 		"Park safely at zero token cost until a new message targeting you (@name, @all, or @#channel) arrives on the swarm board.";

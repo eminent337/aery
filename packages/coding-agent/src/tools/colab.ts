@@ -179,7 +179,7 @@ export interface ColabToolDeps {
 export class ColabTool implements AgentTool<typeof colabSchema> {
 	readonly name = "colab";
 	readonly label = "Google Colab";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary =
 		"Cloud GPU/TPU workstation & 5TB Google Drive workspace on Colab (cells, shell, sync, background jobs, Browsercast)";
 	readonly description =

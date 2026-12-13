@@ -159,7 +159,7 @@ function buildApprovalKeys(...values: Array<string | undefined>): Set<string> {
 export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 	readonly name = "whatsapp";
 	readonly label = "WhatsApp";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary =
 		"Full WhatsApp tool: list/unread chats, search/read messages, send text/files/polls/reactions by contact, group, unsaved phone, or @username";
 	readonly description =

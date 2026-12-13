@@ -84,7 +84,7 @@ export interface GmailToolDetails {
 export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails> {
 	readonly name = "gmail";
 	readonly label = "Gmail";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Full Gmail control: search, read, draft, list/edit/delete drafts, send, schedule_send, list/edit/cancel scheduled, reply, forward, attachments, archive, star, trash, and multi-account switching";
 	readonly description =
 		"Full Gmail control (status, accounts, switch_account, connect_browser, search, read, draft, list_drafts, edit_draft, delete_draft, send, schedule_send, list_scheduled, cancel_scheduled, edit_scheduled, reply, forward, archive, mark_read, mark_unread, star, unstar, trash, label, labels) with local file attachments. " +

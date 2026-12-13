@@ -24,14 +24,14 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 			"find",
 			"ast_grep",
 			"ast_edit",
+			"todo_write",
 			"task",
 			"invoke_subagent",
-			"run_workflow",
 			"ask_question",
 			"enter_plan_mode",
 			"exit_plan_mode",
 			"search_web",
-			"desktop_control",
+			"search_tool_bm25",
 		];
 
 		for (const tool of coreTools) {
@@ -39,7 +39,7 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		}
 	});
 
-	it("marks core development and execution tools with loadMode essential and aliases as discoverable", async () => {
+	it("marks core development and execution tools with loadMode essential and specialist/alias tools as discoverable", async () => {
 		const mockSession: any = {
 			cwd: process.cwd(),
 			settings: Settings.isolated({}),
@@ -53,11 +53,11 @@ describe("Tool Exposure & Model Awareness Parity", () => {
 		expect(new AstEditTool(mockSession).loadMode).toBe("essential");
 		expect(new BashTool(mockSession).loadMode).toBe("essential");
 		expect(new InvokeSubagentTool(mockSession).loadMode).toBe("essential");
-		expect(new DesktopControlTool(mockSession).loadMode).toBe("essential");
 		const taskTool = await TaskTool.create(mockSession);
 		expect(taskTool.loadMode).toBe("essential");
 
-		// Redundant alias tools should be discoverable to avoid context bloat
+		// Specialist and alias tools stay discoverable to keep startup lean
+		expect(new DesktopControlTool(mockSession).loadMode).toBe("discoverable");
 		expect(new RunCommandTool(mockSession).loadMode).toBe("discoverable");
 	});
 

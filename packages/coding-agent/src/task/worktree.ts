@@ -699,6 +699,12 @@ export async function pruneStaleWorktrees(
 			activeSet.add(path.resolve(p));
 		}
 	}
+	if (maxAgeMs > 0) {
+		const prewarmed = prewarmedWorktrees.get(resolvedRepoRoot);
+		if (prewarmed) {
+			activeSet.add(path.resolve(prewarmed.path));
+		}
+	}
 
 	const candidates = new Set<string>();
 	try {
@@ -772,4 +778,172 @@ export async function pruneStaleWorktrees(
 		freedBytes,
 		dryRun,
 	};
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Background Worktree Pre-Warming Pool
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface PrewarmedWorktreeEntry {
+	repoRoot: string;
+	path: string;
+	headSha: string;
+	createdAt: number;
+}
+
+const prewarmedWorktrees = new Map<string, PrewarmedWorktreeEntry>();
+const prewarmInFlight = new Map<string, Promise<PrewarmedWorktreeEntry | null>>();
+
+async function pathExists(p: string): Promise<boolean> {
+	try {
+		await fs.access(p);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function detachCheckoutRef(worktreeDir: string, ref: string): Promise<boolean> {
+	try {
+		const proc = Bun.spawn(["git", ...NON_LOCKING_GIT_ARGS, "checkout", "--detach", ref], {
+			cwd: worktreeDir,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const code = await proc.exited;
+		return code === 0;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Pre-warm a detached git worktree in the background for a repository so subsequent
+ * `enter_worktree` calls claim an already-checked-out worktree instantaneously.
+ */
+export async function prewarmWorktree(
+	repoRoot: string,
+	options: { worktreesRoot?: string } = {},
+): Promise<PrewarmedWorktreeEntry | null> {
+	const resolvedRepoRoot = path.resolve(repoRoot);
+	const existing = prewarmedWorktrees.get(resolvedRepoRoot);
+	if (existing && (await pathExists(existing.path))) {
+		return existing;
+	}
+	prewarmedWorktrees.delete(resolvedRepoRoot);
+
+	const inflight = prewarmInFlight.get(resolvedRepoRoot);
+	if (inflight) return inflight;
+
+	const job = (async (): Promise<PrewarmedWorktreeEntry | null> => {
+		try {
+			const headSha = (await git.head.sha(resolvedRepoRoot)) ?? "";
+			if (!headSha) return null;
+			const root = options.worktreesRoot ?? getWorktreesDir();
+			const prewarmDir = path.join(root, `.prewarm-${hashPath(resolvedRepoRoot)}-${Snowflake.next()}`);
+			await fs.mkdir(root, { recursive: true });
+			await git.worktree.add(resolvedRepoRoot, prewarmDir, headSha, { detach: true });
+			const entry: PrewarmedWorktreeEntry = {
+				repoRoot: resolvedRepoRoot,
+				path: path.resolve(prewarmDir),
+				headSha,
+				createdAt: Date.now(),
+			};
+			prewarmedWorktrees.set(resolvedRepoRoot, entry);
+			return entry;
+		} catch (err) {
+			logger.debug("prewarmWorktree failed", { repoRoot: resolvedRepoRoot, error: errorMessage(err) });
+			return null;
+		} finally {
+			prewarmInFlight.delete(resolvedRepoRoot);
+		}
+	})();
+
+	prewarmInFlight.set(resolvedRepoRoot, job);
+	return job;
+}
+
+/**
+ * Inspect whether a repository currently has a ready or in-flight pre-warmed worktree.
+ */
+export function getPrewarmedWorktreeStatus(repoRoot: string): {
+	ready: boolean;
+	path?: string;
+	headSha?: string;
+	inFlight: boolean;
+} {
+	const resolvedRepoRoot = path.resolve(repoRoot);
+	const entry = prewarmedWorktrees.get(resolvedRepoRoot);
+	return {
+		ready: Boolean(entry),
+		...(entry ? { path: entry.path, headSha: entry.headSha } : {}),
+		inFlight: prewarmInFlight.has(resolvedRepoRoot),
+	};
+}
+
+/**
+ * Claim a pre-warmed detached worktree for `repoRoot` if available on disk.
+ * Adjusts HEAD via non-locking detached checkout when `targetRef` differs from the pre-warmed SHA,
+ * and optionally triggers non-blocking background replenishment for the next caller.
+ */
+export async function claimPrewarmedWorktree(
+	repoRoot: string,
+	options: { targetRef?: string; autoReplenish?: boolean; worktreesRoot?: string } = {},
+): Promise<{ path: string; prewarmed: true; headSha: string } | null> {
+	const resolvedRepoRoot = path.resolve(repoRoot);
+	const entry = prewarmedWorktrees.get(resolvedRepoRoot);
+	if (!entry) return null;
+	prewarmedWorktrees.delete(resolvedRepoRoot);
+
+	if (!(await pathExists(entry.path))) {
+		return null;
+	}
+
+	const ref = options.targetRef?.trim() || "HEAD";
+	const currentTargetSha =
+		ref === "HEAD" ? ((await git.head.sha(resolvedRepoRoot)) ?? entry.headSha) : ref;
+	if (currentTargetSha && currentTargetSha !== entry.headSha) {
+		const ok = await detachCheckoutRef(entry.path, currentTargetSha);
+		if (!ok) {
+			await git.worktree.tryRemove(resolvedRepoRoot, entry.path, { force: true });
+			return null;
+		}
+	}
+
+	if (options.autoReplenish) {
+		setImmediate(() => {
+			void prewarmWorktree(resolvedRepoRoot, { worktreesRoot: options.worktreesRoot });
+		});
+	}
+
+	return {
+		path: entry.path,
+		prewarmed: true,
+		headSha: currentTargetSha || entry.headSha,
+	};
+}
+
+/**
+ * Clean up any unused pre-warmed worktrees (optionally scoped to one repository).
+ */
+export async function cleanupPrewarmedWorktrees(repoRoot?: string): Promise<number> {
+	let cleaned = 0;
+	const targets = repoRoot
+		? (() => {
+				const resolved = path.resolve(repoRoot);
+				const e = prewarmedWorktrees.get(resolved);
+				return e ? [e] : [];
+			})()
+		: Array.from(prewarmedWorktrees.values());
+
+	for (const entry of targets) {
+		prewarmedWorktrees.delete(entry.repoRoot);
+		const removed = await git.worktree.tryRemove(entry.repoRoot, entry.path, { force: true });
+		if (!removed) {
+			await fs.rm(entry.path, { recursive: true, force: true }).catch(() => undefined);
+			await git.worktree.prune(entry.repoRoot).catch(() => undefined);
+		}
+		cleaned++;
+	}
+	return cleaned;
 }

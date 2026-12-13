@@ -4,7 +4,30 @@
 import type * as fs1 from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import * as Aery from "@aryee337/aery";
+import type * as Aery from "@aryee337/aery";
+
+let cachedAeryNamespace: typeof Aery | null = null;
+function getAeryNamespace(): typeof Aery {
+	if (!cachedAeryNamespace) {
+		cachedAeryNamespace = require("@aryee337/aery") as typeof Aery;
+	}
+	return cachedAeryNamespace;
+}
+
+const lazyAeryNamespace = new Proxy({} as typeof Aery, {
+	get(_target, prop) {
+		return Reflect.get(getAeryNamespace() as object, prop);
+	},
+	has(_target, prop) {
+		return Reflect.has(getAeryNamespace() as object, prop);
+	},
+	ownKeys() {
+		return Reflect.ownKeys(getAeryNamespace() as object);
+	},
+	getOwnPropertyDescriptor(_target, prop) {
+		return Reflect.getOwnPropertyDescriptor(getAeryNamespace() as object, prop);
+	},
+});
 import type { ImageContent, Model, TextContent, TSchema } from "@aryee337/aery-ai";
 import type { ThinkingLevel } from "@aryee337/aery-core";
 import type { KeyId } from "@aryee337/aery-tui";
@@ -297,7 +320,7 @@ async function loadExtension(
 		}
 
 		const extension = createExtension(extensionPath, resolvedPath);
-		const api = new ConcreteExtensionAPI(Aery, extension, runtime, cwd, eventBus);
+		const api = new ConcreteExtensionAPI(lazyAeryNamespace, extension, runtime, cwd, eventBus);
 		await factory(api);
 
 		return { extension, error: null };
@@ -318,7 +341,7 @@ export async function loadExtensionFromFactory(
 	name = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(Aery, extension, runtime, cwd, eventBus);
+	const api = new ConcreteExtensionAPI(lazyAeryNamespace, extension, runtime, cwd, eventBus);
 	await factory(api);
 	return extension;
 }

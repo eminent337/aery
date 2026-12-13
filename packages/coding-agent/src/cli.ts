@@ -40,9 +40,8 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
  * CLI entry point — registers all commands explicitly and delegates to the
  * lightweight CLI runner from aery-utils.
  */
-import { type CliConfig, run } from "@aryee337/aery-utils/cli";
+import type { CliConfig } from "@aryee337/aery-utils/cli";
 import { APP_NAME, MIN_BUN_VERSION, VERSION } from "@aryee337/aery-utils/dirs";
-import { commands, isSubcommand } from "./cli-commands";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -54,8 +53,10 @@ if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 process.title = APP_NAME;
 
 async function showHelp(config: CliConfig): Promise<void> {
-	const { renderRootHelp } = await import("@aryee337/aery-utils/cli");
-	const { getExtraHelpText } = await import("./cli/args");
+	const [{ renderRootHelp }, { getExtraHelpText }] = await Promise.all([
+		import("@aryee337/aery-utils/cli"),
+		import("./cli/help-text"),
+	]);
 	renderRootHelp(config);
 	const extra = getExtraHelpText();
 	if (extra.trim().length > 0) {
@@ -131,6 +132,11 @@ export async function runCli(argv: string[]): Promise<void> {
 		console.log(`${APP_NAME}/${VERSION}`);
 		process.exit(0);
 	}
+
+	const [{ run }, { commands, isSubcommand }] = await Promise.all([
+		import("@aryee337/aery-utils/cli"),
+		import("./cli-commands"),
+	]);
 
 	// Defer ferment crash recovery out of the synchronous startup hot path so a
 	// large ferments table can't block arg parsing / subcommand dispatch. Runs

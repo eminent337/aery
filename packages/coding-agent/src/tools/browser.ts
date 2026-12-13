@@ -190,7 +190,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		return lines;
 	};
 	readonly label = "Browser";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Control a headless browser to navigate and interact with web pages";
 	readonly parameters = browserSchema;
 	readonly strict = true;

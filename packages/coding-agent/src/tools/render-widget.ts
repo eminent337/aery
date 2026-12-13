@@ -132,7 +132,7 @@ export function wrapWidgetHtml(title: string, rawHtml: string): string {
 export class RenderWidgetTool implements AgentTool<typeof renderWidgetSchema> {
 	readonly name = "render_widget";
 	readonly label = "Render Interactive Widget";
-	readonly loadMode = "essential";
+	readonly loadMode = "discoverable";
 	readonly summary = "Generate and serve an interactive HTML/JS/CSS widget or sandboxed MCP App view";
 	readonly description =
 		"Create a self-contained interactive HTML/CSS/JS widget saved under ~/.aery/agent/widgets/ (/widgets/<id>.html) or a sandboxed MCP App view saved under ~/.aery/agent/mcp-apps/ (/mcp-apps/<id>) with per-server storage partition isolation and strict CSP.";

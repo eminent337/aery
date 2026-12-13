@@ -3,7 +3,12 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@aryee337/aery-core";
 import { getWorktreesDir } from "@aryee337/aery-utils";
 import * as z from "zod/v4";
-import { pruneStaleWorktrees, type PruneStaleWorktreesResult } from "../task/worktree";
+import {
+	claimPrewarmedWorktree,
+	prewarmWorktree,
+	pruneStaleWorktrees,
+	type PruneStaleWorktreesResult,
+} from "../task/worktree";
 import * as git from "../utils/git";
 import type { ToolSession } from ".";
 import { ToolError } from "./tool-errors";
@@ -17,6 +22,7 @@ export interface EnterWorktreeDetails {
 	isolatedPath: string;
 	parentRepo: string;
 	worktreeName: string;
+	prewarmed?: boolean;
 }
 
 export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, EnterWorktreeDetails> {
@@ -69,17 +75,29 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 			: `aery-wt-${Date.now()}-${suffix}`;
 		const worktreeName = rawName || `aery-wt-${suffix}`;
 
-		const targetPath = path.join(wtDir, `${path.basename(repo.repoRoot)}-${worktreeName}`);
-		await fs.mkdir(path.dirname(targetPath), { recursive: true });
-
 		const ref = params.branch || "HEAD";
-
-		try {
-			await git.worktree.add(repo.repoRoot, targetPath, ref, { detach: true });
-		} catch (err) {
-			throw new ToolError(
-				`Failed to create git worktree at ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
-			);
+		let targetPath: string;
+		let claimedPrewarmed = false;
+		const prewarmedClaim = await claimPrewarmedWorktree(repo.repoRoot, {
+			targetRef: ref,
+			autoReplenish: true,
+		});
+		if (prewarmedClaim) {
+			targetPath = prewarmedClaim.path;
+			claimedPrewarmed = true;
+		} else {
+			targetPath = path.join(wtDir, `${path.basename(repo.repoRoot)}-${worktreeName}`);
+			await fs.mkdir(path.dirname(targetPath), { recursive: true });
+			try {
+				await git.worktree.add(repo.repoRoot, targetPath, ref, { detach: true });
+			} catch (err) {
+				throw new ToolError(
+					`Failed to create git worktree at ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+				);
+			}
+			setImmediate(() => {
+				void prewarmWorktree(repo.repoRoot);
+			});
 		}
 
 		// Switch current process cwd and update session if writable
@@ -91,7 +109,8 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 			}
 		} catch {}
 
-		const message = `Successfully entered isolated git worktree.\nIsolated working directory: ${targetPath}\nParent repository: ${repo.repoRoot}\nAll edits and commands will execute in isolation from the main workspace.`;
+		const prewarmNote = claimedPrewarmed ? " (claimed pre-warmed worktree)" : "";
+		const message = `Successfully entered isolated git worktree${prewarmNote}.\nIsolated working directory: ${targetPath}\nParent repository: ${repo.repoRoot}\nAll edits and commands will execute in isolation from the main workspace.`;
 
 		return {
 			content: [{ type: "text", text: message }],
@@ -99,6 +118,7 @@ export class EnterWorktreeTool implements AgentTool<typeof enterWorktreeSchema, 
 				isolatedPath: targetPath,
 				parentRepo: repo.repoRoot,
 				worktreeName,
+				prewarmed: claimedPrewarmed,
 			},
 		};
 	}
@@ -122,6 +142,10 @@ const exitWorktreeSchema = z.object({
 		.min(0)
 		.optional()
 		.describe("Age threshold in hours for prune_stale (default 24; pass 0 to prune all non-active worktrees)"),
+	prewarm: z
+		.boolean()
+		.optional()
+		.describe("Trigger non-blocking background pre-warming of a replacement worktree after exit"),
 });
 
 export interface ExitWorktreeDetails {
@@ -165,6 +189,11 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 				pruned = await pruneStaleWorktrees(parentRepo, {
 					dryRun: Boolean(params.dry_run),
 					maxAgeMs: params.max_age_hours !== undefined ? params.max_age_hours * 3_600_000 : undefined,
+				});
+			}
+			if (params.prewarm) {
+				setImmediate(() => {
+					void prewarmWorktree(parentRepo);
 				});
 			}
 			const pruneText = pruned
@@ -216,6 +245,12 @@ export class ExitWorktreeTool implements AgentTool<typeof exitWorktreeSchema, Ex
 			pruned = await pruneStaleWorktrees(parentRepo, {
 				dryRun: Boolean(params.dry_run),
 				maxAgeMs: params.max_age_hours !== undefined ? params.max_age_hours * 3_600_000 : undefined,
+			});
+		}
+
+		if (params.prewarm || cleanedUp) {
+			setImmediate(() => {
+				void prewarmWorktree(parentRepo);
 			});
 		}
 

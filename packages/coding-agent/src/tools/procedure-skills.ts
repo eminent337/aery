@@ -28,6 +28,7 @@ export class ProcedureSkillsTool implements AgentTool<typeof ProcedureSkillsPara
 	readonly name = "procedure_skills";
 	readonly label = "Procedure Skills";
 	readonly loadMode = "discoverable" as const;
+	readonly summary = "Learn, list, and replay reusable procedural workflows and user routines";
 	readonly description =
 		"Save, search, and auto-repair reusable multi-step web/app workflows (automatically stripped of personal data).";
 	readonly parameters = ProcedureSkillsParamsSchema;

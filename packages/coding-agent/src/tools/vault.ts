@@ -145,6 +145,8 @@ async function promptMaskedSecretInTerminal(
 export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly name = "vault";
 	readonly label = "Zero-LLM Vault";
+	readonly loadMode = "discoverable" as const;
+	readonly summary = "Store, retrieve, and manage encrypted user vault secrets and credentials";
 	readonly description =
 		"Zero-LLM encrypted Vault for website logins, API keys, tokens, and secrets. " +
 		"Use `request_secret` to pop up a masked terminal prompt where the user pastes an API key/token without exposing it to the AI, then `run_with_secrets` to execute commands with those secrets injected as env vars and auto-redacted from output. " +

@@ -2,12 +2,10 @@
  * Root command for the coding agent CLI.
  */
 
-import { THINKING_EFFORTS } from "@aryee337/aery-ai";
-import { APP_NAME } from "@aryee337/aery-utils";
+import { APP_NAME } from "@aryee337/aery-utils/dirs";
 import { Args, Command, Flags } from "@aryee337/aery-utils/cli";
-import { parseArgs } from "../cli/args";
-import { runRootCommand } from "../main";
-import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
+
+const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 
 export default class Index extends Command {
 	static description = "AI coding assistant";
@@ -155,6 +153,11 @@ export default class Index extends Command {
 	static strict = false;
 
 	async run(): Promise<void> {
+		const [{ parseArgs }, { runRootCommand }, { prepareAcpTerminalAuthArgs }] = await Promise.all([
+			import("../cli/args"),
+			import("../main"),
+			import("../modes/acp/terminal-auth"),
+		]);
 		const { args } = prepareAcpTerminalAuthArgs(this.argv);
 		const parsed = parseArgs(args);
 		await runRootCommand(parsed, args);

@@ -157,6 +157,8 @@ const DEFAULT_BRANCH_REFS = ["refs/remotes/origin/HEAD", "refs/remotes/upstream/
 const SHORT_LIVED_GIT_CONFIG: readonly (readonly [key: string, value: string])[] = [
 	["core.fsmonitor", "false"],
 	["core.untrackedCache", "false"],
+	["gc.auto", "0"],
+	["core.commitGraph", "false"],
 ];
 const REMOTE_ALREADY_EXISTS = /remote .* already exists/i;
 

@@ -24,6 +24,7 @@ export class ProactivityWatchTool implements AgentTool<typeof ProactivityWatchPa
 	readonly name = "proactivity_watch";
 	readonly label = "Proactivity Watch";
 	readonly loadMode = "discoverable" as const;
+	readonly summary = "Configure and inspect proactive triggers, recurring watches, and observation rules";
 	readonly description =
 		"Register and check change-only watched sources. Suppresses noisy alerts when content is unchanged and reports only real changes.";
 	readonly parameters = ProactivityWatchParamsSchema;
