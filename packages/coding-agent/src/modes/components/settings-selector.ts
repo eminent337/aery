@@ -33,6 +33,10 @@ import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } 
 
 export { getSelectListTheme, getSettingsListTheme };
 
+import {
+	ALL_BUILTIN_SLASH_COMMANDS,
+	isBuiltinSlashCommandVisible,
+} from "../../slash-commands/builtin-registry";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { ConnectHub } from "./connect/connect-hub";
@@ -182,6 +186,7 @@ function getSettingsTabs(): Tab[] {
 			const icon = theme.symbol(meta.icon as Parameters<typeof theme.symbol>[0]);
 			return { id, label: `${icon} ${meta.label}` };
 		}),
+		{ id: "commands", label: `⌘ Commands` },
 		{ id: "hub", label: `🔐 Vault` },
 		{ id: "connect", label: `⚡ Connect` },
 		{ id: "plugins", label: `${theme.icon.package} Plugins` },
@@ -274,6 +279,8 @@ export interface SettingsCallbacks {
 	getStatusLinePreview?: () => string;
 	/** Called when plugins change */
 	onPluginsChanged?: () => void;
+	/** Called when slash command visibility changes */
+	onCommandsChanged?: () => void;
 	/** Called when async sub-views (Connect, Vault) need a TUI repaint */
 	onRequestRender?: () => void;
 	/** Called when settings panel is closed */
@@ -295,8 +302,8 @@ export class SettingsSelectorComponent extends Container {
 	#hubComponent: SecurityHubComponent | null = null;
 	#statusPreviewContainer: Container | null = null;
 	#statusPreviewText: Text | null = null;
-	#currentTabId: SettingTab | "plugins" | "connect" | "hub" = "appearance";
-	#preSearchTabId: SettingTab | "plugins" | "connect" | "hub" = "appearance";
+	#currentTabId: SettingTab | "commands" | "plugins" | "connect" | "hub" = "appearance";
+	#preSearchTabId: SettingTab | "commands" | "plugins" | "connect" | "hub" = "appearance";
 	#searchQuery = "";
 	/** First matching item id per tab id, for Tab-key jumps while searching. */
 	#searchFirstMatch = new Map<string, string>();
@@ -320,7 +327,7 @@ export class SettingsSelectorComponent extends Container {
 		this.#tabBar = new TabBar("", getSettingsTabs(), getTabBarTheme());
 		this.#tabBar.showHint = false;
 		this.#tabBar.onTabChange = () => {
-			const tabId = this.#tabBar.getActiveTab().id as SettingTab | "plugins" | "connect" | "hub";
+			const tabId = this.#tabBar.getActiveTab().id as SettingTab | "commands" | "plugins" | "connect" | "hub";
 			if (this.#searchList) {
 				// While searching, tabs act as jump targets into the result list.
 				const firstId = this.#searchFirstMatch.get(tabId);
@@ -382,10 +389,12 @@ export class SettingsSelectorComponent extends Container {
 		}
 	}
 
-	#switchToTab(tabId: SettingTab | "plugins" | "connect" | "hub"): void {
+	#switchToTab(tabId: SettingTab | "commands" | "plugins" | "connect" | "hub"): void {
 		this.#currentTabId = tabId;
 		this.#setContent(() => {
-			if (tabId === "plugins") {
+			if (tabId === "commands") {
+				this.#showCommandsTab();
+			} else if (tabId === "plugins") {
 				this.#showPluginsTab();
 			} else if (tabId === "connect") {
 				this.#showConnectTab();
@@ -395,6 +404,53 @@ export class SettingsSelectorComponent extends Container {
 				this.#showSettingsTab(tabId);
 			}
 		});
+	}
+
+	#showCommandsTab(): void {
+		const rawOverrides = settings.get("commands.visibility");
+		const overrides: Record<string, boolean> =
+			rawOverrides && typeof rawOverrides === "object" && !Array.isArray(rawOverrides)
+				? { ...(rawOverrides as Record<string, boolean>) }
+				: {};
+
+		const sorted = [...ALL_BUILTIN_SLASH_COMMANDS].sort((a, b) => {
+			const av = isBuiltinSlashCommandVisible(a.name, overrides) ? 0 : 1;
+			const bv = isBuiltinSlashCommandVisible(b.name, overrides) ? 0 : 1;
+			if (av !== bv) return av - bv;
+			return a.name.localeCompare(b.name);
+		});
+
+		const items: SettingItem[] = sorted.map(cmd => ({
+			id: cmd.name,
+			label: `/${cmd.name}`,
+			description: cmd.description,
+			currentValue: isBuiltinSlashCommandVisible(cmd.name, overrides) ? "visible" : "hidden",
+			values: ["visible", "hidden"],
+		}));
+
+		this.#currentList = new SettingsList(
+			items,
+			12,
+			getSettingsListTheme(),
+			(cmdName, newValue) => {
+				const visible = newValue === "visible";
+				const current = settings.get("commands.visibility");
+				const next: Record<string, boolean> =
+					current && typeof current === "object" && !Array.isArray(current)
+						? { ...(current as Record<string, boolean>) }
+						: {};
+				next[cmdName] = visible;
+				settings.set("commands.visibility", next);
+				this.callbacks.onCommandsChanged?.();
+			},
+			() => this.callbacks.onCancel(),
+			{
+				layout: "flat",
+				typeToSearch: true,
+				hint: "Enter/Space to toggle visible/hidden · Type to filter · Esc to close",
+			},
+		);
+		this.addChild(this.#currentList);
 	}
 
 	// ═══════════════════════════════════════════════════════════════════════
@@ -479,7 +535,7 @@ export class SettingsSelectorComponent extends Container {
 		if (!this.#searchList) return;
 		const selected = jumpToSelection ? this.#searchList.getSelectedItem() : undefined;
 		const selectedDef = selected ? getSettingDef(selected.id as SettingPath) : undefined;
-		const targetTab: SettingTab | "plugins" | "connect" | "hub" = selectedDef?.tab ?? this.#preSearchTabId;
+		const targetTab: SettingTab | "commands" | "plugins" | "connect" | "hub" = selectedDef?.tab ?? this.#preSearchTabId;
 
 		this.#searchQuery = "";
 		this.#searchFirstMatch.clear();

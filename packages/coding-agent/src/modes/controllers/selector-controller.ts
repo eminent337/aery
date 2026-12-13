@@ -158,6 +158,10 @@ export class SelectorController {
 						onPluginsChanged: () => {
 							this.ctx.ui.requestRender();
 						},
+						onCommandsChanged: () => {
+							void this.ctx.refreshSlashCommandState();
+							this.ctx.ui.requestRender();
+						},
 						onCancel: () => {
 							done();
 							// Restore status line to saved settings

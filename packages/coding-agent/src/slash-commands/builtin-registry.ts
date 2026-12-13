@@ -2494,11 +2494,11 @@ for (const command of BUILTIN_SLASH_COMMAND_REGISTRY) {
 export const BUILTIN_SLASH_COMMAND_RESERVED_NAMES: Set<string> = new Set(BUILTIN_SLASH_COMMAND_LOOKUP.keys());
 
 /**
- * Curated user-facing `/` autocomplete menu (17 essential commands).
- * All other builtin commands remain callable if typed explicitly or triggered by
- * Aery/tests, but stay out of the `/` dropdown to prevent command overload.
+ * Default curated user-facing `/` autocomplete menu (17 essential commands).
+ * Users can toggle ANY built-in command visible or hidden via `/settings -> Commands`
+ * (persisted under `commands.visibility`). All commands remain callable if typed explicitly.
  */
-const VISIBLE_USER_SLASH_COMMANDS = new Set([
+export const DEFAULT_VISIBLE_USER_SLASH_COMMANDS: ReadonlySet<string> = new Set([
 	// Core session
 	"new",
 	"resume",
@@ -2521,16 +2521,35 @@ const VISIBLE_USER_SLASH_COMMANDS = new Set([
 	"plugin",
 ]);
 
-/** Builtin command metadata used for slash-command autocomplete and help text. */
-export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.filter(
-	command => !command.hidden && VISIBLE_USER_SLASH_COMMANDS.has(command.name),
-).map(command => ({
-	name: command.name,
-	description: command.description,
-	subcommands: command.subcommands,
-	inlineHint: command.inlineHint,
-	customCompletions: command.customCompletions,
-}));
+/**
+ * Resolve whether a built-in slash command should appear in the user's `/` menu,
+ * honoring per-command user overrides from `settings.get("commands.visibility")`.
+ */
+export function isBuiltinSlashCommandVisible(
+	name: string,
+	overrides?: Record<string, boolean> | null,
+): boolean {
+	if (overrides && typeof overrides[name] === "boolean") {
+		return overrides[name];
+	}
+	return DEFAULT_VISIBLE_USER_SLASH_COMMANDS.has(name);
+}
+
+/** All builtin command metadata (including hidden-by-default commands) for `/settings -> Commands`. */
+export const ALL_BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_REGISTRY.map(
+	command => ({
+		name: command.name,
+		description: command.description,
+		subcommands: command.subcommands,
+		inlineHint: command.inlineHint,
+		customCompletions: command.customCompletions,
+	}),
+);
+
+/** Default visible builtin command metadata used for slash-command autocomplete and help text. */
+export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = ALL_BUILTIN_SLASH_COMMAND_DEFS.filter(
+	command => DEFAULT_VISIBLE_USER_SLASH_COMMANDS.has(command.name),
+);
 
 /**
  * Build getArgumentCompletions from declarative subcommand definitions.
@@ -2596,16 +2615,10 @@ function buildStaticInlineHint(hint: string): (argumentText: string) => string |
 	return (argumentText: string) => (argumentText.trim().length === 0 ? hint : null);
 }
 
-/**
- * Materialized builtin slash commands with completion functions derived from
- * declarative subcommand/hint definitions.
- */
-export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<
-	BuiltinSlashCommand & {
-		getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
-		getInlineHint?: (argumentText: string) => string | null;
-	}
-> = BUILTIN_SLASH_COMMAND_DEFS.map(cmd => {
+function materializeSlashCommand(cmd: BuiltinSlashCommand): BuiltinSlashCommand & {
+	getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
+	getInlineHint?: (argumentText: string) => string | null;
+} {
 	if (cmd.subcommands) {
 		const defaultCompletions = buildArgumentCompletions(cmd.subcommands);
 
@@ -2617,6 +2630,10 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<
 				return res || defaultCompletions(prefix);
 			},
 			getInlineHint: buildSubcommandInlineHint(cmd.subcommands),
+		} as BuiltinSlashCommand & {
+			argumentHint?: string;
+			getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
+			getInlineHint?: (argumentText: string) => string | null;
 		};
 	}
 	if (cmd.inlineHint) {
@@ -2624,10 +2641,33 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<
 			...cmd,
 			argumentHint: cmd.inlineHint,
 			getInlineHint: buildStaticInlineHint(cmd.inlineHint),
+		} as BuiltinSlashCommand & {
+			argumentHint?: string;
+			getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
+			getInlineHint?: (argumentText: string) => string | null;
 		};
 	}
 	return cmd;
-});
+}
+
+/** All materialized builtin slash commands (for dynamic user visibility filtering in TUI & `/settings -> Commands`). */
+export const ALL_BUILTIN_SLASH_COMMANDS: ReadonlyArray<
+	BuiltinSlashCommand & {
+		getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
+		getInlineHint?: (argumentText: string) => string | null;
+	}
+> = ALL_BUILTIN_SLASH_COMMAND_DEFS.map(materializeSlashCommand);
+
+/**
+ * Materialized default-visible builtin slash commands with completion functions derived from
+ * declarative subcommand/hint definitions.
+ */
+export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<
+	BuiltinSlashCommand & {
+		getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null;
+		getInlineHint?: (argumentText: string) => string | null;
+	}
+> = BUILTIN_SLASH_COMMAND_DEFS.map(materializeSlashCommand);
 
 /**
  * Unified registry exposed for cross-mode tooling. Each spec carries at least

@@ -3,7 +3,11 @@ import { settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions/runner";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, BUILTIN_SLASH_COMMANDS } from "../slash-commands/builtin-registry";
+import {
+	ALL_BUILTIN_SLASH_COMMANDS,
+	BUILTIN_SLASH_COMMAND_RESERVED_NAMES,
+	isBuiltinSlashCommandVisible,
+} from "../slash-commands/builtin-registry";
 
 /**
  * Slash commands that are now driven autonomously by the AI agent through
@@ -71,10 +75,12 @@ export class SlashCommandResolver {
 	) {}
 
 	resolveBuiltinCommands(): SlashCommand[] {
-		// Commands integrated as autonomous ai_* tools are hidden from the TUI
-		// prompt/autocomplete — the AI agent invokes them instead, so the user
-		// no longer has to type them. Only human-only commands stay visible.
-		return BUILTIN_SLASH_COMMANDS.filter(cmd => !TUI_HIDDEN_SLASH_COMMANDS[cmd.name]).map(cmd => ({
+		const rawOverrides = settings.get("commands.visibility");
+		const overrides =
+			rawOverrides && typeof rawOverrides === "object" && !Array.isArray(rawOverrides)
+				? (rawOverrides as Record<string, boolean>)
+				: undefined;
+		return ALL_BUILTIN_SLASH_COMMANDS.filter(cmd => isBuiltinSlashCommandVisible(cmd.name, overrides)).map(cmd => ({
 			...cmd,
 			category: "builtin" as const,
 		}));

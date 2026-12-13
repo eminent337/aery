@@ -1041,6 +1041,7 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 	"retry.fallbackChains": { type: "record", default: {} as Record<string, string[]> },
+	"commands.visibility": { type: "record", default: {} as Record<string, boolean> },
 	"retry.strictFallbackOnly": {
 		type: "boolean",
 		default: false,
