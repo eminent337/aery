@@ -503,6 +503,8 @@ export class WebHubServer {
 							);
 						} else if (parsed.type === "select_page" && typeof parsed.pageId === "string") {
 							await bridge.selectPage(parsed.pageId);
+						} else if (parsed.type === "close_page" && typeof parsed.pageId === "string") {
+							await bridge.closePage(parsed.pageId);
 						} else if (parsed.type === "set_control_mode") {
 							bridge.setControlMode(Boolean(parsed.enabled));
 						} else if (parsed.type === "input_event" && parsed.event) {

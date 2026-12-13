@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { extractJpegFrames, mapBrowserKeyToX11, ProjectorBridge } from "../projector-bridge";
+import { renderProjectorHtml } from "../projector-ui";
 
 function createMockCdp() {
 	const handlers = new Map<string, Array<(payload: any) => void>>();
@@ -33,6 +34,7 @@ function createMockPage(url = "https://example.com", title = "Example") {
 		url: () => url,
 		title: async () => title,
 		isClosed: () => false,
+		close: vi.fn(async () => {}),
 		createCDPSession: vi.fn(async () => cdp),
 		on: vi.fn((event: string, cb: () => void) => {
 			if (event === "close") closeHandlers.push(cb);
@@ -204,5 +206,36 @@ describe("ProjectorBridge", () => {
 		expect(bridge.getPagesState().selectedPageId).toBe("xvfb:99");
 		bridge.unregisterXvfbDisplay("xvfb:99");
 		expect(bridge.listPages()).toHaveLength(0);
+	});
+
+	it("closes tabs via closePage (calling onClose or page.close) and switches to next remaining tab", async () => {
+		const bridge = ProjectorBridge.getInstance();
+		const page1 = createMockPage("https://one.example.com", "One");
+		const page2 = createMockPage("https://two.example.com", "Two");
+		const onClose1 = vi.fn(async () => {});
+
+		bridge.registerPage("browser:one", "Browser (one)", page1 as any, onClose1);
+		bridge.registerPage("browser:two", "Browser (two)", page2 as any);
+		expect(bridge.getPagesState().selectedPageId).toBe("browser:one");
+
+		const closed1 = await bridge.closePage("browser:one");
+		expect(closed1).toBe(true);
+		expect(onClose1).toHaveBeenCalledTimes(1);
+		expect(page1.close).not.toHaveBeenCalled();
+		expect(bridge.listPages().map(p => p.id)).toEqual(["browser:two"]);
+		expect(bridge.getPagesState().selectedPageId).toBe("browser:two");
+
+		const closed2 = await bridge.closePage("browser:two");
+		expect(closed2).toBe(true);
+		expect(page2.close).toHaveBeenCalledTimes(1);
+		expect(bridge.listPages()).toHaveLength(0);
+		expect(bridge.getPagesState().selectedPageId).toBeNull();
+
+		expect(await bridge.closePage("nonexistent")).toBe(false);
+
+		const html = renderProjectorHtml();
+		expect(html).toContain('id="page-tab-bar"');
+		expect(html).toContain("page-tab-close");
+		expect(html).toContain("close_page");
 	});
 });

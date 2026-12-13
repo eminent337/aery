@@ -151,7 +151,7 @@ export function inferAgentCursorFromTool(
 }
 
 type RegisteredSource =
-	| { kind: "browser"; id: string; label: string; page: Page; title: string }
+	| { kind: "browser"; id: string; label: string; page: Page; title: string; onClose?: () => void | Promise<void> }
 	| { kind: "xvfb"; id: string; label: string; display: string; width: number; height: number; fps: number; title: string };
 
 const MAX_JPEG_REMAINDER_BYTES = 4 * 1024 * 1024;
@@ -320,8 +320,8 @@ export class ProjectorBridge {
 		}
 	}
 
-	registerPage(id: string, label: string, page: Page): void {
-		const entry: RegisteredSource = { kind: "browser", id, label, page, title: label };
+	registerPage(id: string, label: string, page: Page, onClose?: () => void | Promise<void>): void {
+		const entry: RegisteredSource = { kind: "browser", id, label, page, title: label, onClose };
 		this.#pages.set(id, entry);
 		if (!this.#selectedPageId) {
 			this.#selectedPageId = id;
@@ -573,6 +573,27 @@ export class ProjectorBridge {
 		if (this.#viewers.size > 0) {
 			await this.#ensureScreencast();
 		}
+	}
+
+	async closePage(pageId: string): Promise<boolean> {
+		const target = this.#pages.get(pageId);
+		if (!target) return false;
+		this.unregisterPage(pageId);
+		if (target.kind === "browser") {
+			if (target.onClose) {
+				try {
+					await target.onClose();
+				} catch {}
+			} else {
+				try {
+					const alreadyClosed = typeof target.page.isClosed === "function" ? target.page.isClosed() : false;
+					if (!alreadyClosed && typeof target.page.close === "function") {
+						await target.page.close();
+					}
+				} catch {}
+			}
+		}
+		return true;
 	}
 
 	setControlMode(enabled: boolean): void {

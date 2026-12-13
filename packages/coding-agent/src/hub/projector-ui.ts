@@ -83,6 +83,66 @@ export function renderProjectorHtml(): string {
     color: var(--muted);
     font-weight: 400;
   }
+  .page-tab-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: 0.25rem;
+    padding: 0.35rem 0.75rem 0 0.75rem;
+    background: #0f172a;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    min-height: 36px;
+  }
+  .page-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    max-width: 240px;
+    padding: 0.32rem 0.45rem 0.32rem 0.7rem;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 7px 7px 0 0;
+    background: var(--panel-alt);
+    color: var(--muted);
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .page-tab:hover { color: var(--text); background: #1a2740; }
+  .page-tab.active {
+    background: var(--panel);
+    color: var(--text);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .page-tab-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .page-tab-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    margin-left: 0.1rem;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.9rem;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .page-tab-close:hover {
+    background: rgba(248, 113, 113, 0.2);
+    color: var(--err);
+  }
   .brand { font-weight: 700; font-size: 0.95rem; white-space: nowrap; }
   select, button {
     background: var(--panel-alt);
@@ -357,9 +417,11 @@ export function renderProjectorHtml(): string {
 <nav id="session-bar" class="session-bar" aria-label="Aery Sessions">
   <span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Connecting sessions...</span>
 </nav>
+<div id="page-tab-bar" class="page-tab-bar" role="tablist" aria-label="Open Browser Tabs">
+  <span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">No active browser tabs</span>
+</div>
 <header>
   <span class="brand">Aery Browsercast Projector</span>
-  <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
   <button id="inspect-btn" class="pill" title="Click elements on the projected page to inspect selector, styles, and context">Inspect Element</button>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
@@ -406,9 +468,9 @@ export function renderProjectorHtml(): string {
   let sessions = [];
   let activeSessionId = new URLSearchParams(location.search).get('session') || '';
   const sessionBar = document.getElementById('session-bar');
+  const pageTabBar = document.getElementById('page-tab-bar');
   const screen = document.getElementById('screen');
   const emptyScreen = document.getElementById('empty-screen');
-  const pageSelect = document.getElementById('page-select');
   const urlBar = document.getElementById('url-bar');
   const controlBtn = document.getElementById('control-btn');
   const inspectBtn = document.getElementById('inspect-btn');
@@ -509,7 +571,7 @@ export function renderProjectorHtml(): string {
     screen.removeAttribute('src');
     emptyScreen.style.display = 'block';
     emptyScreen.textContent = 'Connecting to session ' + (session.label || session.id) + '...';
-    pageSelect.innerHTML = '<option value="">Connecting...</option>';
+    pageTabBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Connecting...</span>';
     urlBar.textContent = 'about:blank';
     activityEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading session activity...</div>';
     changesEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading workspace diffs...</div>';
@@ -636,16 +698,44 @@ export function renderProjectorHtml(): string {
     const pages = state.pages || [];
     applyControlUi(state.controlEnabled);
     if (!pages.length) {
-      pageSelect.innerHTML = '<option value="">No active browser pages</option>';
+      pageTabBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">No active browser tabs</span>';
       screen.style.display = 'none';
       emptyScreen.style.display = 'block';
       emptyScreen.innerHTML = 'Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.';
       urlBar.textContent = 'about:blank';
       return;
     }
-    pageSelect.innerHTML = pages.map(p =>
-      '<option value="' + esc(p.id) + '"' + (p.id === state.selectedPageId ? ' selected' : '') + '>' + esc(p.label || p.id) + '</option>'
-    ).join('');
+    pageTabBar.innerHTML = pages.map(p => {
+      const isActive = p.id === state.selectedPageId;
+      const tabLabel = p.title && p.title !== p.label ? (p.label + ' - ' + p.title) : (p.label || p.id);
+      const tooltip = p.url ? (tabLabel + ' (' + p.url + ')') : tabLabel;
+      return '<div class="page-tab' + (isActive ? ' active' : '') + '" role="tab" aria-selected="' + (isActive ? 'true' : 'false') + '" data-page-id="' + esc(p.id) + '" title="' + esc(tooltip) + '">' +
+        '<span class="page-tab-title">' + esc(tabLabel) + '</span>' +
+        '<button type="button" class="page-tab-close" data-close-page-id="' + esc(p.id) + '" aria-label="Close tab ' + esc(p.label || p.id) + '" title="Close tab">&times;</button>' +
+      '</div>';
+    }).join('');
+    pageTabBar.querySelectorAll('.page-tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        const pid = tab.getAttribute('data-page-id');
+        if (pid && pid !== state.selectedPageId) {
+          send({ type: 'select_page', pageId: pid });
+        }
+      });
+      tab.addEventListener('auxclick', e => {
+        if (e.button === 1) {
+          e.preventDefault();
+          const pid = tab.getAttribute('data-page-id');
+          if (pid) send({ type: 'close_page', pageId: pid });
+        }
+      });
+    });
+    pageTabBar.querySelectorAll('.page-tab-close').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const pid = btn.getAttribute('data-close-page-id');
+        if (pid) send({ type: 'close_page', pageId: pid });
+      });
+    });
     const active = pages.find(p => p.id === state.selectedPageId) || pages[0];
     if (active && active.url) urlBar.textContent = active.url;
     if (screen.style.display === 'none') {
@@ -708,9 +798,6 @@ export function renderProjectorHtml(): string {
   }
   connectHubWs();
 
-  pageSelect.addEventListener('change', () => {
-    if (pageSelect.value) send({ type: 'select_page', pageId: pageSelect.value });
-  });
   controlBtn.addEventListener('click', () => {
     const next = !controlEnabled;
     if (send({ type: 'set_control_mode', enabled: next })) {

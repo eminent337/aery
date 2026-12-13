@@ -176,7 +176,9 @@ async function registerTabInProjector(name: string, browser: BrowserHandle, targ
 			.find(t => (t as unknown as { _targetId?: string })._targetId === targetId);
 		const page = (await target?.page()) ?? (await browser.browser.pages())[0];
 		if (page && tabs.get(name)?.state === "alive") {
-			ProjectorBridge.getInstance().registerPage(`browser:${name}`, `Browser (${name})`, page);
+			ProjectorBridge.getInstance().registerPage(`browser:${name}`, `Browser (${name})`, page, async () => {
+				await releaseTab(name);
+			});
 		}
 	} catch {}
 }
