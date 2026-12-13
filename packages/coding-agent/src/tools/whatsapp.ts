@@ -351,8 +351,12 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 						profileDir: webProfileDir,
 						query: params.query,
 						limit: unreadOnly ? Math.max(params.limit ?? 25, 50) : params.limit,
+						signal,
 					})
-					.catch(() => [] as WhatsAppChatSummary[]);
+					.catch(err => {
+						if (signal?.aborted) throw err;
+						return [] as WhatsAppChatSummary[];
+					});
 				if (webChats.length > 0) {
 					this.#deps.upsertWhatsAppChatCache(this.#authDir, webChats);
 					for (const wc of webChats) addUniqueChat(wc);
@@ -501,6 +505,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					profileDir: webProfileDir,
 					chat: chatLabel,
 					limit: params.limit,
+					signal,
 				});
 				if (webRes.messages.length === 0) {
 					const reason = webRes.syncingOlderMessages
@@ -516,12 +521,16 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 						.done();
 				}
 				const formatted = webRes.messages.map(m => `${m.fromMe ? "You" : m.sender}: ${m.text}`).join("\n");
+				const syncNotice = webRes.syncingOlderMessages
+					? `\n\n[Note: WhatsApp Web is still syncing older history from your phone for "${webRes.chatName}". Keep WhatsApp open on your phone for a moment and retry if older messages are missing.]`
+					: "";
 				return toolResult<Record<string, unknown>>({
 					chatName: webRes.chatName,
 					count: webRes.messages.length,
 					source: "web",
+					...(webRes.syncingOlderMessages ? { syncingOlderMessages: true } : {}),
 				})
-					.text(wrapUntrustedData(`whatsapp:messages:${webRes.chatName}`, formatted))
+					.text(`${wrapUntrustedData(`whatsapp:messages:${webRes.chatName}`, formatted)}${syncNotice}`)
 					.done();
 			}
 
@@ -614,6 +623,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					query: searchQuery,
 					chat: targetChat,
 					limit: params.limit,
+					signal,
 				});
 				if (webSearch.matches.length === 0) {
 					return toolResult<Record<string, unknown>>({
@@ -715,6 +725,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			const res = await this.#deps.markWhatsAppWebChatRead({
 				profileDir: webProfileDir,
 				chat: targetChat,
+				signal,
 			});
 			return toolResult<Record<string, unknown>>({ ...res })
 				.text(`Marked WhatsApp chat "${res.chatName}" as read.`)
@@ -755,6 +766,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 					chat: resolvedTarget.label,
 					filePath: resolvedPath,
 					caption: params.text?.trim() || undefined,
+					signal,
 				});
 				return toolResult<Record<string, unknown>>({
 					sent: true,
@@ -936,6 +948,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 				profileDir: webProfileDir,
 				chat: resolvedTarget.label,
 				text: messageText,
+				signal,
 			});
 			return toolResult<Record<string, unknown>>({
 				sent: true,

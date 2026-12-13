@@ -187,18 +187,47 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		// Execute the actual tool
+		// Execute the actual tool (race against AbortSignal so Esc immediately interrupts tools
+		// that do not cooperatively check `signal`, e.g. long-running browser/MCP/network calls).
 		let result: { content: any; details?: TDetails };
 		let executionError: Error | undefined;
 
-		try {
-			result = await this.tool.execute(toolCallId, params, signal, onUpdate, context);
-		} catch (err) {
-			executionError = err instanceof Error ? err : new Error(String(err));
+		if (signal?.aborted) {
+			executionError = new Error(`Tool "${this.tool.name}" aborted.`);
 			result = {
 				content: [{ type: "text", text: executionError.message }],
 				details: undefined as TDetails,
 			};
+		} else {
+			let onAbort: (() => void) | undefined;
+			try {
+				const execPromise = this.tool.execute(toolCallId, params, signal, onUpdate, context);
+				if (signal) {
+					const abortPromise = new Promise<never>((_resolve, reject) => {
+						onAbort = () => reject(new Error(`Tool "${this.tool.name}" aborted.`));
+						if (signal.aborted) {
+							onAbort();
+						} else {
+							signal.addEventListener("abort", onAbort, { once: true });
+						}
+					});
+					// Prevent unhandled rejection if execPromise settles after abort wins the race
+					execPromise.catch(() => {});
+					result = await Promise.race([execPromise, abortPromise]);
+				} else {
+					result = await execPromise;
+				}
+			} catch (err) {
+				executionError = err instanceof Error ? err : new Error(String(err));
+				result = {
+					content: [{ type: "text", text: executionError.message }],
+					details: undefined as TDetails,
+				};
+			} finally {
+				if (signal && onAbort) {
+					signal.removeEventListener("abort", onAbort);
+				}
+			}
 		}
 
 		if (executionError) {

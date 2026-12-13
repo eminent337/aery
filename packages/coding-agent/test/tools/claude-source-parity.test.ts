@@ -372,4 +372,53 @@ describe("Claude Code Source Parity: Permissions, Universal Hooks, microCompact 
 		expect(res2.ran).toBe(false);
 		expect(res2.reason).toBe("cooldown");
 	});
+
+	it("auto-loads .aery/permissions.json and .aery/hooks.json in createAgentSession and aborts hung tools on Esc (AbortSignal)", async () => {
+		const ws = makeTempDir("aery-autoload-abort-");
+		tmpDirs.push(ws);
+		fs.mkdirSync(path.join(ws, ".aery"), { recursive: true });
+		const logFile = path.join(ws, "autoload-hook.log");
+
+		fs.writeFileSync(
+			path.join(ws, ".aery", "permissions.json"),
+			JSON.stringify({
+				allowNonWorkspaceAccess: true,
+				permissions: { deny: [`file_read(${path.join(ws, "secret.txt")})`] },
+			}),
+		);
+		fs.writeFileSync(
+			path.join(ws, ".aery", "hooks.json"),
+			JSON.stringify({
+				autoload: {
+					SessionStart: [{ command: `echo "AUTOLOAD_START" >> ${JSON.stringify(logFile)}` }],
+				},
+			}),
+		);
+
+		const { session } = await createAgentSession({
+			cwd: ws,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			hasUI: false,
+			sessionManager: SessionManager.inMemory(ws),
+		});
+		try {
+			expect(fs.readFileSync(logFile, "utf8")).toContain("AUTOLOAD_START");
+			const check = PermissionEngine.getInstance().evaluateToolCall("read", { path: path.join(ws, "secret.txt") }, ws);
+			expect(check.allowed).toBe(false);
+		} finally {
+			await session.dispose();
+		}
+
+		// Verify ExtensionToolWrapper immediately aborts an uncooperative hung tool when AbortSignal fires (Esc)
+		const runner = makeStubRunner(ws);
+		const hungTool = makeFakeTool("whatsapp", "read", () => new Promise(() => {}));
+		const wrapped = new ExtensionToolWrapper(hungTool, runner);
+		const ac = new AbortController();
+		const t0 = performance.now();
+		setTimeout(() => ac.abort(), 30);
+		await expect(wrapped.execute("esc-1", {}, ac.signal)).rejects.toThrow(/aborted/i);
+		expect(performance.now() - t0).toBeLessThan(500);
+	});
 });

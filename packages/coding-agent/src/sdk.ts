@@ -115,6 +115,7 @@ import {
 	obfuscateProviderContext,
 	SecretObfuscator,
 } from "./secrets";
+import { PermissionEngine } from "./security/permissions/permission-engine";
 import { AgentSession } from "./session/agent-session";
 import { resolveAuthBrokerConfig } from "./session/auth-broker-config";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "./session/auth-storage";
@@ -2752,7 +2753,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			});
 		}
 
+		await PermissionEngine.getInstance()
+			.loadFromWorkspace(cwd)
+			.catch(error => {
+				logger.warn("PermissionEngine workspace load failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+
 		const hooksEngine = DeclarativeHooksEngine.getInstance();
+		await hooksEngine.loadFromWorkspace(cwd).catch(error => {
+			logger.warn("DeclarativeHooksEngine workspace load failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
 		if (hooksEngine.hasHooksFor("SessionStart")) {
 			await hooksEngine.executeSessionStart(cwd).catch(error => {
 				logger.warn("SessionStart declarative hook failed", {

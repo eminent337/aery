@@ -138,14 +138,15 @@ function extractTextFromContent(content: unknown): string {
 
 function extractFactsFromText(text: string, timestamp: number): CandidateFact[] {
 	const results: CandidateFact[] = [];
-	const lines = text
+	const segments = text
 		.split("\n")
+		.flatMap(l => l.split(/(?<=[.!?])\s+/))
 		.map(l => l.trim())
 		.filter(l => l.length > 0 && !l.startsWith("/"));
 
-	for (const line of lines) {
+	for (const segment of segments) {
 		for (const pattern of DIRECTIVE_PATTERNS) {
-			const m = pattern.exec(line);
+			const m = pattern.exec(segment);
 			if (!m?.[1]) continue;
 			const cleaned = m[1].trim().replace(/\.+$/, "");
 			if (cleaned.length < 4) continue;

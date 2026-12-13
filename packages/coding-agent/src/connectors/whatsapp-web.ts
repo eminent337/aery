@@ -618,25 +618,20 @@ export async function listWhatsAppWebChats(options: {
 	profileDir: string;
 	query?: string;
 	limit?: number;
+	signal?: AbortSignal;
 }): Promise<WhatsAppChatSummary[]> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		return [];
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 25, 1), 100);
-	return withWhatsAppWebLock(options.profileDir, async () => {
-		const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: true });
-		try {
-			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
-			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-			await waitAndLoadWhatsAppWebReady(page);
-
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
 			const rawQuery = options.query?.trim() ?? "";
 			const searchQuery = rawQuery ? toWhatsAppWebSearchQuery(rawQuery) : "";
 			if (searchQuery) {
 				if (await typeIntoWhatsAppWebSearchBox(page, searchQuery)) {
-					await new Promise(r => setTimeout(r, 2_000));
+					await sleepAbortable(2_000, options.signal);
 				}
 			}
 
@@ -647,7 +642,7 @@ export async function listWhatsAppWebChats(options: {
 			if (chats.length === 0 && qDigits.length >= 10) {
 				const tail9 = qDigits.slice(-9);
 				if (tail9 !== searchQuery && (await typeIntoWhatsAppWebSearchBox(page, tail9))) {
-					await new Promise(r => setTimeout(r, 2_000));
+					await sleepAbortable(2_000, options.signal);
 					scraped = await collectScrolledPaneSideRows(page, maxCount, 2);
 					chats = extractWhatsAppWebChatsFromRows(scraped, rawQuery, maxCount);
 				}
@@ -666,11 +661,9 @@ export async function listWhatsAppWebChats(options: {
 			}
 
 			return chats.slice(0, maxCount);
-		} finally {
-			ProjectorBridge.getInstance().unregisterPage("whatsapp");
-			await browser.close().catch(() => {});
-		}
-	});
+		},
+		options.signal,
+	);
 }
 
 async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise<string> {
@@ -783,17 +776,63 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
  * requested chat/group/`@username`, scrape its visible previous message history,
  * and close without caching any other chat.
  */
-async function withWhatsAppWebPage<T>(profileDir: string, fn: (page: Page) => Promise<T>): Promise<T> {
+function throwIfWhatsAppAborted(signal?: AbortSignal): void {
+	if (signal?.aborted) {
+		throw new Error("WhatsApp Web operation aborted.");
+	}
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(new Error("WhatsApp Web operation aborted."));
+	return new Promise<void>((resolve, reject) => {
+		let onAbort: (() => void) | undefined;
+		const timer = setTimeout(() => {
+			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		timer.unref?.();
+		if (signal) {
+			onAbort = () => {
+				clearTimeout(timer);
+				reject(new Error("WhatsApp Web operation aborted."));
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
+}
+
+async function withWhatsAppWebPage<T>(
+	profileDir: string,
+	fn: (page: Page) => Promise<T>,
+	signal?: AbortSignal,
+): Promise<T> {
+	throwIfWhatsAppAborted(signal);
 	return withWhatsAppWebLock(profileDir, async () => {
+		throwIfWhatsAppAborted(signal);
 		const browser = await launchWhatsAppChromium({ profileDir, headless: true });
+		let onAbort: (() => void) | undefined;
+		if (signal) {
+			onAbort = () => {
+				void browser.close().catch(() => {});
+			};
+			if (signal.aborted) {
+				await browser.close().catch(() => {});
+				throw new Error("WhatsApp Web operation aborted.");
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
 		try {
 			const pages = await browser.pages();
 			const page = pages[0] ?? (await browser.newPage());
 			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page);
+			throwIfWhatsAppAborted(signal);
 			await page.goto(WHATSAPP_WEB_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+			throwIfWhatsAppAborted(signal);
 			await waitAndLoadWhatsAppWebReady(page);
+			throwIfWhatsAppAborted(signal);
 			return await fn(page);
 		} finally {
+			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 			ProjectorBridge.getInstance().unregisterPage("whatsapp");
 			await browser.close().catch(() => {});
 		}
@@ -1093,14 +1132,17 @@ async function readMainChatHistoryIncremental(
 	page: Page,
 	matchedName: string,
 	maxCount: number,
+	signal?: AbortSignal,
 ): Promise<WhatsAppCachedMessage[]> {
 	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
 	const seenKeys = new Set<string>();
 	let collected: WhatsAppCachedMessage[] = [];
-	const maxScrollSteps = maxCount <= 15 ? 1 : 8;
+	const maxScrollSteps = maxCount <= 15 ? 2 : 10;
 
 	for (let step = 0; step <= maxScrollSteps; step++) {
+		throwIfWhatsAppAborted(signal);
 		await waitForVisibleImagesToHydrate(page, 4_000);
+		throwIfWhatsAppAborted(signal);
 		const rawBatch = await scrapeVisibleMainChatMessages(page);
 		const unseen = rawBatch.filter(item => {
 			if (seenKeys.has(item.dedupKey)) return false;
@@ -1114,13 +1156,17 @@ async function readMainChatHistoryIncremental(
 		if (collected.length >= maxCount || step === maxScrollSteps) break;
 		const moved = await scrollMainChatUpOneStep(page);
 		if (!moved) break;
-		await new Promise(r => setTimeout(r, 650));
+		await sleepAbortable(650, signal);
 	}
 
 	return collected.slice(-maxCount);
 }
 
-async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Promise<void> {
+async function waitForMainChatMessagesSync(
+	page: Page,
+	timeoutMs = 25_000,
+	signal?: AbortSignal,
+): Promise<void> {
 	const startedAt = Date.now();
 	const deadline = startedAt + timeoutMs;
 	let clickedOlder = false;
@@ -1128,6 +1174,7 @@ async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Prom
 	let stableReads = 0;
 
 	while (Date.now() < deadline) {
+		throwIfWhatsAppAborted(signal);
 		const state = await page
 			.evaluate((allowClick: boolean) => {
 				const doc = document as any;
@@ -1136,26 +1183,41 @@ async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Prom
 				const msgCount =
 					main.querySelectorAll("div.message-in, div.message-out, [data-pre-plain-text]").length || 0;
 				const mainText = String(main.innerText ?? "");
-				const syncing = /syncing older messages|loading|older messages/i.test(mainText);
+				const syncing = /syncing older messages|loading messages|older messages from your phone|click here to get older messages/i.test(
+					mainText,
+				);
 				let clicked = false;
-				if (allowClick && msgCount <= 2) {
-					const btn = Array.from(main.querySelectorAll("button, a, [role='button'], div") as Iterable<any>).find(
-						(el: any) => {
-							const txt = String(el.textContent ?? "").trim();
-							const r = el.getBoundingClientRect?.();
-							return (
-								r &&
-								r.width > 0 &&
-								r.height > 0 &&
-								/^(get older messages from your phone|load older messages|click to see progress\.?|syncing older messages.*)$/i.test(
-									txt,
-								)
-							);
-						},
-					);
-					if (btn && typeof btn.click === "function") {
-						btn.click();
-						clicked = true;
+				if (allowClick && msgCount <= 4) {
+					const btn = Array.from(
+						main.querySelectorAll("button, a, [role='button'], span, div") as Iterable<any>,
+					).find((el: any) => {
+						const txt = String(el.textContent ?? "").trim();
+						if (!txt || txt.length > 140) return false;
+						const r = el.getBoundingClientRect?.();
+						return (
+							r &&
+							r.width > 0 &&
+							r.height > 0 &&
+							/(get older messages|load older messages|older messages from your phone|click to see progress)/i.test(
+								txt,
+							)
+						);
+					});
+					if (btn) {
+						const target = btn.closest?.("button, a, [role='button']") ?? btn;
+						if (typeof target.click === "function") {
+							target.click();
+							clicked = true;
+						}
+					}
+					// Nudge top-of-scroller lazy loader when only 1-3 messages are rendered
+					const scrollers = Array.from(main.querySelectorAll("div")).filter(
+						(d: any) => d.scrollHeight > d.clientHeight + 20 && d.clientHeight > 120,
+					) as any[];
+					scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+					if (scrollers[0]) {
+						scrollers[0].scrollTop = 0;
+						scrollers[0].dispatchEvent(new WheelEvent("wheel", { deltaY: -400, bubbles: true }));
 					}
 				}
 				return { count: msgCount, syncing, clicked };
@@ -1166,17 +1228,19 @@ async function waitForMainChatMessagesSync(page: Page, timeoutMs = 25_000): Prom
 		if (state.count > 0) {
 			stableReads = state.count === prevCount ? stableReads + 1 : 0;
 			prevCount = state.count;
+			const stillWaitingOnSparseSync = state.count <= 3 && (state.syncing || clickedOlder);
 			if (
 				(state.count >= 8 && stableReads >= 1) ||
-				(!state.syncing && stableReads >= 1) ||
-				stableReads >= 3
+				(!state.syncing && !stillWaitingOnSparseSync && stableReads >= 1) ||
+				(!stillWaitingOnSparseSync && stableReads >= 3) ||
+				(stillWaitingOnSparseSync && Date.now() - startedAt >= Math.min(timeoutMs - 1_500, 15_000))
 			) {
 				return;
 			}
 		} else if (!state.syncing && Date.now() - startedAt >= 4_000) {
 			return;
 		}
-		await new Promise(r => setTimeout(r, 900));
+		await sleepAbortable(700, signal);
 	}
 }
 
@@ -1189,6 +1253,7 @@ export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
 	chat: string;
 	limit?: number;
+	signal?: AbortSignal;
 }): Promise<{ chatName: string; messages: WhatsAppCachedMessage[]; syncingOlderMessages?: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		throw new Error(
@@ -1196,19 +1261,27 @@ export async function readWhatsAppWebMessages(options: {
 		);
 	}
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
-	return withWhatsAppWebPage(options.profileDir, async page => {
-		const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-		await waitForMainChatMessagesSync(page, 25_000);
-		const messages = await readMainChatHistoryIncremental(page, matchedName, maxCount);
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			const matchedName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			await waitForMainChatMessagesSync(page, 25_000, options.signal);
+			const messages = await readMainChatHistoryIncremental(page, matchedName, maxCount, options.signal);
 
-		const syncingOlderMessages =
-			messages.length === 0 &&
-			(await page
-				.evaluate(() => /syncing older messages/i.test(String((document as any).querySelector("#main")?.innerText ?? "")))
-				.catch(() => false));
+			const syncingOlderMessages =
+				messages.length <= 2 &&
+				(await page
+					.evaluate(() =>
+						/syncing older messages|older messages from your phone/i.test(
+							String((document as any).querySelector("#main")?.innerText ?? ""),
+						),
+					)
+					.catch(() => false));
 
-		return { chatName: matchedName, messages, ...(syncingOlderMessages ? { syncingOlderMessages: true } : {}) };
-	});
+			return { chatName: matchedName, messages, ...(syncingOlderMessages ? { syncingOlderMessages: true } : {}) };
+		},
+		options.signal,
+	);
 }
 
 /**
@@ -1220,6 +1293,7 @@ export async function searchWhatsAppWebMessages(options: {
 	query: string;
 	chat?: string;
 	limit?: number;
+	signal?: AbortSignal;
 }): Promise<{
 	scope: "chat" | "global";
 	chatName?: string;
@@ -1237,27 +1311,29 @@ export async function searchWhatsAppWebMessages(options: {
 	const maxCount = Math.min(Math.max(options.limit ?? 20, 1), 100);
 	const lowerNeedle = needle.toLowerCase();
 
-	return withWhatsAppWebPage(options.profileDir, async page => {
-		if (options.chat?.trim()) {
-			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-			const scanLimit = Math.min(Math.max(maxCount * 4, 80), 150);
-			await waitForMainChatMessagesSync(page, 25_000);
-			const all = await readMainChatHistoryIncremental(page, chatName, scanLimit);
-			const matches = all
-				.filter(m => m.text.toLowerCase().includes(lowerNeedle) || m.sender.toLowerCase().includes(lowerNeedle))
-				.slice(-maxCount)
-				.map(m => ({
-					chatName,
-					sender: m.fromMe ? "You" : m.sender,
-					text: m.text,
-				}));
-			return { scope: "chat", chatName, matches };
-		}
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			if (options.chat?.trim()) {
+				const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+				const scanLimit = Math.min(Math.max(maxCount * 4, 80), 150);
+				await waitForMainChatMessagesSync(page, 25_000, options.signal);
+				const all = await readMainChatHistoryIncremental(page, chatName, scanLimit, options.signal);
+				const matches = all
+					.filter(m => m.text.toLowerCase().includes(lowerNeedle) || m.sender.toLowerCase().includes(lowerNeedle))
+					.slice(-maxCount)
+					.map(m => ({
+						chatName,
+						sender: m.fromMe ? "You" : m.sender,
+						text: m.text,
+					}));
+				return { scope: "chat", chatName, matches };
+			}
 
-		if (!(await typeIntoWhatsAppWebSearchBox(page, needle))) {
-			throw new Error("Could not find WhatsApp Web search input.");
-		}
-		await new Promise(r => setTimeout(r, 3_500));
+			if (!(await typeIntoWhatsAppWebSearchBox(page, needle))) {
+				throw new Error("Could not find WhatsApp Web search input.");
+			}
+			await sleepAbortable(3_500, options.signal);
 
 		const globalRows = await page
 			.evaluate((limit: number) => {
@@ -1304,7 +1380,9 @@ export async function searchWhatsAppWebMessages(options: {
 				text: r.snippet,
 			})),
 		};
-	});
+		},
+		options.signal,
+	);
 }
 
 /**
@@ -1315,6 +1393,7 @@ export async function sendWhatsAppWebMessage(options: {
 	profileDir: string;
 	chat: string;
 	text: string;
+	signal?: AbortSignal;
 }): Promise<{ chatName: string; sent: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		throw new Error(
@@ -1325,31 +1404,35 @@ export async function sendWhatsAppWebMessage(options: {
 	if (!messageText) {
 		throw new Error("Missing message text to send via WhatsApp Web.");
 	}
-	return withWhatsAppWebPage(options.profileDir, async page => {
-		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-		const composer =
-			(await page.$('#main footer [contenteditable="true"][role="textbox"]')) ??
-			(await page.$('#main [contenteditable="true"][data-tab="10"]')) ??
-			(await page.$('#main footer div[contenteditable="true"]'));
-		if (!composer) {
-			throw new Error(`Could not find message composer box for WhatsApp chat "${chatName}".`);
-		}
-		await composer.click();
-		const lines = messageText.split(/\r?\n/);
-		for (let i = 0; i < lines.length; i++) {
-			if (lines[i]) {
-				await page.keyboard.type(lines[i]!, { delay: 10 });
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			const composer =
+				(await page.$('#main footer [contenteditable="true"][role="textbox"]')) ??
+				(await page.$('#main [contenteditable="true"][data-tab="10"]')) ??
+				(await page.$('#main footer div[contenteditable="true"]'));
+			if (!composer) {
+				throw new Error(`Could not find message composer box for WhatsApp chat "${chatName}".`);
 			}
-			if (i < lines.length - 1) {
-				await page.keyboard.down("Shift");
-				await page.keyboard.press("Enter");
-				await page.keyboard.up("Shift");
+			await composer.click();
+			const lines = messageText.split(/\r?\n/);
+			for (let i = 0; i < lines.length; i++) {
+				if (lines[i]) {
+					await page.keyboard.type(lines[i]!, { delay: 10 });
+				}
+				if (i < lines.length - 1) {
+					await page.keyboard.down("Shift");
+					await page.keyboard.press("Enter");
+					await page.keyboard.up("Shift");
+				}
 			}
-		}
-		await page.keyboard.press("Enter");
-		await new Promise(r => setTimeout(r, 1_500));
-		return { chatName, sent: true };
-	});
+			await page.keyboard.press("Enter");
+			await sleepAbortable(1_500, options.signal);
+			return { chatName, sent: true };
+		},
+		options.signal,
+	);
 }
 
 /**
@@ -1361,6 +1444,7 @@ export async function sendWhatsAppWebFile(options: {
 	chat: string;
 	filePath: string;
 	caption?: string;
+	signal?: AbortSignal;
 }): Promise<{ chatName: string; fileName: string; sent: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		throw new Error(
@@ -1373,59 +1457,63 @@ export async function sendWhatsAppWebFile(options: {
 	const fileName = path.basename(options.filePath);
 	const isMedia = /\.(png|jpe?g|webp|gif|mp4|mov)$/i.test(fileName);
 
-	return withWhatsAppWebPage(options.profileDir, async page => {
-		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-		const attachBtn =
-			(await page.$('#main footer button[aria-label*="Attach" i]')) ??
-			(await page.$('#main footer [title="Attach"]')) ??
-			(await page.$('#main footer [data-icon="plus"]')) ??
-			(await page.$('#main footer [data-icon="clip"]'));
-		if (!attachBtn) {
-			throw new Error(`Could not find Attach button in WhatsApp chat "${chatName}".`);
-		}
-		await attachBtn.click();
-		await page.waitForSelector('input[type="file"]', { timeout: 6_000 });
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			const attachBtn =
+				(await page.$('#main footer button[aria-label*="Attach" i]')) ??
+				(await page.$('#main footer [title="Attach"]')) ??
+				(await page.$('#main footer [data-icon="plus"]')) ??
+				(await page.$('#main footer [data-icon="clip"]'));
+			if (!attachBtn) {
+				throw new Error(`Could not find Attach button in WhatsApp chat "${chatName}".`);
+			}
+			await attachBtn.click();
+			await page.waitForSelector('input[type="file"]', { timeout: 6_000 });
 
-		const fileInputs = await page.$$('input[type="file"]');
-		if (fileInputs.length === 0) {
-			throw new Error("Could not find file upload input in WhatsApp Web.");
-		}
-		let chosenInput = fileInputs[0]!;
-		if (fileInputs.length > 1) {
-			for (const inp of fileInputs) {
-				const accept = await page.evaluate(el => (el.getAttribute("accept") ?? "").toLowerCase(), inp);
-				if (isMedia && accept.includes("image")) {
-					chosenInput = inp;
-					break;
-				}
-				if (!isMedia && (accept === "*" || !accept || !accept.includes("image"))) {
-					chosenInput = inp;
-					break;
+			const fileInputs = await page.$$('input[type="file"]');
+			if (fileInputs.length === 0) {
+				throw new Error("Could not find file upload input in WhatsApp Web.");
+			}
+			let chosenInput = fileInputs[0]!;
+			if (fileInputs.length > 1) {
+				for (const inp of fileInputs) {
+					const accept = await page.evaluate(el => (el.getAttribute("accept") ?? "").toLowerCase(), inp);
+					if (isMedia && accept.includes("image")) {
+						chosenInput = inp;
+						break;
+					}
+					if (!isMedia && (accept === "*" || !accept || !accept.includes("image"))) {
+						chosenInput = inp;
+						break;
+					}
 				}
 			}
-		}
-		await (chosenInput as { uploadFile: (p: string) => Promise<void> }).uploadFile(options.filePath);
+			await (chosenInput as { uploadFile: (p: string) => Promise<void> }).uploadFile(options.filePath);
 
-		const sendBtn = await page
-			.waitForSelector(
-				'button[aria-label="Send" i], [role="button"][aria-label="Send" i], [data-icon="send"], [data-icon="wds-ic-send-filled"]',
-				{ timeout: 12_000 },
-			)
-			.catch(() => null);
-		if (!sendBtn) {
-			throw new Error(`Timed out waiting for WhatsApp Web send preview for "${fileName}".`);
-		}
-		if (options.caption?.trim()) {
-			const capBox = await page.$('div[aria-label*="Add a caption" i], div[aria-placeholder*="caption" i], div[contenteditable="true"]');
-			if (capBox) {
-				await capBox.click().catch(() => {});
-				await page.keyboard.type(options.caption.trim(), { delay: 10 });
+			const sendBtn = await page
+				.waitForSelector(
+					'button[aria-label="Send" i], [role="button"][aria-label="Send" i], [data-icon="send"], [data-icon="wds-ic-send-filled"]',
+					{ timeout: 12_000 },
+				)
+				.catch(() => null);
+			if (!sendBtn) {
+				throw new Error(`Timed out waiting for WhatsApp Web send preview for "${fileName}".`);
 			}
-		}
-		await sendBtn.click();
-		await new Promise(r => setTimeout(r, 2_500));
-		return { chatName, fileName, sent: true };
-	});
+			if (options.caption?.trim()) {
+				const capBox = await page.$('div[aria-label*="Add a caption" i], div[aria-placeholder*="caption" i], div[contenteditable="true"]');
+				if (capBox) {
+					await capBox.click().catch(() => {});
+					await page.keyboard.type(options.caption.trim(), { delay: 10 });
+				}
+			}
+			await sendBtn.click();
+			await sleepAbortable(2_500, options.signal);
+			return { chatName, fileName, sent: true };
+		},
+		options.signal,
+	);
 }
 
 /**
@@ -1434,15 +1522,20 @@ export async function sendWhatsAppWebFile(options: {
 export async function markWhatsAppWebChatRead(options: {
 	profileDir: string;
 	chat: string;
+	signal?: AbortSignal;
 }): Promise<{ chatName: string; markedRead: boolean }> {
 	if (!isWhatsAppWebLinked(options.profileDir)) {
 		throw new Error(
 			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
 		);
 	}
-	return withWhatsAppWebPage(options.profileDir, async page => {
-		const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
-		await new Promise(r => setTimeout(r, 1_500));
-		return { chatName, markedRead: true };
-	});
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			await sleepAbortable(1_500, options.signal);
+			return { chatName, markedRead: true };
+		},
+		options.signal,
+	);
 }

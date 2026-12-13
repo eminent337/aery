@@ -8,6 +8,8 @@
  * - trustedWorkspaces isolation
  */
 
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ParsedPermissionRule, PermissionAction, PermissionEvaluationResult, WorkspaceTrustConfig } from "./types";
 
@@ -63,6 +65,57 @@ export class PermissionEngine {
 	 */
 	public hasRestrictions(): boolean {
 		return this.rules.length > 0 || !this.allowNonWorkspaceAccess;
+	}
+
+	/**
+	 * Load permission ACLs from standard workspace/global files if present:
+	 * 1. <workspace>/.aery/permissions.json
+	 * 2. <workspace>/.agents/permissions.json
+	 * 3. ~/.aery/permissions.json
+	 */
+	public async loadFromWorkspace(workspaceDir?: string): Promise<string[]> {
+		const candidates: string[] = [path.join(os.homedir(), ".aery", "permissions.json")];
+		if (workspaceDir) {
+			candidates.unshift(path.join(workspaceDir, ".agents", "permissions.json"));
+			candidates.unshift(path.join(workspaceDir, ".aery", "permissions.json"));
+		}
+
+		const loadedFiles: string[] = [];
+		const mergedAllow: string[] = [];
+		const mergedDeny: string[] = [];
+		const mergedTrusted: string[] = [];
+		let allowNonWorkspace: boolean | undefined;
+
+		for (const filePath of candidates) {
+			if (!fs.existsSync(filePath)) continue;
+			try {
+				const raw = await fs.promises.readFile(filePath, "utf8");
+				const parsed = JSON.parse(raw) as WorkspaceTrustConfig;
+				if (!parsed || typeof parsed !== "object") continue;
+				if (Array.isArray(parsed.permissions?.allow)) mergedAllow.push(...parsed.permissions.allow);
+				if (Array.isArray(parsed.permissions?.deny)) mergedDeny.push(...parsed.permissions.deny);
+				if (Array.isArray(parsed.trustedWorkspaces)) mergedTrusted.push(...parsed.trustedWorkspaces);
+				if (typeof parsed.allowNonWorkspaceAccess === "boolean") {
+					allowNonWorkspace = parsed.allowNonWorkspaceAccess;
+				}
+				loadedFiles.push(filePath);
+			} catch {
+				// Ignore malformed permissions.json rather than crashing startup
+			}
+		}
+
+		if (loadedFiles.length > 0) {
+			this.configure({
+				trustedWorkspaces: mergedTrusted,
+				allowNonWorkspaceAccess: allowNonWorkspace ?? true,
+				permissions: {
+					allow: mergedAllow,
+					deny: mergedDeny,
+				},
+			});
+		}
+
+		return loadedFiles;
 	}
 
 	/**
