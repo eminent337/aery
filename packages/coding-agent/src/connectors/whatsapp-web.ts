@@ -989,7 +989,7 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 	}
 
 	await page.waitForSelector('#main header, #main [role="row"]', { timeout: 15_000 }).catch(() => {});
-	await new Promise(r => setTimeout(r, 1_500));
+	await new Promise(r => setTimeout(r, 450));
 
 	const headerTitle = await page
 		.evaluate(() => {
@@ -1345,13 +1345,49 @@ function materializeScrapedMessages(
 	});
 }
 
-async function waitForVisibleImagesToHydrate(page: Page, timeoutMs = 4_000): Promise<void> {
+/**
+ * Expand any collapsed "Read more" buttons inside `#main` so long WhatsApp messages
+ * are scraped in full without truncation.
+ */
+async function expandReadMoreInMainChat(page: Page): Promise<void> {
+	const clicked = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const main = doc.querySelector("#main");
+			if (!main) return 0;
+			let count = 0;
+			const candidates = Array.from(
+				main.querySelectorAll('span.read-more-button, button, [role="button"], span, a') as Iterable<any>,
+			);
+			for (const el of candidates) {
+				const txt = String(el.textContent ?? "").trim();
+				if (!/^read more$/i.test(txt)) continue;
+				const r = el.getBoundingClientRect?.();
+				if (!r || r.width <= 0 || r.height <= 0) continue;
+				if (typeof el.click === "function") {
+					el.click();
+					count += 1;
+				}
+			}
+			return count;
+		})
+		.catch(() => 0);
+	if (clicked > 0) {
+		await new Promise(r => setTimeout(r, 180));
+	}
+}
+
+async function waitForVisibleImagesToHydrate(
+	page: Page,
+	timeoutMs = 3_000,
+	targetDateUs?: string,
+): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	let clickedAny = false;
 
 	while (Date.now() < deadline) {
 		const status = await page
-			.evaluate(() => {
+			.evaluate((onlyDateUs: string) => {
 				const doc = document as any;
 				const main = doc.querySelector("#main");
 				if (!main) return { pendingCount: 0, triggeredDownload: false };
@@ -1361,6 +1397,10 @@ async function waitForVisibleImagesToHydrate(page: Page, timeoutMs = 4_000): Pro
 				let triggeredDownload = false;
 
 				for (const row of rows) {
+					if (onlyDateUs) {
+						const meta = String(row.querySelector?.("[data-pre-plain-text]")?.getAttribute?.("data-pre-plain-text") ?? "");
+						if (meta && !meta.includes(onlyDateUs)) continue;
+					}
 					const hasMediaOtherThanPhoto = Boolean(
 						row.querySelector?.(
 							'[aria-label*="Voice message" i], [data-icon="audio-play"], audio, [aria-label*="Play video" i], [data-icon="media-play"], video, [data-icon*="document" i]',
@@ -1401,7 +1441,7 @@ async function waitForVisibleImagesToHydrate(page: Page, timeoutMs = 4_000): Pro
 				}
 
 				return { pendingCount, triggeredDownload };
-			})
+			}, targetDateUs ?? "")
 			.catch(() => ({ pendingCount: 0, triggeredDownload: false }));
 
 		if (status.triggeredDownload) clickedAny = true;
@@ -1417,17 +1457,27 @@ async function readMainChatHistoryIncremental(
 	maxCount: number,
 	signal?: AbortSignal,
 	stopBeforeIsoDate?: string,
+	options?: { skipImageHydration?: boolean },
 ): Promise<WhatsAppCachedMessage[]> {
 	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
 	const seenKeys = new Set<string>();
 	let collected: WhatsAppCachedMessage[] = [];
 	const maxScrollSteps = stopBeforeIsoDate ? 12 : maxCount <= 15 ? 2 : 10;
+	const targetDateUs = stopBeforeIsoDate
+		? (() => {
+				const [y, m, d] = stopBeforeIsoDate.split("-").map(Number);
+				return `${m}/${d}/${y}`;
+			})()
+		: undefined;
 
 	let sawTargetDateStep = -1;
 	for (let step = 0; step <= maxScrollSteps; step++) {
 		throwIfWhatsAppAborted(signal);
-		await waitForVisibleImagesToHydrate(page, 4_000);
+		if (!options?.skipImageHydration) {
+			await waitForVisibleImagesToHydrate(page, 3_000, targetDateUs);
+		}
 		throwIfWhatsAppAborted(signal);
+		await expandReadMoreInMainChat(page);
 		const rawBatch = await scrapeVisibleMainChatMessages(page);
 		const unseen = rawBatch.filter(item => {
 			if (seenKeys.has(item.dedupKey)) return false;
@@ -1569,7 +1619,7 @@ async function searchInsideMainChatDrawer(
 		await page.keyboard.type(query, { delay: 20 });
 		await page.keyboard.press("Enter");
 
-		const deadline = Date.now() + 4_500;
+		const deadline = Date.now() + 2_200;
 		let rows: Array<{ dateLabel: string; text: string }> = [];
 		while (Date.now() < deadline) {
 			throwIfWhatsAppAborted(signal);
@@ -1701,6 +1751,10 @@ async function waitForMainChatMessagesSync(
 		if (state.clicked) clickedOlder = true;
 		const elapsedMs = Date.now() - startedAt;
 		if (state.count > 0) {
+			// Fast path for warm already-loaded chats: if >= 6 messages are already rendered and not syncing, return immediately.
+			if (prevCount === -1 && state.count >= 6 && !state.syncing) {
+				return;
+			}
 			stableReads = state.count === prevCount ? stableReads + 1 : 0;
 			prevCount = state.count;
 			const isSparse = state.count <= 3;
@@ -1879,12 +1933,14 @@ export async function readWhatsAppWebMessages(options: {
 			}
 
 			const scanDepth = hasFilters ? Math.max(maxCount * 3, 60) : maxCount;
+			const skipImageHydration = Boolean(options.query?.trim() && !options.mediaOnly);
 			const rawMessages = await readMainChatHistoryIncremental(
 				page,
 				matchedName,
 				scanDepth,
 				options.signal,
 				parsedDate?.isoDate,
+				{ skipImageHydration },
 			);
 			const messages = hasFilters
 				? filterWhatsAppMessages(rawMessages, {
