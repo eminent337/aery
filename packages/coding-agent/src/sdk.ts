@@ -2134,9 +2134,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const memoryBackend = resolveMemoryBackend(settings);
 			const memoryInstructions = await memoryBackend.buildDeveloperInstructions(agentDir, settings, session);
 
-			// Build combined append prompt: memory instructions + MCP server instructions
+			// Build combined append prompt: memory instructions + connected local integrations + MCP server instructions
 			const serverInstructions = mcpManager?.getServerInstructions();
 			let appendPrompt: string | undefined = memoryInstructions ?? undefined;
+			if (linkedLocalConnectorNames.size > 0) {
+				const connectedList = Array.from(linkedLocalConnectorNames).join(", ");
+				const connectedNote =
+					`## Connected Local Integrations\n\n` +
+					`The following local integrations are ALREADY linked on this machine and their tools are active right now: ${connectedList}. ` +
+					`Call them directly when asked (never claim you lack access to them).`;
+				appendPrompt = appendPrompt ? `${appendPrompt}\n\n${connectedNote}` : connectedNote;
+			}
 			if (serverInstructions && serverInstructions.size > 0) {
 				const parts: string[] = [];
 				if (appendPrompt) parts.push(appendPrompt);
@@ -2268,6 +2276,46 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 
+		// Auto-detect locally linked connectors (WhatsApp, Gmail, Colab, Vault) so Aery
+		// knows on turn 1 that they are connected and never refuses with "I don't have access".
+		const linkedLocalConnectorNames = new Set<string>();
+		if (options.toolNames === undefined) {
+			const hasWhatsApp =
+				fs.existsSync(path.join(agentDir, "whatsapp-web-profile", ".linked")) ||
+				fs.existsSync(path.join(agentDir, "whatsapp-auth", "creds.json"));
+			const hasGmail =
+				fs.existsSync(path.join(agentDir, "gmail-credentials.json")) ||
+				fs.existsSync(path.join(agentDir, "gmail-accounts.json")) ||
+				fs.existsSync(path.join(agentDir, "gmail-browser-profile", ".linked"));
+			const hasColab =
+				fs.existsSync(path.join(agentDir, "colab-browser-profile", ".linked")) ||
+				fs.existsSync(path.join(agentDir, "colab-auth.json"));
+			const hasVault =
+				fs.existsSync(path.join(agentDir, "vault.enc")) ||
+				fs.existsSync(path.join(agentDir, "vault.json"));
+			if (hasWhatsApp) linkedLocalConnectorNames.add("whatsapp");
+			if (hasGmail) linkedLocalConnectorNames.add("gmail");
+			if (hasColab) linkedLocalConnectorNames.add("colab");
+			if (hasVault) linkedLocalConnectorNames.add("vault");
+
+			for (const connectorName of linkedLocalConnectorNames) {
+				if (!toolRegistry.has(connectorName)) {
+					const lazyLoader = wrappedLazyToolLoaders.get(connectorName);
+					if (lazyLoader) {
+						try {
+							const loaded = await lazyLoader.load();
+							if (loaded) {
+								toolRegistry.set(connectorName, loaded);
+							}
+						} catch {}
+					}
+				}
+				if (toolRegistry.has(connectorName) && !initialToolNames.includes(connectorName)) {
+					initialToolNames.push(connectorName);
+				}
+			}
+		}
+
 		// When tools.discoveryMode === "all", hide non-essential built-in discoverable tools
 		// from the initial set unless they were explicitly requested or restored from persistence.
 		// The model finds them via search_tool_bm25 and activates them on demand.
@@ -2289,6 +2337,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!tool?.loadMode) return true; // not a built-in — leave MCP/custom/extension to existing logic
 				if (tool.loadMode === "essential") return true;
 				if (essentialBuiltinNames.has(name)) return true;
+				if (linkedLocalConnectorNames.has(name)) return true;
 				if (explicitlyRequestedToolNames.has(name)) return true;
 				if (restoredDiscoveredNames.has(name)) return true;
 				return false;

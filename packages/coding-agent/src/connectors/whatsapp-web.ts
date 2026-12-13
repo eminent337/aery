@@ -1423,6 +1423,7 @@ async function readMainChatHistoryIncremental(
 	let collected: WhatsAppCachedMessage[] = [];
 	const maxScrollSteps = stopBeforeIsoDate ? 12 : maxCount <= 15 ? 2 : 10;
 
+	let sawTargetDateStep = -1;
 	for (let step = 0; step <= maxScrollSteps; step++) {
 		throwIfWhatsAppAborted(signal);
 		await waitForVisibleImagesToHydrate(page, 4_000);
@@ -1438,15 +1439,25 @@ async function readMainChatHistoryIncremental(
 			collected = step === 0 ? converted : [...converted, ...collected];
 		}
 		if (stopBeforeIsoDate && collected.length > 0) {
-			// Early-stop scrolling as soon as the oldest scraped message is strictly earlier than the target date.
+			// Early-stop scrolling as soon as we pass the target date OR have already seen the target date
+			// and checked at most 1 scroll above it (prevents over-scrolling through unrelated earlier dates).
 			let oldestIso: string | undefined;
+			let hasTargetDate = false;
 			for (const msg of collected) {
 				const parsed = extractCalendarDateFromMessageText(msg.text);
-				if (parsed && (!oldestIso || parsed.isoDate < oldestIso)) {
+				if (!parsed) continue;
+				if (parsed.isoDate === stopBeforeIsoDate) hasTargetDate = true;
+				if (!oldestIso || parsed.isoDate < oldestIso) {
 					oldestIso = parsed.isoDate;
 				}
 			}
+			if (hasTargetDate && sawTargetDateStep < 0) {
+				sawTargetDateStep = step;
+			}
 			if (oldestIso && oldestIso < stopBeforeIsoDate) {
+				break;
+			}
+			if (sawTargetDateStep >= 0 && step >= sawTargetDateStep + 1) {
 				break;
 			}
 		}
@@ -1714,6 +1725,116 @@ async function waitForMainChatMessagesSync(
  * requested chat/group/`@username`, scrape its visible previous message history
  * (scrolling up automatically when `limit > 15`), and close without caching any other chat.
  */
+/**
+ * Try WhatsApp Web's native in-chat Jump-to-Date calendar picker inside the
+ * `#main header` search drawer so older dates can be reached without scrolling
+ * through every intermediate day. Returns `true` if the jump succeeded.
+ */
+async function jumpToDateInMainChat(
+	page: Page,
+	target: ParsedCalendarDate,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	throwIfWhatsAppAborted(signal);
+	// If target date is already visible in #main, no jump needed
+	const alreadyVisible = await page
+		.evaluate((iso: string) => {
+			const doc = document as any;
+			const main = doc.querySelector("#main");
+			if (!main) return false;
+			const metas = Array.from(main.querySelectorAll("[data-pre-plain-text]")) as any[];
+			const [y, m, d] = iso.split("-").map(Number);
+			const usDate = `${m}/${d}/${y}`;
+			return metas.some(el => String(el.getAttribute?.("data-pre-plain-text") ?? "").includes(usDate));
+		}, target.isoDate)
+		.catch(() => false);
+	if (alreadyVisible) return true;
+
+	const openedSearch = await page
+		.evaluate(() => {
+			const doc = document as any;
+			const header = doc.querySelector("#main header");
+			if (!header) return false;
+			const btn =
+				header.querySelector('button[aria-label*="Search" i]') ??
+				header.querySelector('[role="button"][aria-label*="Search" i]') ??
+				header.querySelector('[data-icon="search-alt"]')?.closest?.('button, [role="button"]') ??
+				header.querySelector('[data-icon="search"]')?.closest?.('button, [role="button"]');
+			if (!btn || typeof btn.click !== "function") return false;
+			btn.click();
+			return true;
+		})
+		.catch(() => false);
+	if (!openedSearch) return false;
+
+	await sleepAbortable(450, signal);
+	try {
+		const clickedCal = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const candidates = Array.from(
+					doc.querySelectorAll('button, [role="button"], [data-icon*="calendar" i], [data-icon*="date" i]'),
+				) as any[];
+				for (const el of candidates) {
+					if (el.closest?.("#side") || el.closest?.("#main footer")) continue;
+					const aria = String(el.getAttribute?.("aria-label") ?? el.getAttribute?.("title") ?? "").toLowerCase();
+					const icon = String(el.getAttribute?.("data-icon") ?? "").toLowerCase();
+					const r = el.getBoundingClientRect?.();
+					if (!r || r.left < 420 || r.top > 260 || r.width < 12) continue;
+					if (aria.includes("date") || aria.includes("calendar") || icon.includes("calendar") || icon.includes("date")) {
+						const btn = el.closest?.('button, [role="button"]') ?? el;
+						if (typeof btn.click === "function") {
+							btn.click();
+							return true;
+						}
+					}
+				}
+				return false;
+			})
+			.catch(() => false);
+		if (!clickedCal) return false;
+
+		await sleepAbortable(450, signal);
+		const picked = await page
+			.evaluate((dayNum: number) => {
+				const doc = document as any;
+				const dayBtns = Array.from(doc.querySelectorAll('button, [role="gridcell"], [role="button"]')) as any[];
+				for (const el of dayBtns) {
+					const r = el.getBoundingClientRect?.();
+					if (!r || r.left < 300 || r.width < 16 || r.width > 64 || r.height < 16 || r.height > 64) continue;
+					if (String(el.textContent ?? "").trim() === String(dayNum) && !el.disabled && el.getAttribute?.("aria-disabled") !== "true") {
+						if (typeof el.click === "function") {
+							el.click();
+							return true;
+						}
+					}
+				}
+				return false;
+			}, target.day)
+			.catch(() => false);
+
+		if (picked) {
+			await sleepAbortable(900, signal);
+		}
+		return picked;
+	} finally {
+		await page.keyboard.press("Escape").catch(() => {});
+		await page
+			.evaluate(() => {
+				const doc = document as any;
+				const closeBtns = Array.from(doc.querySelectorAll('button[aria-label="Close" i], [role="button"][aria-label="Close" i]')) as any[];
+				for (const b of closeBtns) {
+					const r = b.getBoundingClientRect?.();
+					if (r && r.left > 420 && r.top < 140 && typeof b.click === "function") {
+						b.click();
+						break;
+					}
+				}
+			})
+			.catch(() => {});
+	}
+}
+
 export async function readWhatsAppWebMessages(options: {
 	profileDir: string;
 	chat: string;
@@ -1751,6 +1872,10 @@ export async function readWhatsAppWebMessages(options: {
 				if (nativeHits && nativeHits.length > 0) {
 					return { chatName: matchedName, messages: nativeHits.slice(-maxCount) };
 				}
+			}
+
+			if (parsedDate) {
+				await jumpToDateInMainChat(page, parsedDate, options.signal).catch(() => false);
 			}
 
 			const scanDepth = hasFilters ? Math.max(maxCount * 3, 60) : maxCount;
