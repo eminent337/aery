@@ -1168,13 +1168,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// work continues so caches still warm.
 	const raceWithDeadline = async <T>(name: string, work: Promise<T>): Promise<T | undefined> => {
 		let timedOut = false;
-		const result = await Promise.race([
-			work,
-			Bun.sleep(STARTUP_SCAN_DEADLINE_MS).then(() => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeoutPromise = new Promise<undefined>(resolve => {
+			timer = setTimeout(() => {
 				timedOut = true;
-				return undefined;
-			}),
-		]);
+				resolve(undefined);
+			}, STARTUP_SCAN_DEADLINE_MS);
+			timer.unref?.();
+		});
+		let result: T | undefined;
+		try {
+			result = await Promise.race([work, timeoutPromise]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
 		if (timedOut) {
 			logger.warn("Startup scan exceeded deadline; deferring to system prompt fallback", {
 				name,

@@ -34,6 +34,12 @@ const invokeSubagentSchema = z.object({
 		.describe(
 			"Workspace mode. 'inherit' shares parent workspace. 'branch' creates an isolated git worktree copy. 'share' shares the underlying repo. 'microvm' runs with hardware microVM isolation for untrusted execution.",
 		),
+	Wait: z
+		.boolean()
+		.optional()
+		.describe(
+			"When true, wait for the subagent to finish and return its final output directly instead of returning immediately in the background. Defaults to true for read-only 'verifier' subagents and false for other types.",
+		),
 });
 
 export type InvokeSubagentParams = z.infer<typeof invokeSubagentSchema>;
@@ -73,6 +79,7 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 		const role = params.Role;
 		const model = params.Model ?? "inherit";
 		const workspace = params.Workspace ?? "inherit";
+		const shouldWait = params.Wait ?? typeName.toLowerCase() === "verifier";
 
 		const parentId = this.session?.getAgentId?.() ?? undefined;
 		const cwd = this.session?.cwd;
@@ -84,6 +91,7 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 			Prompt: params.Prompt,
 			Model: params.Model,
 			Workspace: params.Workspace,
+			wait: shouldWait,
 			parentId: parentId || undefined,
 			parentModel: parentModel || undefined,
 			cwd: cwd || undefined,
@@ -97,8 +105,50 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 				? `\`${launchResult.resolvedModel}\` *(tier: ${model})*`
 				: `\`${launchResult.resolvedModel}\``;
 
+		if (launchResult.completed) {
+			const statusLabel = launchResult.status ?? "completed";
+			const resultLines = [
+				`Subagent completed (${statusLabel}).`,
+				``,
+				`| Field | Value |`,
+				`| :--- | :--- |`,
+				`| **conversationId** | \`${launchResult.conversationId}\` |`,
+				`| **TypeName** | ${typeName} |`,
+				`| **Role** | ${role} |`,
+				`| **Model** | ${modelDisplay} |`,
+				`| **Workspace** | ${workspace} |`,
+				`| **Log** | \`${launchResult.logAbsoluteUri}\` |`,
+				``,
+				`### Subagent Output`,
+				``,
+				launchResult.output || "Task completed.",
+			];
+			return {
+				content: [{ type: "text", text: resultLines.join("\n") }],
+				details: {
+					conversationId: launchResult.conversationId,
+					logAbsoluteUri: launchResult.logAbsoluteUri,
+					workspaceUris: launchResult.workspaceUris,
+					typeName,
+					role,
+					model,
+					resolvedModel: launchResult.resolvedModel,
+					workspace,
+					description,
+					completed: true,
+					status: statusLabel,
+					output: launchResult.output,
+				},
+			};
+		}
+
+		const statusBanner =
+			launchResult.status === "timeout"
+				? launchResult.output || "Subagent is still running in the background."
+				: "Subagent launched successfully.";
+
 		const resultLines = [
-			`Subagent launched successfully.`,
+			statusBanner,
 			``,
 			`| Field | Value |`,
 			`| :--- | :--- |`,
@@ -127,6 +177,7 @@ export class InvokeSubagentTool implements AgentTool<typeof invokeSubagentSchema
 				resolvedModel: launchResult.resolvedModel,
 				workspace,
 				description,
+				...(launchResult.status ? { status: launchResult.status, completed: false } : {}),
 			},
 		};
 	}

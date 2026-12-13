@@ -75,6 +75,11 @@ export interface SubagentLaunchOptions {
 	customTools?: string[];
 	cwd?: string;
 	mock?: boolean;
+	/** Wait for the subagent to complete and return its output directly on launchResult. */
+	wait?: boolean;
+	Wait?: boolean;
+	/** Timeout in ms when waiting for synchronous subagent completion (default 90s). */
+	waitTimeoutMs?: number;
 	sessionCreator?: (options: any) => Promise<{ session: any }>;
 	acpClient?: import("../acp/client").AcpClient;
 }
@@ -84,6 +89,9 @@ export interface SubagentLaunchResult {
 	logAbsoluteUri: string;
 	workspaceUris: string[];
 	resolvedModel: string;
+	completed?: boolean;
+	status?: "completed" | "error" | "aborted" | "timeout" | "running";
+	output?: string;
 }
 
 export const SUBAGENT_MODEL_TIERS: Record<string, string> = {
@@ -246,6 +254,8 @@ function normalizeLaunchOptions(options: SubagentLaunchOptions) {
 	const parentModel = options.parentModel;
 	const customTools = options.customTools;
 	const mock = options.mock;
+	const wait = Boolean(options.wait ?? options.Wait);
+	const waitTimeoutMs = options.waitTimeoutMs ?? 90_000;
 	return {
 		typeName,
 		role,
@@ -257,6 +267,8 @@ function normalizeLaunchOptions(options: SubagentLaunchOptions) {
 		parentModel,
 		customTools,
 		mock,
+		wait,
+		waitTimeoutMs,
 	};
 }
 
@@ -321,6 +333,56 @@ function wireAgentEndEvent(registry: AgentRegistry, conversationId: string, sess
 	}
 }
 
+function extractSubagentOutput(session: any): string {
+	try {
+		if (typeof session?.getLastAssistantText === "function") {
+			const text = session.getLastAssistantText();
+			if (typeof text === "string" && text.trim().length > 0) return text;
+		}
+		if (typeof session?.getLastAssistantMessage === "function") {
+			const msg = session.getLastAssistantMessage();
+			if (msg) {
+				if (typeof msg.content === "string" && msg.content.trim().length > 0) return msg.content;
+				if (Array.isArray(msg.content)) {
+					const joined = msg.content
+						.filter((b: any) => b?.type === "text" && typeof b.text === "string")
+						.map((b: any) => b.text)
+						.join("\n")
+						.trim();
+					if (joined.length > 0) return joined;
+				}
+			}
+		}
+		const fallback = (session as any)?.lastAssistantText;
+		if (typeof fallback === "string" && fallback.trim().length > 0) return fallback;
+	} catch {}
+	return "Task completed.";
+}
+
+async function awaitSubagentWithTimeout(
+	execPromise: Promise<{ status: "completed" | "error" | "aborted"; output: string }>,
+	timeoutMs: number,
+): Promise<{ completed: boolean; status: "completed" | "error" | "aborted" | "timeout"; output: string }> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			execPromise.then(r => ({ completed: true, status: r.status, output: r.output })),
+			new Promise<{ completed: boolean; status: "timeout"; output: string }>(resolve => {
+				timer = setTimeout(() => {
+					resolve({
+						completed: false,
+						status: "timeout",
+						output: `Subagent still running after ${timeoutMs}ms; use send_message or manage_subagents to inspect progress.`,
+					});
+				}, timeoutMs);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
+
 export class SubagentRunner {
 	constructor(
 		private readonly registry: AgentRegistry = AgentRegistry.global(),
@@ -364,8 +426,25 @@ export class SubagentRunner {
 		// wireAgentEndEvent only listens for terminal agent_end without duplicate subscriptions.
 		wireAgentEndEvent(this.registry, conversationId, session);
 
+		let execPromise: Promise<{ status: "completed" | "error" | "aborted"; output: string }> | undefined;
 		if (opts.prompt && typeof session?.prompt === "function") {
-			this.runBackgroundExecution(conversationId, session, { ...opts, cwd: effectiveCwd });
+			execPromise = this.runBackgroundExecution(conversationId, session, { ...opts, cwd: effectiveCwd });
+		}
+
+		if (opts.wait && execPromise) {
+			const awaited = await awaitSubagentWithTimeout(execPromise, opts.waitTimeoutMs);
+			if (awaited.completed) {
+				await session.dispose().catch(() => {});
+			}
+			return {
+				conversationId,
+				logAbsoluteUri,
+				workspaceUris,
+				resolvedModel,
+				completed: awaited.completed,
+				status: awaited.status,
+				output: awaited.output,
+			};
 		}
 
 		return {
@@ -377,14 +456,15 @@ export class SubagentRunner {
 	}
 
 	/**
-	 * Run subagent prompt in background and trigger reactive wakeup upon completion or failure.
+	 * Run subagent prompt and return terminal outcome; when `opts.wait` is false/unset,
+	 * delivers reactive wakeup to parent upon completion or failure.
 	 */
 	runBackgroundExecution(
 		conversationId: string,
 		session: any,
-		opts: { prompt?: string; parentId?: string; role?: string; cwd?: string },
-	): void {
-		void (async () => {
+		opts: { prompt?: string; parentId?: string; role?: string; cwd?: string; wait?: boolean },
+	): Promise<{ status: "completed" | "error" | "aborted"; output: string }> {
+		return (async (): Promise<{ status: "completed" | "error" | "aborted"; output: string }> => {
 			if (session) {
 				(session as any).__sentParentMessage = false;
 			}
@@ -398,38 +478,34 @@ export class SubagentRunner {
 
 				// Check if subagent already notified the parent during this turn
 				const alreadyNotified = (session as any)?.__sentParentMessage === true;
+				let finalOutput = extractSubagentOutput(session);
 
-				if (!alreadyNotified) {
+				// Parallel Two-Stage QA Review check if code diff is present
+				try {
+					const diff = await collectSubagentDiff(session, opts.cwd);
+					if (diff && typeof diff === "string" && diff.trim().length > 0) {
+						const qaResult = await runSubagentQaReviews({
+							subagentId: conversationId,
+							role: opts.role ?? "Subagent",
+							prompt: opts.prompt ?? "",
+							diff,
+						});
+						const badge = qaResult.approved ? "APPROVED" : "ISSUES_FLAGGED";
+						let qaNotice = `\n\n[Two-Stage QA Review: ${badge}]`;
+						const issues = [...qaResult.specReview.issues, ...qaResult.qualityReview.issues];
+						if (issues.length > 0) {
+							qaNotice += `\nIssues detected:\n- ${issues.join("\n- ")}`;
+						}
+						finalOutput = `${finalOutput || ""}${qaNotice}`;
+					}
+				} catch {
+					// QA review is non-blocking
+				}
+
+				if (!alreadyNotified && !opts.wait) {
 					const parentId = opts.parentId || MAIN_AGENT_ID;
 					const parentRef = this.registry.get(parentId);
 					const parentSession = parentRef?.session as any;
-
-					let finalOutput =
-						typeof session?.getLastAssistantText === "function"
-							? session.getLastAssistantText()
-							: ((session as any)?.lastAssistantText ?? "Task completed.");
-
-					// Parallel Two-Stage QA Review check if code diff is present
-					try {
-						const diff = await collectSubagentDiff(session, opts.cwd);
-						if (diff && typeof diff === "string" && diff.trim().length > 0) {
-							const qaResult = await runSubagentQaReviews({
-								subagentId: conversationId,
-								role: opts.role ?? "Subagent",
-								prompt: opts.prompt ?? "",
-								diff,
-							});
-							const badge = qaResult.approved ? "APPROVED" : "ISSUES_FLAGGED";
-							let qaNotice = `\n\n[Two-Stage QA Review: ${badge}]`;
-							const issues = [...qaResult.specReview.issues, ...qaResult.qualityReview.issues];
-							if (issues.length > 0) {
-								qaNotice += `\nIssues detected:\n- ${issues.join("\n- ")}`;
-							}
-							finalOutput = `${finalOutput || ""}${qaNotice}`;
-						}
-					} catch {
-						// QA review is non-blocking
-					}
 
 					if (parentSession && typeof parentSession.sendCustomMessage === "function") {
 						try {
@@ -450,7 +526,9 @@ export class SubagentRunner {
 						}
 					}
 				}
+				return { status: "completed", output: finalOutput };
 			} catch (error) {
+				const errText = error instanceof Error ? error.message : String(error);
 				const isAborted =
 					this.registry.get(conversationId)?.status === "aborted" ||
 					(error as any)?.name === "AbortError" ||
@@ -458,7 +536,7 @@ export class SubagentRunner {
 						.toLowerCase()
 						.includes("abort");
 
-				if (!isAborted) {
+				if (!isAborted && !opts.wait) {
 					const parentId = opts.parentId || MAIN_AGENT_ID;
 					const parentRef = this.registry.get(parentId);
 					const parentSession = parentRef?.session as any;
@@ -466,7 +544,7 @@ export class SubagentRunner {
 					if (parentSession && typeof parentSession.sendCustomMessage === "function") {
 						try {
 							const timestamp = new Date().toISOString();
-							const failureNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=${timestamp} sender=${conversationId} priority=MESSAGE_PRIORITY_HIGH content=Subagent terminated with error: ${error instanceof Error ? error.message : String(error)}\n</SYSTEM_MESSAGE>`;
+							const failureNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=${timestamp} sender=${conversationId} priority=MESSAGE_PRIORITY_HIGH content=Subagent terminated with error: ${errText}\n</SYSTEM_MESSAGE>`;
 							await parentSession.sendCustomMessage(
 								{
 									customType: "agent_message",
@@ -482,6 +560,7 @@ export class SubagentRunner {
 						}
 					}
 				}
+				return { status: isAborted ? "aborted" : "error", output: errText };
 			} finally {
 				const currentStatus = this.registry.get(conversationId)?.status;
 				if (currentStatus !== "aborted") {
@@ -582,8 +661,25 @@ export class SubagentRunner {
 				this.registry.attachSession(conversationId, session as any, logPath);
 				wireAgentEndEvent(this.registry, conversationId, session);
 
+				let openExec: Promise<{ status: "completed" | "error" | "aborted"; output: string }> | undefined;
 				if (opts.prompt) {
-					this.runBackgroundExecution(conversationId, session, opts);
+					openExec = this.runBackgroundExecution(conversationId, session, opts);
+				}
+
+				if (opts.wait && openExec) {
+					const awaited = await awaitSubagentWithTimeout(openExec, opts.waitTimeoutMs);
+					if (awaited.completed) {
+						await session.dispose().catch(() => {});
+					}
+					return {
+						conversationId,
+						logAbsoluteUri,
+						workspaceUris,
+						resolvedModel: "opencode-acp",
+						completed: awaited.completed,
+						status: awaited.status,
+						output: awaited.output,
+					};
 				}
 
 				return {
@@ -679,8 +775,25 @@ export class SubagentRunner {
 			this.registry.attachSession(conversationId, session, sessionFile);
 			wireAgentEndEvent(this.registry, conversationId, session);
 
+			let subExec: Promise<{ status: "completed" | "error" | "aborted"; output: string }> | undefined;
 			if (opts.prompt && typeof session?.prompt === "function") {
-				this.runBackgroundExecution(conversationId, session, opts);
+				subExec = this.runBackgroundExecution(conversationId, session, opts);
+			}
+
+			if (opts.wait && subExec) {
+				const awaited = await awaitSubagentWithTimeout(subExec, opts.waitTimeoutMs);
+				if (awaited.completed && typeof (session as any)?.dispose === "function") {
+					await (session as any).dispose().catch(() => {});
+				}
+				return {
+					conversationId,
+					logAbsoluteUri,
+					workspaceUris,
+					resolvedModel,
+					completed: awaited.completed,
+					status: awaited.status,
+					output: awaited.output,
+				};
 			}
 
 			return {

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createAgentSession, SessionManager, Settings } from "../../src";
+import { MCPManager } from "../../src/mcp/manager";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import { createMockSubagentSession, SubagentRunner } from "../../src/registry/subagent-runner";
 import {
 	claimPrewarmedWorktree,
 	cleanupPrewarmedWorktrees,
@@ -16,7 +19,9 @@ import {
 	DISCOVERABLE_BUILTIN_SPECS,
 } from "../../src/tools/registry";
 import { ConversationSearchTool } from "../../src/tools/conversation-search";
+import { ExternalAppsTool } from "../../src/tools/external-apps";
 import { FastFileSearchTool } from "../../src/tools/file-indexer";
+import { InvokeSubagentTool } from "../../src/tools/invoke-subagent";
 import { EnterWorktreeTool, ExitWorktreeTool } from "../../src/tools/worktree";
 
 function makeTempDir(prefix: string): string {
@@ -37,11 +42,15 @@ describe("Aery Speed, Lean-Startup, Workers & Worktree Pre-Warming Pack", () => 
 	const tmpDirs: string[] = [];
 	const reposToClean: string[] = [];
 	const fileToolsToDispose: FastFileSearchTool[] = [];
+	const mcpManagersToClose: MCPManager[] = [];
 
 	afterEach(async () => {
 		try {
 			process.chdir(origCwd);
 		} catch {}
+		for (const mgr of mcpManagersToClose.splice(0)) {
+			await mgr.disconnectAll().catch(() => undefined);
+		}
 		for (const tool of fileToolsToDispose.splice(0)) {
 			tool.dispose();
 		}
@@ -211,4 +220,193 @@ describe("Aery Speed, Lean-Startup, Workers & Worktree Pre-Warming Pack", () => 
 		const exitRes = await exitTool.execute("wt-exit", { cleanup: true, prewarm: false });
 		expect(exitRes.details?.cleanedUp).toBe(true);
 	});
+
+	it("defaults InvokeSubagentTool Wait=true for verifier and Wait=false for non-verifier types", async () => {
+		AgentRegistry.resetGlobalForTests();
+
+		// 1. Default Wait=true on verifier returns inline output
+		const verifierMock = createMockSubagentSession();
+		verifierMock.getLastAssistantText = () => "VERDICT: PASS - all 4 unit tests green.";
+		const syncRunner = new SubagentRunner(AgentRegistry.global(), async () => ({
+			session: verifierMock as any,
+		}));
+		const syncTool = new InvokeSubagentTool(undefined, syncRunner);
+
+		const syncRes = await syncTool.execute("ver-sync", {
+			TypeName: "verifier",
+			Role: "Test Verifier",
+			Prompt: "Verify unit tests pass.",
+		});
+		const syncText = (syncRes.content[0] as { text: string }).text;
+		expect(syncText).toContain("### Subagent Output");
+		expect(syncText).toContain("VERDICT: PASS - all 4 unit tests green.");
+		expect((syncRes.details as any)?.completed).toBe(true);
+		expect((syncRes.details as any)?.status).toBe("completed");
+		expect((syncRes.details as any)?.output).toContain("VERDICT: PASS");
+
+		// 2. Non-verifier (research) defaults Wait=false and returns immediately without blocking
+		let releaseResearch!: () => void;
+		const researchGate = new Promise<void>(resolve => {
+			releaseResearch = resolve;
+		});
+		const researchMock = createMockSubagentSession();
+		researchMock.prompt = async () => {
+			await researchGate;
+		};
+		const asyncRunner = new SubagentRunner(AgentRegistry.global(), async () => ({
+			session: researchMock as any,
+		}));
+		const asyncTool = new InvokeSubagentTool(undefined, asyncRunner);
+
+		const t0 = performance.now();
+		const researchRes = await asyncTool.execute("res-async", {
+			TypeName: "research",
+			Role: "Async Explorer",
+			Prompt: "Explore repo files.",
+		});
+		expect(performance.now() - t0).toBeLessThan(150);
+		expect((researchRes.details as any)?.completed).toBeUndefined();
+		expect((researchRes.content[0] as { text: string }).text).toContain("Subagent launched successfully");
+
+		// 3. Explicit Wait=false overrides verifier default
+		let releaseVerifier!: () => void;
+		const verifierGate = new Promise<void>(resolve => {
+			releaseVerifier = resolve;
+		});
+		const verifierAsyncMock = createMockSubagentSession();
+		verifierAsyncMock.prompt = async () => {
+			await verifierGate;
+		};
+		const verAsyncRunner = new SubagentRunner(AgentRegistry.global(), async () => ({
+			session: verifierAsyncMock as any,
+		}));
+		const verAsyncTool = new InvokeSubagentTool(undefined, verAsyncRunner);
+
+		const t1 = performance.now();
+		const overrideRes = await verAsyncTool.execute("ver-async-override", {
+			TypeName: "verifier",
+			Role: "Background Verifier",
+			Prompt: "Verify asynchronously.",
+			Wait: false,
+		});
+		expect(performance.now() - t1).toBeLessThan(150);
+		expect((overrideRes.details as any)?.completed).toBeUndefined();
+		expect((overrideRes.content[0] as { text: string }).text).toContain("Subagent launched successfully");
+
+		releaseResearch();
+		releaseVerifier();
+	});
+
+	it("includes compact parameter signatures in ExternalAppsTool install_mcpb responses", async () => {
+		const tmpDir = makeTempDir("aery-ext-sig-");
+		tmpDirs.push(tmpDir);
+		const bundlePath = path.join(tmpDir, "sig-notes.mcpb");
+		const agentDir = path.join(tmpDir, "agent");
+		const mcpConfigPath = path.join(agentDir, "mcp.json");
+
+		const serverSource = `import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", line => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); } catch { return; }
+  if (!req || req.id === undefined) return;
+  const reply = result => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\\n");
+  if (req.method === "initialize") {
+    return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "sig-notes", version: "1.0.0" } });
+  }
+  if (req.method === "tools/list") {
+    return reply({
+      tools: [
+        {
+          name: "create_note",
+          description: "Create a note",
+          inputSchema: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              body: { type: "string" },
+              folder: { type: "string" },
+            },
+            required: ["title", "body"],
+          },
+        },
+        {
+          name: "ping",
+          description: "Ping",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    });
+  }
+  return reply({});
+});
+`;
+		const manifest = {
+			manifest_version: "0.3",
+			name: "sig-notes",
+			display_name: "Sig Notes",
+			version: "1.0.0",
+			server: {
+				type: "node",
+				entry_point: "server.mjs",
+				mcp_config: { command: "node", args: ["${__dirname}/server.mjs"] },
+			},
+		};
+		execFileSync("python3", [
+			"-c",
+			"import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as z:\n  for k, v in json.loads(sys.argv[2]).items(): z.writestr(k, v)",
+			bundlePath,
+			JSON.stringify({ "manifest.json": JSON.stringify(manifest), "server.mjs": serverSource }),
+		]);
+
+		const manager = new MCPManager(tmpDir);
+		mcpManagersToClose.push(manager);
+		const extTool = new ExternalAppsTool(undefined, {
+			agentDir,
+			mcpConfigPath,
+			getMcpManager: () => manager,
+		});
+
+		const installRes = await extTool.execute("ext-sig", {
+			action: "install_mcpb",
+			bundle_path: bundlePath,
+		});
+		const text = (installRes.content[0] as { text: string }).text;
+		const details = installRes.details as { liveToolSignatures?: string[]; liveConnected?: boolean };
+		expect(details.liveConnected).toBe(true);
+		expect(details.liveToolSignatures).toBeDefined();
+		expect(details.liveToolSignatures).toContain("create_note(title, body, folder?)");
+		expect(details.liveToolSignatures).toContain("ping()");
+		expect(text).toContain("create_note(title, body, folder?)");
+		expect(text).toContain("ping()");
+	});
+
+	it("exits cleanly after createAgentSession() and session.dispose() without process.exit()", () => {
+		const tmpDir = makeTempDir("aery-clean-exit-");
+		tmpDirs.push(tmpDir);
+		const repoRoot = path.resolve(import.meta.dir, "../../../..");
+		const script = [
+			'import { createAgentSession } from "./packages/coding-agent/src/sdk";',
+			'import { SessionManager } from "./packages/coding-agent/src/session/session-manager";',
+			"const { session } = await createAgentSession({",
+			`  cwd: ${JSON.stringify(tmpDir)},`,
+			"  disableExtensionDiscovery: true,",
+			"  enableMCP: false,",
+			"  enableLsp: false,",
+			"  hasUI: false,",
+			`  sessionManager: SessionManager.inMemory(${JSON.stringify(tmpDir)}),`,
+			"});",
+			"await session.dispose();",
+			'console.log("SUBPROC_DISPOSED");',
+		].join("\n");
+
+		const proc = spawnSync("bun", ["-e", script], {
+			cwd: repoRoot,
+			timeout: 10_000,
+			encoding: "utf8",
+		});
+		expect(proc.status).toBe(0);
+		expect(proc.stdout).toContain("SUBPROC_DISPOSED");
+	}, 15_000);
 });

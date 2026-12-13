@@ -10164,10 +10164,20 @@ export class AgentSession {
 			if (remainingMs <= 0) {
 				return false;
 			}
-			const settled = await Promise.race([
-				Promise.allSettled(Array.from(this.#activeEvalExecutions)).then(() => true),
-				Bun.sleep(remainingMs).then(() => false),
-			]);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeoutPromise = new Promise<boolean>(resolve => {
+				timer = setTimeout(() => resolve(false), remainingMs);
+				timer.unref?.();
+			});
+			let settled = false;
+			try {
+				settled = await Promise.race([
+					Promise.allSettled(Array.from(this.#activeEvalExecutions)).then(() => true),
+					timeoutPromise,
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
 			if (!settled && this.#activeEvalExecutions.size > 0) {
 				return false;
 			}

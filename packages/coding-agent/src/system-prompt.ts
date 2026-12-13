@@ -444,7 +444,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		} satisfies WorkspaceTree,
 	};
 
-	const deadline = Bun.sleep(SYSTEM_PROMPT_PREP_TIMEOUT_MS).then(() => "__timeout__" as const);
+	let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<"__timeout__">(resolve => {
+		deadlineTimer = setTimeout(() => resolve("__timeout__"), SYSTEM_PROMPT_PREP_TIMEOUT_MS);
+		deadlineTimer.unref?.();
+	});
 	const timedOut: string[] = [];
 	const failed: Array<{ name: string; error: unknown }> = [];
 
@@ -492,28 +496,34 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 				: Promise.resolve([]);
 
 	const [resolvedCustomPrompt, resolvedAppendPrompt, systemPromptCustomization, contextFiles, skills, workspaceTree] =
-		await Promise.all([
-			withDeadline(
-				"customPrompt",
-				resolvePromptInput(effectiveCustomPrompt, "system prompt"),
-				prepDefaults.resolvedCustomPrompt,
-			),
-			withDeadline(
-				"appendSystemPrompt",
-				resolvePromptInput(appendSystemPrompt, "append system prompt"),
-				prepDefaults.resolvedAppendPrompt,
-			),
-			withDeadline(
-				"loadSystemPromptFiles",
-				systemPromptCustomizationPromise,
-				prepDefaults.systemPromptCustomization,
-			),
-			withDeadline("loadProjectContextFiles", contextFilesPromise, prepDefaults.contextFiles).then(
-				dedupeExactContextFiles,
-			),
-			withDeadline("loadSkills", skillsPromise, prepDefaults.skills),
-			withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
-		]);
+		await (async () => {
+			try {
+				return await Promise.all([
+					withDeadline(
+						"customPrompt",
+						resolvePromptInput(effectiveCustomPrompt, "system prompt"),
+						prepDefaults.resolvedCustomPrompt,
+					),
+					withDeadline(
+						"appendSystemPrompt",
+						resolvePromptInput(appendSystemPrompt, "append system prompt"),
+						prepDefaults.resolvedAppendPrompt,
+					),
+					withDeadline(
+						"loadSystemPromptFiles",
+						systemPromptCustomizationPromise,
+						prepDefaults.systemPromptCustomization,
+					),
+					withDeadline("loadProjectContextFiles", contextFilesPromise, prepDefaults.contextFiles).then(
+						dedupeExactContextFiles,
+					),
+					withDeadline("loadSkills", skillsPromise, prepDefaults.skills),
+					withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
+				]);
+			} finally {
+				if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+			}
+		})();
 	const agentsMdFiles = Array.from(new Set(workspaceTree.agentsMdFiles)).sort().slice(0, AGENTS_MD_LIMIT);
 
 	if (timedOut.length > 0) {

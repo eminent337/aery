@@ -222,12 +222,8 @@ function buildSummary(session: DapSession): DapSessionSummary {
 export class DapSessionManager {
 	#sessions = new Map<string, DapSession>();
 	#activeSessionId: string | null = null;
-	#cleanupLoopPromise?: Promise<void>;
+	#cleanupTimer: ReturnType<typeof setInterval> | null = null;
 	#nextId = 0;
-
-	constructor() {
-		this.#startCleanupTimer();
-	}
 
 	getActiveSession(): DapSessionSummary | null {
 		const session = this.#getActiveSessionOrNull();
@@ -920,18 +916,21 @@ export class DapSessionManager {
 	}
 
 	#startCleanupTimer(): void {
-		if (this.#cleanupLoopPromise) return;
-		this.#cleanupLoopPromise = this.#runCleanupLoop();
-	}
-
-	async #runCleanupLoop(): Promise<void> {
-		for await (const _ of timers.setInterval(CLEANUP_INTERVAL_MS, null, { ref: false })) {
+		if (this.#cleanupTimer) return;
+		this.#cleanupTimer = setInterval(() => {
 			try {
 				this.#cleanupIdleSessions();
 			} catch (error) {
 				logger.error("DAP idle session cleanup failed", { error: toErrorMessage(error) });
 			}
-		}
+		}, CLEANUP_INTERVAL_MS);
+		this.#cleanupTimer.unref?.();
+	}
+
+	#stopCleanupTimer(): void {
+		if (!this.#cleanupTimer) return;
+		clearInterval(this.#cleanupTimer);
+		this.#cleanupTimer = null;
 	}
 
 	#cleanupIdleSessions(): void {
@@ -1039,6 +1038,7 @@ export class DapSessionManager {
 		});
 		this.#sessions.set(session.id, session);
 		this.#activeSessionId = session.id;
+		this.#startCleanupTimer();
 		const heartbeat = setInterval(() => {
 			if (!client.isAlive()) {
 				session.status = "terminated";
@@ -1332,6 +1332,9 @@ export class DapSessionManager {
 			this.#activeSessionId = null;
 		}
 		this.#sessions.delete(session.id);
+		if (this.#sessions.size === 0) {
+			this.#stopCleanupTimer();
+		}
 		void session.client.dispose().catch(() => {});
 	}
 }

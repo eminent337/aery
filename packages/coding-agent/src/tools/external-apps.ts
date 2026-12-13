@@ -58,6 +58,31 @@ const externalAppsSchema = z.object({
 
 export type ExternalAppsParams = z.infer<typeof externalAppsSchema>;
 
+function formatMcpToolSignature(tool: unknown): string {
+	const rec = (tool ?? {}) as {
+		name?: unknown;
+		mcpToolName?: unknown;
+		parameters?: { properties?: Record<string, unknown>; required?: unknown };
+	};
+	const shortName =
+		typeof rec.mcpToolName === "string" && rec.mcpToolName.trim().length > 0
+			? rec.mcpToolName.trim()
+			: typeof rec.name === "string"
+				? rec.name
+				: "tool";
+	const props = rec.parameters?.properties;
+	if (!props || typeof props !== "object") {
+		return `${shortName}()`;
+	}
+	const requiredSet = new Set(Array.isArray(rec.parameters?.required) ? rec.parameters.required.map(String) : []);
+	const keys = Object.keys(props);
+	const displayed = keys.slice(0, 8).map(key => (requiredSet.has(key) ? key : `${key}?`));
+	if (keys.length > 8) {
+		displayed.push(`+${keys.length - 8} more`);
+	}
+	return `${shortName}(${displayed.join(", ")})`;
+}
+
 export interface ExternalAppsToolDeps {
 	agentDir?: string;
 	mcpConfigPath?: string;
@@ -160,15 +185,18 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 
 			let liveConnected = false;
 			let liveTools: string[] = [];
+			let liveToolSignatures: string[] = [];
 			let connectError: string | undefined;
 
 			if (params.connect_now !== false && manager && result.missingEnv.length === 0) {
 				try {
 					const loadRes = await manager.connectDynamicServer(result.serverName, result.serverConfig);
 					liveConnected = loadRes.connectedServers.includes(result.serverName);
-					liveTools = loadRes.tools
-						.filter(t => (t as unknown as { mcpServerName?: string }).mcpServerName === result.serverName)
-						.map(t => t.name);
+					const serverTools = loadRes.tools.filter(
+						t => (t as unknown as { mcpServerName?: string }).mcpServerName === result.serverName,
+					);
+					liveTools = serverTools.map(t => t.name);
+					liveToolSignatures = serverTools.map(formatMcpToolSignature);
 					connectError = loadRes.errors.get(result.serverName);
 				} catch (err) {
 					connectError = err instanceof Error ? err.message : String(err);
@@ -184,9 +212,13 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 				);
 			} else if (params.connect_now !== false) {
 				if (liveConnected) {
-					lines.push(
-						`Connected live (${liveTools.length} tools available via call_mcp_tool): ${liveTools.join(", ") || "none"}`,
-					);
+					if (liveToolSignatures.length > 0) {
+						lines.push(
+							`Connected live (${liveTools.length} tools ready via call_mcp_tool(server_name="${result.serverName}", tool_name="<name>", arguments={...})):\n${liveToolSignatures.map(sig => `- ${sig}`).join("\n")}`,
+						);
+					} else {
+						lines.push(`Connected live (0 tools exposed).`);
+					}
 				} else if (connectError) {
 					lines.push(
 						`Saved config, live handshake deferred: ${connectError}. If OAuth is required, run "/mcp auth ${result.serverName}" to complete sign-in.`,
@@ -202,6 +234,7 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 					missingEnv: result.missingEnv,
 					liveConnected,
 					liveTools,
+					liveToolSignatures,
 					...(connectError ? { connectError } : {}),
 				},
 			};
@@ -271,18 +304,18 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 
 			let liveConnected = false;
 			let liveTools: string[] = [];
+			let liveToolSignatures: string[] = [];
 			let connectError: string | undefined;
 
 			if (params.connect_now !== false && manager) {
 				try {
 					const loadRes = await manager.connectDynamicServer(installed.record.serverName, installed.serverConfig);
 					liveConnected = loadRes.connectedServers.includes(installed.record.serverName);
-					liveTools = loadRes.tools
-						.filter(
-							t =>
-								(t as unknown as { mcpServerName?: string }).mcpServerName === installed.record.serverName,
-						)
-						.map(t => t.name);
+					const serverTools = loadRes.tools.filter(
+						t => (t as unknown as { mcpServerName?: string }).mcpServerName === installed.record.serverName,
+					);
+					liveTools = serverTools.map(t => t.name);
+					liveToolSignatures = serverTools.map(formatMcpToolSignature);
 					connectError = loadRes.errors.get(installed.record.serverName);
 				} catch (err) {
 					connectError = err instanceof Error ? err.message : String(err);
@@ -297,7 +330,9 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 					? `Sensitive config keys redacted from metadata: ${installed.record.sensitiveKeys.join(", ")}`
 					: "",
 				liveConnected
-					? `Connected live (${liveTools.length} tools ready via call_mcp_tool): ${liveTools.join(", ") || "none"}`
+					? liveToolSignatures.length > 0
+						? `Connected live (${liveTools.length} tools ready via call_mcp_tool(server_name="${installed.record.serverName}", tool_name="<name>", arguments={...})):\n${liveToolSignatures.map(sig => `- ${sig}`).join("\n")}`
+						: `Connected live (0 tools exposed).`
 					: connectError
 						? `Installed on disk, live connection warning: ${connectError}`
 						: "",
@@ -313,6 +348,7 @@ export class ExternalAppsTool implements AgentTool<typeof externalAppsSchema> {
 					sensitiveKeys: installed.record.sensitiveKeys,
 					liveConnected,
 					liveTools,
+					liveToolSignatures,
 					...(connectError ? { connectError } : {}),
 				},
 			};
