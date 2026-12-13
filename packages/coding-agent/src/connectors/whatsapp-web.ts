@@ -1154,7 +1154,38 @@ async function readMainChatHistoryIncremental(
 			collected = step === 0 ? converted : [...converted, ...collected];
 		}
 		if (collected.length >= maxCount || step === maxScrollSteps) break;
-		const moved = await scrollMainChatUpOneStep(page);
+		let moved = await scrollMainChatUpOneStep(page);
+		if (!moved && collected.length <= 3 && step === 0) {
+			// Give WhatsApp Web's virtualized message list one upward wheel nudge + hydration beat
+			await page
+				.evaluate(() => {
+					const doc = document as any;
+					const main = doc.querySelector("#main");
+					if (!main) return;
+					const target =
+						main.querySelector('[role="application"]') ??
+						main.querySelector('[tabindex="-1"]') ??
+						main;
+					target.dispatchEvent(new WheelEvent("wheel", { deltaY: -800, bubbles: true }));
+				})
+				.catch(() => {});
+			await sleepAbortable(1_800, signal);
+			moved = await scrollMainChatUpOneStep(page);
+			if (!moved) {
+				// Even if scrollTop stayed 0, check once more if older rows hydrated into DOM
+				const retryBatch = await scrapeVisibleMainChatMessages(page);
+				const retryUnseen = retryBatch.filter(item => {
+					if (seenKeys.has(item.dedupKey)) return false;
+					seenKeys.add(item.dedupKey);
+					return true;
+				});
+				if (retryUnseen.length > 0) {
+					const converted = materializeScrapedMessages(retryUnseen, matchedName, mediaDir);
+					collected = [...converted, ...collected];
+				}
+				break;
+			}
+		}
 		if (!moved) break;
 		await sleepAbortable(650, signal);
 	}
@@ -1225,19 +1256,21 @@ async function waitForMainChatMessagesSync(
 			.catch(() => ({ count: 0, syncing: false, clicked: false }));
 
 		if (state.clicked) clickedOlder = true;
+		const elapsedMs = Date.now() - startedAt;
 		if (state.count > 0) {
 			stableReads = state.count === prevCount ? stableReads + 1 : 0;
 			prevCount = state.count;
-			const stillWaitingOnSparseSync = state.count <= 3 && (state.syncing || clickedOlder);
+			const isSparse = state.count <= 3;
+			const stillWaitingOnSparseSync = isSparse && (state.syncing || clickedOlder);
 			if (
 				(state.count >= 8 && stableReads >= 1) ||
-				(!state.syncing && !stillWaitingOnSparseSync && stableReads >= 1) ||
-				(!stillWaitingOnSparseSync && stableReads >= 3) ||
-				(stillWaitingOnSparseSync && Date.now() - startedAt >= Math.min(timeoutMs - 1_500, 15_000))
+				(!isSparse && !state.syncing && stableReads >= 1) ||
+				(isSparse && !stillWaitingOnSparseSync && elapsedMs >= 6_000 && stableReads >= 3) ||
+				(stillWaitingOnSparseSync && elapsedMs >= Math.min(timeoutMs - 1_500, 15_000))
 			) {
 				return;
 			}
-		} else if (!state.syncing && Date.now() - startedAt >= 4_000) {
+		} else if (!state.syncing && elapsedMs >= 6_000) {
 			return;
 		}
 		await sleepAbortable(700, signal);
