@@ -215,11 +215,36 @@ export function filterWhatsAppMessages(
 		return messages;
 	}
 
-	return messages.filter(m => {
+	// Precompute calendar dates for each message.
+	// Note: scraped WhatsApp Web messages carry a synthetic `Date.now()` timestamp (`id` starts with `wa-web-`),
+	// so never fall back to `m.timestamp` for `wa-web-*` rows without an explicit date header; instead inherit
+	// the date from neighboring dated messages in chronological order (fixes captionless images like "12:05 AM").
+	const resolvedDates: Array<ParsedCalendarDate | null> = messages.map(m => {
+		const fromText = extractCalendarDateFromMessageText(m.text, now);
+		if (fromText) return fromText;
+		if (!m.id.startsWith("wa-web-") && Number.isFinite(m.timestamp) && m.timestamp > 0) {
+			return calendarDateFromJsDate(new Date(m.timestamp));
+		}
+		return null;
+	});
+	if (targetDate) {
+		// Backward-fill from nearest following dated message (e.g. a 12:05 AM image before 7:03 PM same day),
+		// then forward-fill any trailing undated messages from the previous dated message.
+		for (let i = resolvedDates.length - 2; i >= 0; i--) {
+			if (!resolvedDates[i] && resolvedDates[i + 1]) {
+				resolvedDates[i] = resolvedDates[i + 1]!;
+			}
+		}
+		for (let i = 1; i < resolvedDates.length; i++) {
+			if (!resolvedDates[i] && resolvedDates[i - 1]) {
+				resolvedDates[i] = resolvedDates[i - 1]!;
+			}
+		}
+	}
+
+	return messages.filter((m, idx) => {
 		if (targetDate) {
-			const msgDate =
-				extractCalendarDateFromMessageText(m.text, now) ??
-				(Number.isFinite(m.timestamp) && m.timestamp > 0 ? calendarDateFromJsDate(new Date(m.timestamp)) : null);
+			const msgDate = resolvedDates[idx];
 			if (!msgDate || msgDate.isoDate !== targetDate.isoDate) return false;
 		}
 		if (senderNeedle) {
@@ -1137,7 +1162,8 @@ async function scrollMainChatUpOneStep(page: Page): Promise<boolean> {
 				return false;
 			}
 			const prev = scroller.scrollTop;
-			scroller.scrollTop = Math.max(0, prev - Math.max(500, Math.round(scroller.clientHeight * 0.85)));
+			// Use a 45% viewport step (55% overlap) so WhatsApp Web's virtualized list never skips messages between scrapes.
+			scroller.scrollTop = Math.max(0, prev - Math.max(240, Math.round(scroller.clientHeight * 0.45)));
 			return scroller.scrollTop < prev;
 		})
 		.catch(() => false);
@@ -1507,13 +1533,25 @@ async function readMainChatHistoryIncremental(
 			if (oldestIso && oldestIso < stopBeforeIsoDate) {
 				break;
 			}
-			if (sawTargetDateStep >= 0 && step >= sawTargetDateStep + 1) {
+			if (sawTargetDateStep >= 0 && step >= sawTargetDateStep + 2) {
 				break;
 			}
 		}
 		if ((!stopBeforeIsoDate && collected.length >= maxCount) || step === maxScrollSteps) break;
+		let oldestIsoForNudge: string | undefined;
+		if (stopBeforeIsoDate) {
+			for (const msg of collected) {
+				const parsed = extractCalendarDateFromMessageText(msg.text);
+				if (parsed && (!oldestIsoForNudge || parsed.isoDate < oldestIsoForNudge)) {
+					oldestIsoForNudge = parsed.isoDate;
+				}
+			}
+		}
+		const needsOlderLazyPage = Boolean(
+			stopBeforeIsoDate && (!oldestIsoForNudge || oldestIsoForNudge >= stopBeforeIsoDate),
+		);
 		let moved = await scrollMainChatUpOneStep(page);
-		if (!moved && collected.length <= 3 && step === 0) {
+		if (!moved && ((collected.length <= 3 && step === 0) || (needsOlderLazyPage && step <= 3))) {
 			// Give WhatsApp Web's virtualized message list one upward wheel nudge + hydration beat
 			await page
 				.evaluate(() => {
@@ -1531,6 +1569,7 @@ async function readMainChatHistoryIncremental(
 			moved = await scrollMainChatUpOneStep(page);
 			if (!moved) {
 				// Even if scrollTop stayed 0, check once more if older rows hydrated into DOM
+				await expandReadMoreInMainChat(page);
 				const retryBatch = await scrapeVisibleMainChatMessages(page);
 				const retryUnseen = retryBatch.filter(item => {
 					if (seenKeys.has(item.dedupKey)) return false;
