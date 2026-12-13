@@ -377,6 +377,27 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			return commandConsumed();
 		},
 	},
+	{
+		name: "fallback",
+		description: "Configure your trusted model fallback chain and strict fallback mode",
+		allowArgs: true,
+		subcommands: [
+			{ name: "status", description: "Show active fallback chain and strict mode" },
+			{ name: "set", description: "Set ordered fallback models: /fallback set <provider/model ...>" },
+			{ name: "add", description: "Append a trusted model to your fallback chain" },
+			{ name: "clear", description: "Clear your custom fallback chain" },
+			{ name: "strict", description: "Toggle strict fallback mode (on | off)" },
+		],
+		handleTui: async (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			const { handleFallbackCommand } = await import("./handlers/fallback");
+			const message = handleFallbackCommand(command.args ?? "", {
+				settings: runtime.ctx.settings,
+			});
+			runtime.ctx.showStatus(message, { dim: false });
+			return commandConsumed();
+		},
+	},
 
 	{
 		name: "vim",

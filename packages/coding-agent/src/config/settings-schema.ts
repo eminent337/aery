@@ -1041,6 +1041,16 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 	"retry.fallbackChains": { type: "record", default: {} as Record<string, string[]> },
+	"retry.strictFallbackOnly": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "model",
+			label: "Strict Fallback Chain Only",
+			description:
+				"When enabled, Aery only falls back to models explicitly listed in retry.fallbackChains and never auto-picks unapproved models.",
+		},
+	},
 	"retry.fallbackRevertPolicy": {
 		type: "enum",
 		values: ["cooldown-expiry", "never"] as const,

@@ -267,7 +267,11 @@ import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
 import { OrchestratorRouter } from "../config/orchestrator-router";
-import { ProviderFallbackRouter } from "../config/provider-fallback";
+import {
+	isDeadFallbackErrorMessage,
+	isDisqualifiedFallbackModel,
+	ProviderFallbackRouter,
+} from "../config/provider-fallback";
 import { ConversationStore, startConversationsApiServer, type ConversationsApiHandle } from "../server/conversations-api";
 import { shouldCompactWithOverride } from "./compaction-threshold";
 import { DeferredModelSwitchQueue, InterruptedTurnStore } from "./interrupted-turn-store";
@@ -9653,6 +9657,10 @@ export class AgentSession {
 	async #tryCrossProviderFallback(retryAfterMs?: number, errorMessage?: string): Promise<boolean> {
 		const current = this.model;
 		if (!current) return false;
+		// Respect strict user-configured fallback mode: never auto-pick unapproved models.
+		if (this.settings.get("retry.strictFallbackOnly")) {
+			return false;
+		}
 		// Never switch providers for malformed/corrupted payload 400 errors; switching models cannot fix bad input.
 		if (
 			errorMessage &&
@@ -9660,32 +9668,37 @@ export class AgentSession {
 		) {
 			return false;
 		}
+		const preferredTier: "fast" | "pro" = /flash|mini|haiku|small|lite/i.test(current.id) ? "fast" : "pro";
 		if (!this.#providerFallbackRouter) {
-			const available = this.#modelRegistry
-				.getAvailable()
-				// Skip retired/deprecated legacy Gemini 1.x models that return 404 on v1beta.
-				.filter(m => !/gemini-1\./i.test(m.id));
 			const roleSelectors = new Set<string>();
-			for (const roleVal of Object.values(this.settings.get("modelRoles") ?? {})) {
-				if (typeof roleVal === "string" && roleVal.trim()) roleSelectors.add(roleVal.trim().toLowerCase());
+			for (const [roleKey, roleVal] of Object.entries(this.settings.get("modelRoles") ?? {})) {
+				if (preferredTier === "pro" && roleKey === "smol") continue;
+				if (typeof roleVal === "string" && roleVal.trim()) {
+					roleSelectors.add(roleVal.trim().toLowerCase());
+				}
 			}
-			const prioritized = [...available].sort((a, b) => {
-				const aKey = `${a.provider}/${a.id}`.toLowerCase();
-				const bKey = `${b.provider}/${b.id}`.toLowerCase();
-				const aRole = roleSelectors.has(aKey) ? 0 : 1;
-				const bRole = roleSelectors.has(bKey) ? 0 : 1;
-				if (aRole !== bRole) return aRole - bRole;
-				return 0;
+			const available = this.#modelRegistry.getAvailable().filter(m => {
+				const key = `${m.provider}/${m.id}`.toLowerCase();
+				const isRole = roleSelectors.has(key);
+				return !isDisqualifiedFallbackModel(m.id, m.contextWindow, undefined, isRole);
 			});
-			const candidates = prioritized.map(m => ({
-				provider: m.provider,
-				modelId: m.id,
-				tier: (/flash|mini|haiku|small|lite/i.test(m.id) ? "fast" : "pro") as "fast" | "pro",
-			}));
+			const candidates = available.map(m => {
+				const key = `${m.provider}/${m.id}`.toLowerCase();
+				return {
+					provider: m.provider,
+					modelId: m.id,
+					tier: (/flash|mini|haiku|small|lite/i.test(m.id) ? "fast" : "pro") as "fast" | "pro",
+					contextWindow: m.contextWindow,
+					isRoleModel: roleSelectors.has(key),
+				};
+			});
 			this.#providerFallbackRouter = new ProviderFallbackRouter(candidates);
 		}
-		this.#providerFallbackRouter.markRateLimited(current.provider, current.id, retryAfterMs ?? 60_000);
-		const preferredTier = /flash|mini|haiku|small|lite/i.test(current.id) ? "fast" : "pro";
+		if (isDeadFallbackErrorMessage(errorMessage)) {
+			this.#providerFallbackRouter.markDead(current.provider, current.id);
+		} else {
+			this.#providerFallbackRouter.markRateLimited(current.provider, current.id, retryAfterMs ?? 60_000);
+		}
 		const selected = this.#providerFallbackRouter.select(preferredTier);
 		if (!selected || (selected.provider === current.provider && selected.modelId === current.id)) {
 			return false;
@@ -9693,7 +9706,10 @@ export class AgentSession {
 		const fallbackModel = this.#modelRegistry.find(selected.provider, selected.modelId);
 		if (!fallbackModel) return false;
 		const apiKey = await this.#modelRegistry.getApiKey(fallbackModel, this.sessionId);
-		if (!apiKey) return false;
+		if (!apiKey) {
+			this.#providerFallbackRouter.markDead(fallbackModel.provider, fallbackModel.id);
+			return false;
+		}
 		this.#setModelWithProviderSessionReset(fallbackModel);
 		this.sessionManager.appendModelChange(`${fallbackModel.provider}/${fallbackModel.id}`, "temporary");
 		await this.#emitSessionEvent({
