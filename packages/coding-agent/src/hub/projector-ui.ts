@@ -83,66 +83,162 @@ export function renderProjectorHtml(): string {
     color: var(--muted);
     font-weight: 400;
   }
-  .page-tab-bar {
-    display: flex;
-    align-items: flex-end;
-    gap: 0.25rem;
-    padding: 0.35rem 0.75rem 0 0.75rem;
-    background: #0f172a;
-    border-bottom: 1px solid var(--border);
-    overflow-x: auto;
-    min-height: 36px;
-  }
-  .page-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    max-width: 240px;
-    padding: 0.32rem 0.45rem 0.32rem 0.7rem;
-    border: 1px solid var(--border);
-    border-bottom: none;
-    border-radius: 7px 7px 0 0;
-    background: var(--panel-alt);
-    color: var(--muted);
-    font-size: 0.8rem;
-    font-weight: 500;
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-  }
-  .page-tab:hover { color: var(--text); background: #1a2740; }
-  .page-tab.active {
-    background: var(--panel);
-    color: var(--text);
-    border-color: var(--accent);
-    font-weight: 600;
-  }
-  .page-tab-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .page-tab-close {
+  .session-tab-close {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
+    width: 17px;
+    height: 17px;
     padding: 0;
-    margin-left: 0.1rem;
+    margin-left: 0.15rem;
     border: none;
     border-radius: 4px;
     background: transparent;
     color: var(--muted);
-    font-size: 0.9rem;
+    font-size: 0.88rem;
     line-height: 1;
     cursor: pointer;
     flex-shrink: 0;
   }
-  .page-tab-close:hover {
-    background: rgba(248, 113, 113, 0.2);
+  .session-tab-close:hover {
+    background: rgba(248, 113, 113, 0.22);
     color: var(--err);
   }
+  .session-restore-btn {
+    margin-left: auto;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.72rem;
+    color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.08);
+    white-space: nowrap;
+  }
+  .session-restore-btn:hover { background: rgba(56, 189, 248, 0.18); }
+  .win-controls {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.2rem;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid var(--border);
+    backdrop-filter: blur(6px);
+  }
+  .win-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.85rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .win-btn:hover { background: var(--panel-alt); color: var(--text); }
+  .win-btn.win-close:hover { background: rgba(248, 113, 113, 0.22); color: var(--err); }
+  body.maximized-viewport #session-bar,
+  body.maximized-viewport header,
+  body.maximized-viewport aside { display: none !important; }
+  body.maximized-viewport main { grid-template-columns: 1fr !important; grid-template-rows: 1fr !important; }
+  #split-grid {
+    display: none;
+    width: 100%;
+    height: 100%;
+    gap: 4px;
+    padding: 4px;
+    background: #020617;
+  }
+  #stage.split-active #split-grid { display: grid; }
+  #stage.split-active #screen,
+  #stage.split-active #empty-screen,
+  #stage.split-active #agent-status-pill,
+  #stage.split-active #agent-cursor,
+  #stage.split-active #inspect-box,
+  #stage.split-active #stage-win-controls { display: none !important; }
+  #split-grid.cols-2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }
+  #split-grid.cols-4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+  .split-pane {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: #020617;
+  }
+  .split-pane.focused { border-color: var(--accent); }
+  .split-pane.pane-maximized {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    border-radius: 0;
+    border-color: var(--accent);
+  }
+  .pane-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.28rem 0.45rem;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.75rem;
+  }
+  .pane-bar select {
+    padding: 0.16rem 0.35rem;
+    font-size: 0.74rem;
+    max-width: 165px;
+  }
+  .pane-url {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-family: ui-monospace, monospace;
+    font-size: 0.7rem;
+  }
+  .pane-win-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .pane-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: #020617;
+  }
+  .pane-screen {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: none;
+  }
+  .pane-empty {
+    color: var(--muted);
+    font-size: 0.8rem;
+    text-align: center;
+    padding: 0.75rem;
+  }
+  .pill.split-on { border-color: var(--accent); color: var(--accent); background: rgba(56, 189, 248, 0.12); }
   .brand { font-weight: 700; font-size: 0.95rem; white-space: nowrap; }
   select, button {
     background: var(--panel-alt);
@@ -417,12 +513,11 @@ export function renderProjectorHtml(): string {
 <nav id="session-bar" class="session-bar" aria-label="Aery Sessions">
   <span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Connecting sessions...</span>
 </nav>
-<div id="page-tab-bar" class="page-tab-bar" role="tablist" aria-label="Open Browser Tabs">
-  <span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">No active browser tabs</span>
-</div>
 <header>
   <span class="brand">Aery Browsercast Projector</span>
+  <select id="page-select"><option value="">No active browser pages</option></select>
   <div id="url-bar" class="url-bar">about:blank</div>
+  <button id="split-btn" class="pill" title="Split BrowserCast into multiple live windows (1 / 2 / 2x2)">Split: 1</button>
   <button id="inspect-btn" class="pill" title="Click elements on the projected page to inspect selector, styles, and context">Inspect Element</button>
   <button id="control-btn" class="pill readonly" title="Read-only by default so scrolling never affects the agent">Read-Only</button>
   <span id="conn-badge" style="font-size:0.75rem;color:var(--muted);">Connecting...</span>
@@ -431,6 +526,10 @@ export function renderProjectorHtml(): string {
 <main id="layout">
   <section id="stage" class="stage">
     <div id="agent-status-pill" class="agent-pill state-idle"><span class="agent-dot"></span><span id="agent-status-text">Idle</span></div>
+    <div id="stage-win-controls" class="win-controls">
+      <button id="stage-max-btn" type="button" class="win-btn" title="Maximize viewport to fill BrowserCast window">&#9633;</button>
+      <button id="stage-close-btn" type="button" class="win-btn win-close" title="Close active browser page">&times;</button>
+    </div>
     <div id="inspect-box" class="inspect-box" aria-hidden="true"></div>
     <div id="agent-cursor" class="agent-cursor" aria-hidden="true">
       <div class="agent-cursor-ring"></div>
@@ -440,6 +539,7 @@ export function renderProjectorHtml(): string {
     </div>
     <img id="screen" tabindex="0" draggable="false" alt="Agent Viewport" />
     <div id="empty-screen">Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.</div>
+    <div id="split-grid" aria-label="Split View Windows"></div>
   </section>
   <aside id="sidebar">
     <div class="tabs">
@@ -466,9 +566,19 @@ export function renderProjectorHtml(): string {
   let sessionWs = null;
   let sessionConnGen = 0;
   let sessions = [];
+  let dismissedSessionIds = new Set();
   let activeSessionId = new URLSearchParams(location.search).get('session') || '';
+  let activePageId = '';
+  let viewportMaximized = false;
+  let splitCount = 1;
+  let splitPanes = [];
+  let focusedPaneId = '';
   const sessionBar = document.getElementById('session-bar');
-  const pageTabBar = document.getElementById('page-tab-bar');
+  const pageSelect = document.getElementById('page-select');
+  const splitBtn = document.getElementById('split-btn');
+  const splitGridEl = document.getElementById('split-grid');
+  const stageMaxBtn = document.getElementById('stage-max-btn');
+  const stageCloseBtn = document.getElementById('stage-close-btn');
   const screen = document.getElementById('screen');
   const emptyScreen = document.getElementById('empty-screen');
   const urlBar = document.getElementById('url-bar');
@@ -509,42 +619,109 @@ export function renderProjectorHtml(): string {
     return false;
   }
 
+  function visibleSessions() {
+    return sessions.filter(s => !dismissedSessionIds.has(s.id));
+  }
+
+  function dismissSession(sid) {
+    dismissedSessionIds.add(sid);
+    const vis = visibleSessions();
+    if (activeSessionId === sid) {
+      if (vis.length > 0) {
+        selectSession(vis[0]);
+      } else {
+        activeSessionId = '';
+        if (sessionWs) { try { sessionWs.close(); } catch {} sessionWs = null; }
+        screen.style.display = 'none';
+        emptyScreen.style.display = 'block';
+        emptyScreen.innerHTML = 'All session tabs are closed in BrowserCast. Click <strong>Restore</strong> above to bring them back.';
+        pageSelect.innerHTML = '<option value="">No active session</option>';
+        urlBar.textContent = 'about:blank';
+        renderSessionTabs();
+      }
+    } else {
+      renderSessionTabs();
+    }
+    syncSplitSessionSelects();
+  }
+
+  function restoreDismissedSessions() {
+    dismissedSessionIds.clear();
+    const vis = visibleSessions();
+    renderSessionTabs();
+    if (!activeSessionId && vis.length > 0) {
+      selectSession(vis[0]);
+    }
+    syncSplitSessionSelects();
+  }
+
   function renderSessionTabs() {
+    const vis = visibleSessions();
+    const hiddenCount = sessions.length - vis.length;
     if (!sessions.length) {
       sessionBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Waiting for Aery sessions...</span>';
       return;
     }
-    sessionBar.innerHTML = sessions.map(s => {
+    const tabsHtml = vis.map(s => {
       const isActive = s.id === activeSessionId;
-      return '<button class="session-tab' + (isActive ? ' active' : '') + '" data-session-id="' + esc(s.id) + '" title="' + esc(s.cwd || s.label) + ' (PID ' + esc(s.pid) + ')">' +
+      return '<div class="session-tab' + (isActive ? ' active' : '') + '" role="tab" aria-selected="' + (isActive ? 'true' : 'false') + '" data-session-id="' + esc(s.id) + '" title="' + esc(s.cwd || s.label) + ' (PID ' + esc(s.pid) + ')">' +
         '<span class="session-dot"></span>' +
         '<span>' + esc(s.label || s.id) + '</span>' +
         '<span class="session-cwd">(' + esc(s.isPrimary ? 'primary' : ('#' + (s.pid || ''))) + ')</span>' +
-      '</button>';
+        '<button type="button" class="session-tab-close" data-close-session-id="' + esc(s.id) + '" aria-label="Close session tab ' + esc(s.label || s.id) + '" title="Close session tab">&times;</button>' +
+      '</div>';
     }).join('');
-    sessionBar.querySelectorAll('.session-tab').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const sid = btn.getAttribute('data-session-id');
-        const target = sessions.find(s => s.id === sid);
+    const restoreHtml = hiddenCount > 0
+      ? '<button type="button" id="restore-sessions-btn" class="session-restore-btn" title="Restore dismissed session tabs">+ Restore (' + hiddenCount + ')</button>'
+      : '';
+    sessionBar.innerHTML = (tabsHtml || '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">No open session tabs</span>') + restoreHtml;
+    sessionBar.querySelectorAll('.session-tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        const sid = tab.getAttribute('data-session-id');
+        const target = vis.find(s => s.id === sid);
         if (target && target.id !== activeSessionId) {
           selectSession(target);
         }
       });
+      tab.addEventListener('auxclick', e => {
+        if (e.button === 1) {
+          e.preventDefault();
+          const sid = tab.getAttribute('data-session-id');
+          if (sid) dismissSession(sid);
+        }
+      });
     });
+    sessionBar.querySelectorAll('.session-tab-close').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const sid = btn.getAttribute('data-close-session-id');
+        if (sid) dismissSession(sid);
+      });
+    });
+    const restoreBtn = document.getElementById('restore-sessions-btn');
+    if (restoreBtn) restoreBtn.addEventListener('click', restoreDismissedSessions);
   }
 
   function handleSessionsPayload(payload) {
     const incoming = (payload && payload.sessions) || [];
     sessions = incoming;
-    if (!sessions.length) {
+    // Prune dismissed IDs that are no longer live
+    const liveIds = new Set(sessions.map(s => s.id));
+    for (const id of Array.from(dismissedSessionIds)) {
+      if (!liveIds.has(id)) dismissedSessionIds.delete(id);
+    }
+    const vis = visibleSessions();
+    if (!vis.length) {
       renderSessionTabs();
+      syncSplitSessionSelects();
       return;
     }
-    const existing = sessions.find(s => s.id === activeSessionId);
-    const chosen = existing || sessions[0];
+    const existing = vis.find(s => s.id === activeSessionId);
+    const chosen = existing || vis[0];
     const needsConnect = !sessionWs || !existing;
     activeSessionId = chosen.id;
     renderSessionTabs();
+    syncSplitSessionSelects();
     if (needsConnect) {
       selectSession(chosen);
     }
@@ -571,7 +748,8 @@ export function renderProjectorHtml(): string {
     screen.removeAttribute('src');
     emptyScreen.style.display = 'block';
     emptyScreen.textContent = 'Connecting to session ' + (session.label || session.id) + '...';
-    pageTabBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">Connecting...</span>';
+    pageSelect.innerHTML = '<option value="">Connecting...</option>';
+    activePageId = '';
     urlBar.textContent = 'about:blank';
     activityEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading session activity...</div>';
     changesEl.innerHTML = '<div style="color:var(--muted);font-size:0.85rem;">Loading workspace diffs...</div>';
@@ -698,50 +876,225 @@ export function renderProjectorHtml(): string {
     const pages = state.pages || [];
     applyControlUi(state.controlEnabled);
     if (!pages.length) {
-      pageTabBar.innerHTML = '<span style="color:var(--muted);font-size:0.78rem;padding:0.25rem 0;">No active browser tabs</span>';
+      activePageId = '';
+      pageSelect.innerHTML = '<option value="">No active browser pages</option>';
       screen.style.display = 'none';
       emptyScreen.style.display = 'block';
       emptyScreen.innerHTML = 'Waiting for Aery to open a browser page or headless desktop app (Browser, Gmail, LinkedIn, WhatsApp, or Xvfb Desktop).<br />Activity and workspace file changes still update live on the right.';
       urlBar.textContent = 'about:blank';
       return;
     }
-    pageTabBar.innerHTML = pages.map(p => {
-      const isActive = p.id === state.selectedPageId;
-      const tabLabel = p.title && p.title !== p.label ? (p.label + ' - ' + p.title) : (p.label || p.id);
-      const tooltip = p.url ? (tabLabel + ' (' + p.url + ')') : tabLabel;
-      return '<div class="page-tab' + (isActive ? ' active' : '') + '" role="tab" aria-selected="' + (isActive ? 'true' : 'false') + '" data-page-id="' + esc(p.id) + '" title="' + esc(tooltip) + '">' +
-        '<span class="page-tab-title">' + esc(tabLabel) + '</span>' +
-        '<button type="button" class="page-tab-close" data-close-page-id="' + esc(p.id) + '" aria-label="Close tab ' + esc(p.label || p.id) + '" title="Close tab">&times;</button>' +
-      '</div>';
-    }).join('');
-    pageTabBar.querySelectorAll('.page-tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        const pid = tab.getAttribute('data-page-id');
-        if (pid && pid !== state.selectedPageId) {
-          send({ type: 'select_page', pageId: pid });
-        }
-      });
-      tab.addEventListener('auxclick', e => {
-        if (e.button === 1) {
-          e.preventDefault();
-          const pid = tab.getAttribute('data-page-id');
-          if (pid) send({ type: 'close_page', pageId: pid });
-        }
-      });
-    });
-    pageTabBar.querySelectorAll('.page-tab-close').forEach(btn => {
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        const pid = btn.getAttribute('data-close-page-id');
-        if (pid) send({ type: 'close_page', pageId: pid });
-      });
-    });
+    pageSelect.innerHTML = pages.map(p =>
+      '<option value="' + esc(p.id) + '"' + (p.id === state.selectedPageId ? ' selected' : '') + '>' + esc(p.label || p.id) + '</option>'
+    ).join('');
     const active = pages.find(p => p.id === state.selectedPageId) || pages[0];
+    activePageId = active ? active.id : '';
     if (active && active.url) urlBar.textContent = active.url;
     if (screen.style.display === 'none') {
       emptyScreen.textContent = 'Connected to ' + (active ? (active.label || active.id) : 'page') + ' - waiting for frame...';
     }
   }
+
+  function setViewportMaximized(next) {
+    viewportMaximized = Boolean(next);
+    document.body.classList.toggle('maximized-viewport', viewportMaximized);
+    if (stageMaxBtn) {
+      stageMaxBtn.innerHTML = viewportMaximized ? '&#10064;' : '&#9633;';
+      stageMaxBtn.title = viewportMaximized ? 'Restore BrowserCast layout' : 'Maximize viewport to fill BrowserCast window';
+    }
+  }
+
+  if (stageMaxBtn) {
+    stageMaxBtn.addEventListener('click', () => setViewportMaximized(!viewportMaximized));
+  }
+  if (stageCloseBtn) {
+    stageCloseBtn.addEventListener('click', () => {
+      if (activePageId) {
+        send({ type: 'close_page', pageId: activePageId });
+      }
+    });
+  }
+
+  // --- Multi-Window Split View ---
+  function destroySplitPanes() {
+    for (const p of splitPanes) {
+      p.closed = true;
+      if (p.ws) { try { p.ws.close(); } catch {} p.ws = null; }
+    }
+    splitPanes = [];
+    splitGridEl.innerHTML = '';
+    stageEl.classList.remove('split-active');
+    splitGridEl.classList.remove('cols-2', 'cols-4');
+  }
+
+  function updateSplitButton() {
+    if (!splitBtn) return;
+    splitBtn.textContent = splitCount === 1 ? 'Split: 1' : (splitCount === 2 ? 'Split: 2' : 'Split: 2x2');
+    splitBtn.className = 'pill' + (splitCount > 1 ? ' split-on' : '');
+  }
+
+  function syncSplitSessionSelects() {
+    if (splitCount <= 1) return;
+    const vis = visibleSessions();
+    const pool = vis.length ? vis : sessions;
+    for (const pane of splitPanes) {
+      if (!pane.sessionSel) continue;
+      pane.sessionSel.innerHTML = pool.map(s =>
+        '<option value="' + esc(s.id) + '"' + (s.id === pane.sessionId ? ' selected' : '') + '>' + esc(s.label || s.id) + '</option>'
+      ).join('');
+    }
+  }
+
+  function connectPaneWs(pane, session) {
+    pane.connGen += 1;
+    const gen = pane.connGen;
+    if (pane.ws) { try { pane.ws.close(); } catch {} pane.ws = null; }
+    pane.sessionId = session ? session.id : '';
+    pane.img.style.display = 'none';
+    pane.empty.style.display = 'block';
+    pane.empty.textContent = session ? ('Connecting to ' + (session.label || session.id) + '...') : 'No session selected';
+    if (!session) return;
+    const wsUrl = session.wsUrl || ((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    const sock = new WebSocket(wsUrl);
+    pane.ws = sock;
+    sock.addEventListener('open', () => {
+      if (pane.closed || gen !== pane.connGen) { try { sock.close(); } catch {} return; }
+      sock.send(JSON.stringify({ type: 'subscribe_projector' }));
+    });
+    sock.addEventListener('close', () => {
+      if (pane.closed || gen !== pane.connGen) return;
+      setTimeout(() => { if (!pane.closed && gen === pane.connGen) connectPaneWs(pane, session); }, 1800);
+    });
+    sock.addEventListener('message', ev => {
+      if (pane.closed || gen !== pane.connGen) return;
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'projector_pages') {
+        const st = msg.payload || {};
+        const pages = st.pages || [];
+        pane.pageSel.innerHTML = pages.length
+          ? pages.map(pg => '<option value="' + esc(pg.id) + '"' + (pg.id === st.selectedPageId ? ' selected' : '') + '>' + esc(pg.label || pg.id) + '</option>').join('')
+          : '<option value="">No pages</option>';
+        const act = pages.find(pg => pg.id === st.selectedPageId) || pages[0];
+        pane.pageId = act ? act.id : '';
+        pane.urlEl.textContent = (act && act.url) ? act.url : 'about:blank';
+        if (!pages.length) {
+          pane.img.style.display = 'none';
+          pane.empty.style.display = 'block';
+          pane.empty.textContent = 'Waiting for browser page in ' + (session.label || session.id) + '...';
+        }
+      } else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
+        pane.img.src = 'data:image/jpeg;base64,' + msg.payload.data;
+        pane.img.style.display = 'block';
+        pane.empty.style.display = 'none';
+        if (msg.payload.url) pane.urlEl.textContent = msg.payload.url;
+      }
+    });
+  }
+
+  function setSplitMode(nextCount) {
+    destroySplitPanes();
+    splitCount = nextCount;
+    updateSplitButton();
+    if (splitCount <= 1) return;
+
+    const vis = visibleSessions();
+    const pool = vis.length ? vis : sessions;
+    stageEl.classList.add('split-active');
+    splitGridEl.classList.add(splitCount === 2 ? 'cols-2' : 'cols-4');
+
+    for (let i = 0; i < splitCount; i++) {
+      const assigned = pool[i % Math.max(1, pool.length)] || null;
+      const paneId = 'pane-' + i + '-' + Date.now();
+      const el = document.createElement('div');
+      el.className = 'split-pane' + (i === 0 ? ' focused' : '');
+      el.innerHTML =
+        '<div class="pane-bar">' +
+          '<select class="pane-session-select" title="Select Aery session"></select>' +
+          '<select class="pane-page-select" title="Select browser page"><option value="">No pages</option></select>' +
+          '<span class="pane-url">about:blank</span>' +
+          '<div class="pane-win-controls">' +
+            '<button type="button" class="win-btn pane-max-btn" title="Maximize pane to fill BrowserCast window">&#9633;</button>' +
+            '<button type="button" class="win-btn win-close pane-close-btn" title="Close split pane">&times;</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="pane-body">' +
+          '<img class="pane-screen" draggable="false" alt="Split Viewport" />' +
+          '<div class="pane-empty">Connecting...</div>' +
+        '</div>';
+      splitGridEl.appendChild(el);
+      const pane = {
+        id: paneId,
+        el,
+        sessionSel: el.querySelector('.pane-session-select'),
+        pageSel: el.querySelector('.pane-page-select'),
+        urlEl: el.querySelector('.pane-url'),
+        maxBtn: el.querySelector('.pane-max-btn'),
+        closeBtn: el.querySelector('.pane-close-btn'),
+        img: el.querySelector('.pane-screen'),
+        empty: el.querySelector('.pane-empty'),
+        sessionId: assigned ? assigned.id : '',
+        pageId: '',
+        ws: null,
+        connGen: 0,
+        maximized: false,
+        closed: false,
+      };
+      splitPanes.push(pane);
+
+      el.addEventListener('mousedown', () => {
+        focusedPaneId = pane.id;
+        for (const other of splitPanes) other.el.classList.toggle('focused', other.id === pane.id);
+        const s = sessions.find(x => x.id === pane.sessionId);
+        if (s && s.id !== activeSessionId) selectSession(s);
+      });
+      pane.sessionSel.addEventListener('change', () => {
+        const s = sessions.find(x => x.id === pane.sessionSel.value);
+        if (s) connectPaneWs(pane, s);
+      });
+      pane.pageSel.addEventListener('change', () => {
+        if (pane.ws && pane.ws.readyState === WebSocket.OPEN && pane.pageSel.value) {
+          pane.ws.send(JSON.stringify({ type: 'select_page', pageId: pane.pageSel.value }));
+        }
+      });
+      pane.maxBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        pane.maximized = !pane.maximized;
+        pane.el.classList.toggle('pane-maximized', pane.maximized);
+        pane.maxBtn.innerHTML = pane.maximized ? '&#10064;' : '&#9633;';
+        pane.maxBtn.title = pane.maximized ? 'Restore split view' : 'Maximize pane to fill BrowserCast window';
+      });
+      pane.closeBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (splitPanes.length <= 2) {
+          const remaining = splitPanes.find(other => other.id !== pane.id);
+          const remSession = remaining ? sessions.find(x => x.id === remaining.sessionId) : null;
+          setSplitMode(1);
+          if (remSession && remSession.id !== activeSessionId) selectSession(remSession);
+        } else {
+          pane.closed = true;
+          if (pane.ws) { try { pane.ws.close(); } catch {} }
+          pane.el.remove();
+          splitPanes = splitPanes.filter(other => other.id !== pane.id);
+        }
+      });
+    }
+    syncSplitSessionSelects();
+    for (const pane of splitPanes) {
+      const s = sessions.find(x => x.id === pane.sessionId) || pool[0] || null;
+      connectPaneWs(pane, s);
+    }
+  }
+
+  if (splitBtn) {
+    splitBtn.addEventListener('click', () => {
+      const next = splitCount === 1 ? 2 : (splitCount === 2 ? 4 : 1);
+      setSplitMode(next);
+    });
+  }
+
+  pageSelect.addEventListener('change', () => {
+    if (pageSelect.value) send({ type: 'select_page', pageId: pageSelect.value });
+  });
 
   function renderActivity(items) {
     if (!items || !items.length) {
@@ -889,6 +1242,16 @@ export function renderProjectorHtml(): string {
   }
   // Keyboard goes to the agent browser whenever Take Control is ON (no need to keep the image focused).
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !controlEnabled) {
+      if (viewportMaximized) { setViewportMaximized(false); return; }
+      const maxPane = splitPanes.find(p => p.maximized);
+      if (maxPane) {
+        maxPane.maximized = false;
+        maxPane.el.classList.remove('pane-maximized');
+        maxPane.maxBtn.innerHTML = '&#9633;';
+        return;
+      }
+    }
     if (!controlEnabled || isLocalField(document.activeElement)) return;
     if (MODIFIER_KEYS.includes(e.key)) return;
     const mods = [];

@@ -234,8 +234,13 @@ describe("ProjectorBridge", () => {
 		expect(await bridge.closePage("nonexistent")).toBe(false);
 
 		const html = renderProjectorHtml();
-		expect(html).toContain('id="page-tab-bar"');
-		expect(html).toContain("page-tab-close");
+		expect(html).toContain('id="page-select"');
+		expect(html).not.toContain('id="page-tab-bar"');
+		expect(html).toContain("session-tab-close");
+		expect(html).toContain('id="stage-max-btn"');
+		expect(html).toContain('id="stage-close-btn"');
+		expect(html).toContain('id="split-btn"');
+		expect(html).toContain('id="split-grid"');
 		expect(html).toContain("close_page");
 	});
 });
