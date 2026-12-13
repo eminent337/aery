@@ -952,6 +952,7 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 	};
 
 	let matchedRow: WhatsAppWebScrapedRow | null = await pollForMatchedRow(4_500);
+	let matchedMode: "pane-side" | "drawer" = "pane-side";
 	const qDigits = extractWhatsAppPhoneDigits(rawTarget);
 	if (!matchedRow && qDigits.length >= 10) {
 		const tail9 = qDigits.slice(-9);
@@ -963,12 +964,80 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 	if (!matchedRow) {
 		const drawerRows = await searchWhatsAppWebNewChatDrawer(page, primarySearch || rawTarget, rawTarget);
 		matchedRow = pickBestWhatsAppWebRow(drawerRows, rawTarget);
+		if (matchedRow) matchedMode = "drawer";
 	}
 
 	let matchedName = matchedRow?.title || (qDigits ? `+${qDigits}` : rawTarget);
 
 	if (matchedRow) {
-		await page.mouse.click(matchedRow.x!, matchedRow.y!);
+		// Virtualized search rows in `#pane-side` can sit off-screen (e.g. y > viewport height).
+		// Always scroll the matched row into the visible viewport before clicking, and recompute fresh coordinates.
+		const scrollAndGetFreshPoint = async (title: string, mode: "pane-side" | "drawer", domClick: boolean) => {
+			return page
+				.evaluate(
+					(targetTitle: string, searchMode: string, triggerDomClick: boolean) => {
+						const doc = document as any;
+						const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+						const want = norm(targetTitle);
+						const rowEls =
+							searchMode === "drawer"
+								? (Array.from(doc.querySelectorAll('[role="listitem"]')) as any[]).filter(
+										el => !el.closest?.("#pane-side"),
+									)
+								: (Array.from(doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]')) as any[]);
+						let bestEl: any = null;
+						for (const el of rowEls) {
+							const spans = Array.from(el.querySelectorAll?.('span[title], span[dir="auto"]') ?? []) as any[];
+							const exactSpan = spans.some(
+								sp => norm(String(sp.getAttribute?.("title") ?? sp.textContent ?? "")) === want,
+							);
+							if (exactSpan) {
+								bestEl = el;
+								break;
+							}
+							if (!bestEl && norm(String(el.innerText ?? "")).includes(want)) {
+								bestEl = el;
+							}
+						}
+						if (!bestEl) return null;
+						bestEl.scrollIntoView?.({ block: "center", inline: "nearest" });
+						if (triggerDomClick) {
+							const target = bestEl.querySelector?.('[role="gridcell"]') ?? bestEl;
+							if (typeof target.click === "function") target.click();
+						}
+						const r = bestEl.getBoundingClientRect?.();
+						if (!r || r.width <= 0 || r.height <= 0) return null;
+						return {
+							x: r.x + Math.min(r.width * 0.5, 160),
+							y: r.y + r.height / 2,
+							inView: r.top >= 0 && r.bottom <= (window.innerHeight || 860),
+						};
+					},
+					title,
+					mode,
+					domClick,
+				)
+				.catch(() => null);
+		};
+
+		const scrolled = await scrollAndGetFreshPoint(matchedRow.title, matchedMode, false);
+		await new Promise(r => setTimeout(r, 150));
+		const fresh = await scrollAndGetFreshPoint(matchedRow.title, matchedMode, false);
+		const clickPoint = fresh ?? scrolled;
+		if (clickPoint && clickPoint.inView) {
+			await page.mouse.click(clickPoint.x, clickPoint.y);
+		} else {
+			await scrollAndGetFreshPoint(matchedRow.title, matchedMode, true);
+		}
+
+		// Verify `#main` opened; if not, retry once with a direct DOM click on the scrolled row
+		const mainOpened = await page
+			.waitForSelector('#main header, #main [role="row"]', { timeout: 5_000 })
+			.then(() => true)
+			.catch(() => false);
+		if (!mainOpened) {
+			await scrollAndGetFreshPoint(matchedRow.title, matchedMode, true);
+		}
 	} else {
 		const isIntlPhone =
 			qDigits.length >= 10 &&
@@ -1488,13 +1557,40 @@ async function readMainChatHistoryIncremental(
 	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
 	const seenKeys = new Set<string>();
 	let collected: WhatsAppCachedMessage[] = [];
-	const maxScrollSteps = stopBeforeIsoDate ? 12 : maxCount <= 15 ? 2 : 10;
+	const maxScrollSteps = stopBeforeIsoDate ? 12 : maxCount <= 15 ? 5 : 10;
 	const targetDateUs = stopBeforeIsoDate
 		? (() => {
 				const [y, m, d] = stopBeforeIsoDate.split("-").map(Number);
 				return `${m}/${d}/${y}`;
 			})()
 		: undefined;
+
+	// Unread chats open at the "N UNREAD MESSAGES" divider (often near scrollTop = 0) instead of the bottom.
+	// When reading latest messages (no date filter), jump to the bottom first so the newest messages mount.
+	if (!stopBeforeIsoDate) {
+		const jumpedToLatest = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const main = doc.querySelector("#main");
+				if (!main) return false;
+				const scrollers = Array.from(main.querySelectorAll("div")).filter(
+					(d: any) => d.scrollHeight > d.clientHeight + 40 && d.clientHeight > 150,
+				) as any[];
+				scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+				const scroller = scrollers[0];
+				if (!scroller) return false;
+				const distFromBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+				if (distFromBottom > 200) {
+					scroller.scrollTop = scroller.scrollHeight;
+					return true;
+				}
+				return false;
+			})
+			.catch(() => false);
+		if (jumpedToLatest) {
+			await sleepAbortable(750, signal);
+		}
+	}
 
 	let sawTargetDateStep = -1;
 	for (let step = 0; step <= maxScrollSteps; step++) {
@@ -1513,6 +1609,37 @@ async function readMainChatHistoryIncremental(
 		if (unseen.length > 0) {
 			const converted = materializeScrapedMessages(unseen, matchedName, mediaDir);
 			collected = step === 0 ? converted : [...converted, ...collected];
+		} else if (step === 0 && collected.length === 0) {
+			// Recovery for large/unread groups where the current scroll offset landed on unhydrated placeholder rows:
+			// jump to the bottom of the scroller once so the newest messages mount in the DOM.
+			const jumpedBottom = await page
+				.evaluate(() => {
+					const doc = document as any;
+					const main = doc.querySelector("#main");
+					if (!main) return false;
+					const scrollers = Array.from(main.querySelectorAll("div")).filter(
+						(d: any) => d.scrollHeight > d.clientHeight + 40 && d.clientHeight > 150,
+					) as any[];
+					scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+					const scroller = scrollers[0];
+					if (!scroller) return false;
+					scroller.scrollTop = scroller.scrollHeight;
+					return true;
+				})
+				.catch(() => false);
+			if (jumpedBottom) {
+				await sleepAbortable(900, signal);
+				await expandReadMoreInMainChat(page);
+				const bottomBatch = await scrapeVisibleMainChatMessages(page);
+				const bottomUnseen = bottomBatch.filter(item => {
+					if (seenKeys.has(item.dedupKey)) return false;
+					seenKeys.add(item.dedupKey);
+					return true;
+				});
+				if (bottomUnseen.length > 0) {
+					collected = materializeScrapedMessages(bottomUnseen, matchedName, mediaDir);
+				}
+			}
 		}
 		if (stopBeforeIsoDate && collected.length > 0) {
 			// Early-stop scrolling as soon as we pass the target date OR have already seen the target date
@@ -1773,14 +1900,18 @@ async function waitForMainChatMessagesSync(
 							clicked = true;
 						}
 					}
-					// Nudge top-of-scroller lazy loader when only 1-3 messages are rendered
-					const scrollers = Array.from(main.querySelectorAll("div")).filter(
-						(d: any) => d.scrollHeight > d.clientHeight + 20 && d.clientHeight > 120,
-					) as any[];
-					scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
-					if (scrollers[0]) {
-						scrollers[0].scrollTop = 0;
-						scrollers[0].dispatchEvent(new WheelEvent("wheel", { deltaY: -400, bubbles: true }));
+					// Only nudge the top lazy-loader when ALREADY near the top (scrollTop <= 200) and very sparse (<= 2).
+					// Never slam scrollTop = 0 on long/unread group threads, which jumps away from rendered messages
+					// into unhydrated virtualized placeholder rows!
+					if (msgCount <= 2) {
+						const scrollers = Array.from(main.querySelectorAll("div")).filter(
+							(d: any) => d.scrollHeight > d.clientHeight + 20 && d.clientHeight > 120,
+						) as any[];
+						scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
+						if (scrollers[0] && scrollers[0].scrollTop <= 200) {
+							scrollers[0].scrollTop = 0;
+							scrollers[0].dispatchEvent(new WheelEvent("wheel", { deltaY: -400, bubbles: true }));
+						}
 					}
 				}
 				return { count: msgCount, syncing, clicked };
