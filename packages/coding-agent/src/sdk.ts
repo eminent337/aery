@@ -2276,26 +2276,35 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 
-		// Auto-detect locally linked connectors (WhatsApp, Gmail, Colab, Vault) so Aery
+		// Auto-detect locally linked connectors (WhatsApp, Gmail, Colab, LinkedIn, Vault) so Aery
 		// knows on turn 1 that they are connected and never refuses with "I don't have access".
 		const linkedLocalConnectorNames = new Set<string>();
 		if (options.toolNames === undefined) {
 			const hasWhatsApp =
 				fs.existsSync(path.join(agentDir, "whatsapp-web-profile", ".linked")) ||
+				fs.existsSync(path.join(agentDir, "whatsapp-web-profile", ".linked.json")) ||
 				fs.existsSync(path.join(agentDir, "whatsapp-auth", "creds.json"));
 			const hasGmail =
+				fs.existsSync(path.join(agentDir, "gmail-auth.json")) ||
 				fs.existsSync(path.join(agentDir, "gmail-credentials.json")) ||
 				fs.existsSync(path.join(agentDir, "gmail-accounts.json")) ||
-				fs.existsSync(path.join(agentDir, "gmail-browser-profile", ".linked"));
+				fs.existsSync(path.join(agentDir, "gmail-browser-profile", ".linked")) ||
+				fs.existsSync(path.join(agentDir, "gmail-browser-profile", ".linked.json"));
 			const hasColab =
+				fs.existsSync(path.join(agentDir, "colab-browser-profile", ".linked.json")) ||
 				fs.existsSync(path.join(agentDir, "colab-browser-profile", ".linked")) ||
 				fs.existsSync(path.join(agentDir, "colab-auth.json"));
+			const hasLinkedIn =
+				fs.existsSync(path.join(agentDir, "linkedin-browser-profile", ".linked.json")) ||
+				fs.existsSync(path.join(agentDir, "linkedin-browser-profile", ".linked"));
 			const hasVault =
+				fs.existsSync(path.join(agentDir, "vault.db")) ||
 				fs.existsSync(path.join(agentDir, "vault.enc")) ||
 				fs.existsSync(path.join(agentDir, "vault.json"));
 			if (hasWhatsApp) linkedLocalConnectorNames.add("whatsapp");
 			if (hasGmail) linkedLocalConnectorNames.add("gmail");
 			if (hasColab) linkedLocalConnectorNames.add("colab");
+			if (hasLinkedIn) linkedLocalConnectorNames.add("linkedin");
 			if (hasVault) linkedLocalConnectorNames.add("vault");
 
 			for (const connectorName of linkedLocalConnectorNames) {
