@@ -26,7 +26,10 @@ Drives a real Chromium tab with full puppeteer access via JS execution.
     - **Ask the user which login option they want to use** (listing the exact options visible on the page, e.g. via `ask`):
       - If they choose **Email/Username + Password** -> call `vault(action="request_login", origin, label, fields=[...], reason)` (masked in-terminal modal) -> `browser(action="vault_fill", entry_id=...)`.
       - If they choose **"Continue with Google" / SSO / OAuth / Passkey** -> call `browser(action="human_login", url=...)` so they complete SSO in a visible Chromium/BrowserCast window with session persistence.
-      - If they choose **Email/SMS OTP** -> trigger the code on the page and collect it via `vault(action="request_secret", ...)` (or linked Gmail if available).
+      - If they choose **Email/SMS OTP** -> trigger the code on the page, then collect it via `vault(action="request_otp", origin, label, reason)` (one-time masked terminal prompt, NOT saved to Vault) and fill it with `browser(action="vault_fill", entry_id="otp:...")` (supports both single and split 6-box OTP inputs).
+  - **Step 3 - Post-login verification boxes**:
+    - **"Verify you are human" / CAPTCHA / Turnstile / reCAPTCHA / hCaptcha**: NEVER try to solve, bypass, or retry headlessly — immediately call `browser(action="human_login", url=...)` so the user clicks the verification box directly (and the signed-in session persists).
+    - **One-time 2FA / SMS / Email verification code boxes**: call `vault(action="request_otp", origin, label, reason)` to prompt the user in the terminal without saving to Vault, then immediately call `browser(action="vault_fill", entry_id="otp:...")`.
 - Tabs survive across `run` calls and across in-process subagents. Open once, reuse many times.
 - Browser kinds, selected by the `app` field on `open`:
   - default (no `app`) → headless Chromium with stealth patches.

@@ -6,7 +6,7 @@ import * as z from "zod/v4";
 import browserDescription from "../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { ZeroLlmVault } from "../security/vault";
-import { executeVaultBrowserSignIn } from "../security/vault-browser";
+import { executeVaultBrowserSignIn, isOneTimeOtpId } from "../security/vault-browser";
 import { enforceInlineByteCap } from "../session/streaming-output";
 import { truncateForPrompt } from "./approval";
 import { acquireBrowser, type BrowserHandle, type BrowserKind, type BrowserKindTag } from "./browser/registry";
@@ -498,14 +498,15 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 		const vault = new ZeroLlmVault(path.join(getAgentDir(), "vault.db"));
 		try {
 			const entryId = params.entry_id.trim();
-			const meta = vault.getMetadata(entryId);
+			const isOneTimeOtp = isOneTimeOtpId(entryId);
+			const meta = isOneTimeOtp ? undefined : vault.getMetadata(entryId);
 			let originKey = entryId;
 			try {
 				originKey = `${entryId}@${new URL(tab.info.url).origin}`;
 			} catch {
 				// Use entryId fallback for non-HTTP URLs (e.g. about:blank)
 			}
-			if (ctx?.hasUI && ctx.ui && !SESSION_APPROVED_VAULT_LOGINS.has(originKey)) {
+			if (!isOneTimeOtp && ctx?.hasUI && ctx.ui && !SESSION_APPROVED_VAULT_LOGINS.has(originKey)) {
 				const accountLabel = meta?.kind === "login" && meta.username ? ` (${meta.username})` : "";
 				const APPROVE_ONCE = "✓ Approve once";
 				const APPROVE_SESSION = "✓ Approve for this session";
@@ -550,7 +551,7 @@ return await page.evaluate((cfg) => {
     return null;
   };
   const fill = (selector, fallbacks, value) => {
-    if (typeof value !== "string") return false;
+    if (typeof value !== "string" || value.length === 0) return false;
     const el = resolveInput(selector, fallbacks);
     if (!el) return false;
     el.focus();
@@ -580,19 +581,53 @@ return await page.evaluate((cfg) => {
     cfg.username,
   );
   const filledPassword = fill(cfg.passwordSelector, ['input[type="password"]'], cfg.password);
-  const filledTotp = cfg.totpCode
-    ? fill(cfg.totpSelector, ['input[autocomplete="one-time-code"]', 'input[name*="otp" i]', 'input[name*="code" i]'], cfg.totpCode)
-    : false;
+  const fillOtp = (selector, code) => {
+    if (typeof code !== "string" || !code.trim()) return false;
+    const cleanCode = code.trim();
+    // Support split multi-box OTP inputs (e.g. 6 separate <input maxlength="1"> boxes)
+    const singleCharBoxes = Array.from(
+      document.querySelectorAll('input[maxlength="1"], input[aria-label*="digit" i], input[data-testid*="otp" i][maxlength="1"]')
+    ).filter(el => isVisible(el) && !el.disabled && !el.readOnly && el.type !== "hidden" && el.type !== "checkbox" && el.type !== "radio");
+    if (singleCharBoxes.length >= 4 && singleCharBoxes.length <= 8 && cleanCode.length >= 4) {
+      const chars = cleanCode.split("");
+      for (let i = 0; i < Math.min(singleCharBoxes.length, chars.length); i++) {
+        const box = singleCharBoxes[i];
+        box.focus();
+        if (nativeSetter && box instanceof HTMLInputElement) {
+          nativeSetter.call(box, chars[i]);
+        } else {
+          box.value = chars[i];
+        }
+        box.dispatchEvent(new Event("input", { bubbles: true }));
+        box.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return true;
+    }
+    return fill(
+      selector,
+      [
+        'input[autocomplete="one-time-code"]',
+        'input[name*="otp" i]',
+        'input[name*="totp" i]',
+        'input[name*="code" i]',
+        'input[inputmode="numeric"]',
+        'input[type="tel"]',
+        'input[type="text"]',
+      ],
+      cleanCode,
+    );
+  };
+  const filledTotp = cfg.totpCode ? fillOtp(cfg.totpSelector, cfg.totpCode) : false;
   let submitted = false;
   const findSubmit = () => {
     if (cfg.submitSelector) {
       const direct = document.querySelector(cfg.submitSelector);
       if (direct) return direct;
     }
-    const byAttr = document.querySelector('button[name="login"], button[type="submit"], div[role="button"][aria-label*="Log in" i], div[role="button"][aria-label*="Sign in" i]');
+    const byAttr = document.querySelector('button[name="login"], button[type="submit"], div[role="button"][aria-label*="Log in" i], div[role="button"][aria-label*="Sign in" i], div[role="button"][aria-label*="Verify" i]');
     if (byAttr) return byAttr;
     const btns = Array.from(document.querySelectorAll('button, div[role="button"], input[type="submit"]'));
-    return btns.find(b => /^(log\\s*in|sign\\s*in|continue)$/i.test((b.textContent || b.value || "").trim()) && b.getBoundingClientRect().width > 0) || null;
+    return btns.find(b => /^(log\\s*in|sign\\s*in|continue|verify|confirm|submit)$/i.test((b.textContent || b.value || "").trim()) && b.getBoundingClientRect().width > 0) || null;
   };
   const btn = findSubmit();
   if (btn && typeof btn.click === "function") {
@@ -635,7 +670,7 @@ return await page.evaluate((cfg) => {
 				},
 			);
 
-			let postState: { url?: string; title?: string; securityCheck?: boolean } = {};
+			let postState: { url?: string; title?: string; captchaCheck?: boolean; otpCheck?: boolean; securityCheck?: boolean } = {};
 			if (signInResult.submitted) {
 				try {
 					const startUrl = tab.info.url;
@@ -648,8 +683,16 @@ while (Date.now() < deadline) {
 }
 return await page.evaluate(() => {
   const txt = (document.body?.innerText || "").toLowerCase();
-  const securityCheck = /security check|verify you are human|captcha|unusual activity|two-factor|verification code/.test(txt);
-  return { url: location.href, title: document.title, securityCheck };
+  const hasCaptchaFrame = Boolean(
+    document.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i], iframe[src*="challenges.cloudflare.com" i], .g-recaptcha, .h-captcha, .cf-turnstile')
+  );
+  const captchaCheck = hasCaptchaFrame || /verify you are human|i'?m not a robot|captcha|cloudflare|human verification|security challenge/.test(txt);
+  const hasOtpBoxes =
+    Boolean(document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i]')) ||
+    document.querySelectorAll('input[maxlength="1"]').length >= 4;
+  const otpCheck = !captchaCheck && (hasOtpBoxes || /verification code|two-factor|2-step|enter the code|6-digit|one-time/.test(txt));
+  const securityCheck = captchaCheck || otpCheck || /security check|unusual activity/.test(txt);
+  return { url: location.href, title: document.title, captchaCheck, otpCheck, securityCheck };
 });
 `;
 					const { returnValue } = await runInTab(name, {
@@ -669,14 +712,22 @@ return await page.evaluate(() => {
 				`Vault sign-in executed for "${signInResult.entry.label}" (${signInResult.entry.id}) on ${postState.url ?? tab.info.url}`,
 				`Username filled: ${signInResult.filledUsername}`,
 				`Password filled: ${signInResult.filledPassword}`,
-				`TOTP filled: ${signInResult.filledTotp}`,
+				`TOTP/OTP filled: ${signInResult.filledTotp}`,
 				`Submitted: ${signInResult.submitted}`,
 				...(postState.title ? [`Page title: ${postState.title}`] : []),
-				...(postState.securityCheck
+				...(postState.captchaCheck
 					? [
-							"Notice: Site is showing a security/verification check. If needed, open /browsercast and click Read-Only -> Take Control: ON to complete it directly on this live tab.",
+							`Notice: CAPTCHA / "Verify you are human" challenge detected. Do NOT retry or bypass headlessly — immediately call browser(action="human_login", url="${postState.url ?? tab.info.url}") so the user can complete the verification box directly.`,
 						]
-					: []),
+					: postState.otpCheck
+						? [
+								`Notice: Verification code / OTP box detected. Call vault(action="request_otp", origin="${postState.url ?? tab.info.url}", label="${signInResult.entry.label}", reason="Enter verification code") to prompt the user in the terminal (not saved to Vault), then immediately call browser(action="vault_fill", entry_id="otp:...") to fill the box(es).`,
+							]
+						: postState.securityCheck
+							? [
+									`Notice: Site is showing a security/verification check. Call browser(action="human_login", url="${postState.url ?? tab.info.url}") or let the user take control in /browsercast.`,
+								]
+							: []),
 			].join("\n");
 			details.result = summary;
 			return toolResult(details).text(summary).done();

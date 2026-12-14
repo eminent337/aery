@@ -13,15 +13,16 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@aryee337/aer
 import { getAgentDir } from "@aryee337/aery-utils/dirs";
 import * as z from "zod/v4";
 import { ZeroLlmVault } from "../security/vault";
+import { storeOneTimeOtp } from "../security/vault-browser";
 import { requestVaultLoginViaLocalForm } from "../security/vault-prompt";
 
 const VaultLoginFieldSchema = z.enum(["username", "email", "password", "totp"]);
 
 const VaultParamsSchema = z.object({
 	action: z
-		.enum(["list", "status", "request_login", "request_secret", "run_with_secrets"])
+		.enum(["list", "status", "request_login", "request_secret", "request_otp", "run_with_secrets"])
 		.describe(
-			"Vault action: list saved metadata, check status, request_login (masked in-terminal login modal saved encrypted to Vault; falls back to browser form when headless), request_secret (masked terminal popup for API keys/tokens/OTP codes), or run_with_secrets (execute shell command with encrypted secrets injected as env vars and auto-redacted output)",
+			"Vault action: list saved metadata, check status, request_login (masked in-terminal login modal saved encrypted to Vault; falls back to browser form when headless), request_secret (masked terminal popup for API keys/tokens saved encrypted to Vault), request_otp (masked in-terminal prompt for a temporary one-time 2FA/SMS/email verification code - NOT saved to Vault, returns otp:... entry_id for browser vault_fill), or run_with_secrets (execute shell command with encrypted secrets injected as env vars and auto-redacted output)",
 		),
 	kind: z.enum(["login", "card", "secret"]).optional().describe("Optional filter by entry kind"),
 	origin: z.string().optional().describe("Site origin (e.g. https://github.com) for filtering or request_login"),
@@ -71,7 +72,7 @@ function stripBracketedPaste(data: string): string {
 
 async function promptMaskedSecretInTerminal(
 	context: AgentToolContext,
-	options: { envVar: string; label: string; reason?: string },
+	options: { envVar: string; label: string; reason?: string; ephemeral?: boolean },
 ): Promise<string | undefined> {
 	const ui = context.ui;
 	if (!ui) return undefined;
@@ -90,11 +91,23 @@ async function promptMaskedSecretInTerminal(
 						const masked =
 							buffer.length > 0
 								? `${uiTheme.fg("accent", "•".repeat(Math.min(buffer.length, 44)))} ${uiTheme.fg("dim", `(${buffer.length} chars)`)}`
-								: uiTheme.fg("dim", "Paste or type secret here (masked - never shown to AI)...");
+								: uiTheme.fg(
+										"dim",
+										options.ephemeral
+											? "Enter one-time verification code (masked - NOT saved to Vault)..."
+											: "Paste or type secret here (masked - never shown to AI)...",
+									);
 						const lines: string[] = [
 							border,
-							`  ${uiTheme.bold(`🔐 Zero-LLM Vault Secret: ${options.label}`)}`,
-							`  ${uiTheme.fg("muted", `Env Var:`)} ${uiTheme.fg("accent", options.envVar)}`,
+							`  ${uiTheme.bold(
+								options.ephemeral
+									? `🔐 One-Time Verification Code: ${options.label}`
+									: `🔐 Zero-LLM Vault Secret: ${options.label}`,
+							)}`,
+							`  ${uiTheme.fg("muted", options.ephemeral ? "Mode:" : "Env Var:")} ${uiTheme.fg(
+								"accent",
+								options.ephemeral ? "One-time (in-memory only, auto-deleted after use)" : options.envVar,
+							)}`,
 						];
 						if (options.reason?.trim()) {
 							lines.push(`  ${uiTheme.fg("muted", `Reason: ${options.reason.trim()}`)}`);
@@ -106,7 +119,12 @@ async function promptMaskedSecretInTerminal(
 						}
 						lines.push("");
 						lines.push(
-							`  ${uiTheme.fg("dim", "Enter: encrypt & save to Vault · Backspace: delete · Esc: cancel")}`,
+							`  ${uiTheme.fg(
+								"dim",
+								options.ephemeral
+									? "Enter: fill once & discard · Backspace: delete · Esc: cancel"
+									: "Enter: encrypt & save to Vault · Backspace: delete · Esc: cancel",
+							)}`,
 						);
 						lines.push(border);
 						return lines;
@@ -439,6 +457,43 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 						},
 					],
 					details: { logins, secrets, cards },
+				};
+			}
+
+			if (params.action === "request_otp") {
+				if (!params.origin?.trim()) {
+					throw new Error("Action 'request_otp' requires 'origin' (e.g. https://github.com).");
+				}
+				const origin = params.origin.trim();
+				const label = params.label?.trim() || new URL(origin).hostname;
+				let otpValue: string | undefined;
+				if (this.#onSecretPrompt) {
+					otpValue = await this.#onSecretPrompt({ envVar: "ONE_TIME_OTP", label, reason: params.reason });
+				} else if (context?.hasUI && context.ui) {
+					otpValue = await promptMaskedSecretInTerminal(context, {
+						envVar: "ONE_TIME_OTP",
+						label,
+						reason: params.reason ?? "Enter the one-time verification code sent to your email or phone",
+						ephemeral: true,
+					});
+				} else {
+					throw new Error(
+						`Action 'request_otp' requires an interactive terminal UI so the user can enter the one-time verification code securely.`,
+					);
+				}
+
+				if (!otpValue?.trim()) {
+					throw new Error(`User cancelled verification code entry for ${label}.`);
+				}
+				const otpMeta = storeOneTimeOtp({ code: otpValue.trim(), origin, label });
+				return {
+					content: [
+						{
+							type: "text",
+							text: `User entered one-time verification code for "${otpMeta.label}" (${otpMeta.origin}) [entry_id=${otpMeta.id}] (in-memory only, NOT saved to Vault, auto-deleted after one use). Raw code was never exposed to the model. Immediately call browser action="vault_fill" with entry_id="${otpMeta.id}".`,
+						},
+					],
+					details: { entry: otpMeta, ephemeral: true },
 				};
 			}
 

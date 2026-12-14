@@ -1150,4 +1150,104 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			vault.close();
 		}
 	});
+
+	test("VaultTool request_otp captures one-time code in terminal without saving to vault.db and consumes once on matching origin", async () => {
+		const { executeVaultBrowserSignIn } = await import("../src/security/vault-browser");
+		const dir = makeTempDir("aery-vault-otp-");
+		const dbPath = path.join(dir, "vault.db");
+		const tool = new VaultTool(dbPath, { openBrowser: false });
+		const rawOtp = "482913";
+		let renderedOtp = "";
+
+		const res = await tool.execute(
+			"v-otp-1",
+			{
+				action: "request_otp",
+				origin: "https://portal.example.com/verify",
+				label: "Example Portal",
+				reason: "Enter 6-digit SMS code",
+			},
+			undefined,
+			undefined,
+			{
+				hasUI: true,
+				ui: {
+					custom: async (factory: any) => {
+						let out: unknown;
+						const comp = await factory(
+							{ requestRender: () => {} },
+							{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+							{},
+							(v: unknown) => {
+								out = v;
+							},
+						);
+						comp.handleInput(rawOtp);
+						renderedOtp = comp.render(80).join("\n");
+						comp.handleInput("\r");
+						return out;
+					},
+				},
+			} as any,
+		);
+
+		expect(renderedOtp).toContain("One-Time Verification Code");
+		expect(renderedOtp).toContain("••••••");
+		expect(renderedOtp).not.toContain(rawOtp);
+
+		const outText = res.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(outText).toContain("NOT saved to Vault");
+		expect(outText).not.toContain(rawOtp);
+
+		const otpId = (res.details as { entry: { id: string } }).entry.id;
+		expect(otpId.startsWith("otp:")).toBe(true);
+
+		const vault = new ZeroLlmVault(dbPath);
+		try {
+			// Must NOT be persisted in vault.db
+			expect(vault.listMetadata()).toHaveLength(0);
+
+			// Wrong origin must be rejected (and NOT consume the code)
+			await expect(
+				executeVaultBrowserSignIn(
+					vault,
+					{
+						currentUrl: "https://evil.example.org/verify",
+						fillFields: async () => ({ filledUsername: false, filledPassword: false, filledTotp: true, submitted: true }),
+					},
+					{ entryId: otpId },
+				),
+			).rejects.toThrow(/Origin mismatch/);
+
+			// Matching origin fills the code and consumes it once
+			let injectedCode = "";
+			const fillRes = await executeVaultBrowserSignIn(
+				vault,
+				{
+					currentUrl: "https://portal.example.com/2fa",
+					fillFields: async fields => {
+						injectedCode = fields.totpCode ?? "";
+						return { filledUsername: false, filledPassword: false, filledTotp: true, submitted: true };
+					},
+				},
+				{ entryId: otpId },
+			);
+			expect(injectedCode).toBe(rawOtp);
+			expect(fillRes.filledTotp).toBe(true);
+
+			// Second use must fail because the one-time OTP was deleted immediately on use
+			await expect(
+				executeVaultBrowserSignIn(
+					vault,
+					{
+						currentUrl: "https://portal.example.com/2fa",
+						fillFields: async () => ({ filledUsername: false, filledPassword: false, filledTotp: true, submitted: true }),
+					},
+					{ entryId: otpId },
+				),
+			).rejects.toThrow(/expired or was already used/);
+		} finally {
+			vault.close();
+		}
+	});
 });
