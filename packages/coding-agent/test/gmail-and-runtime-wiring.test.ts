@@ -1078,4 +1078,76 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(filterWhatsAppMessages(sample, { date: "Thursday", sender: "You" }, sundayDec13).map(m => m.id)).toEqual(["3"]);
 		expect(filterWhatsAppMessages(sample, { query: "prayers" }, sundayDec13).map(m => m.id)).toEqual(["4"]);
 	});
+
+	test("VaultTool request_login uses masked in-terminal overlay with dynamic fields and saves encrypted to Vault", async () => {
+		const dir = makeTempDir("aery-vault-term-login-");
+		const dbPath = path.join(dir, "vault.db");
+		const tool = new VaultTool(dbPath, { openBrowser: false });
+		const rawPass = "TerminalVaultPass#99";
+		let renderedDuringPassword = "";
+
+		const res = await tool.execute(
+			"v-term-login-1",
+			{
+				action: "request_login",
+				origin: "https://portal.example.com/signin",
+				label: "Example Portal",
+				fields: ["email", "password"],
+				reason: "Sign in to Example Portal",
+			},
+			undefined,
+			undefined,
+			{
+				hasUI: true,
+				ui: {
+					custom: async (factory: any) => {
+						let resolvedValue: unknown;
+						const comp = await factory(
+							{ requestRender: () => {} },
+							{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+							{},
+							(val: unknown) => {
+								resolvedValue = val;
+							},
+						);
+						// Type email + Enter -> advances to Password
+						comp.handleInput("user@example.com");
+						comp.handleInput("\r");
+						// Paste password via bracketed paste, capture render, then Enter to submit
+						comp.handleInput(`\x1b[200~${rawPass}\x1b[201~`);
+						renderedDuringPassword = comp.render(80).join("\n");
+						comp.handleInput("\r");
+						return resolvedValue;
+					},
+				},
+			} as any,
+		);
+
+		// Overlay shows only Email + Password (no TOTP), masks password, never leaks raw password
+		expect(renderedDuringPassword).toContain("Email: user@example.com");
+		expect(renderedDuringPassword).toContain("Password:");
+		expect(renderedDuringPassword).toContain("••••");
+		expect(renderedDuringPassword).not.toContain(rawPass);
+		expect(renderedDuringPassword).not.toContain("TOTP");
+
+		const outText = res.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(outText).toContain("via terminal Vault modal");
+		expect(outText).toContain("user@example.com");
+		expect(outText).not.toContain(rawPass);
+
+		const entryId = (res.details as { entry: { id: string }; mode: string }).entry.id;
+		expect((res.details as { mode: string }).mode).toBe("terminal");
+
+		const vault = new ZeroLlmVault(dbPath);
+		try {
+			const used = await vault.useLogin(entryId, "https://portal.example.com/signin", async secret => ({
+				userOk: secret.username === "user@example.com",
+				passOk: secret.password === rawPass,
+			}));
+			expect(used.result.userOk).toBe(true);
+			expect(used.result.passOk).toBe(true);
+		} finally {
+			vault.close();
+		}
+	});
 });

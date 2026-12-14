@@ -16,8 +16,17 @@ Drives a real Chromium tab with full puppeteer access via JS execution.
   - Opening `https://web.whatsapp.com` automatically reuses Aery's Connect-linked WhatsApp Web profile (`~/.aery/agent/whatsapp-web-profile`) when linked so you do not need to re-scan a QR code (prefer the `whatsapp` tool for listing/reading/sending WhatsApp messages).
 - Authentication workflow (AUTOMATIC):
   - Whenever a page requires login, NEVER ask the user to type passwords into chat and NEVER tell the user to manually run `/vault open`.
-  - **Password logins**: (1) call `vault` with `action: "list"` and `origin` to check for an existing login; (2) if none exists, immediately call `vault` with `action: "request_login"`, `origin`, `label`, and `reason` to pop up the secure local Vault form automatically for the user; (3) once it returns `entry_id`, immediately call `browser` with `action: "vault_fill"` and `entry_id` to sign in.
-  - **Google / Gmail SSO ("Continue with Google") or OAuth/Passkey logins**: call `browser` with `action: "human_login"` and `url` directly so the user can click "Continue with Google" in a real visible Chromium window, saving the session in Aery's persistent browser profile.
+  - **Step 1 - Check Vault & inspect the page's login options**:
+    1. Call `vault` with `action: "list"` and `origin` to check if a saved login already exists. If one exists, immediately call `browser` with `action: "vault_fill"` and `entry_id`.
+    2. Otherwise, inspect the login page's actual auth options (`tab.observe()` / `index_elements`):
+  - **Step 2a - Page ONLY requires username/email + password** (no SSO/OAuth/magic-link alternatives):
+    - Go **straight** to `vault(action="request_login", origin, label, fields=[...], reason)` (passing only the fields the page needs, e.g. `["email", "password"]` or `["username", "password"]`, plus `"totp"` if 2FA is present). This opens a masked (`••••`) modal **directly in the terminal** (no external browser needed) and saves encrypted to Vault.
+    - Once it returns `entry_id`, immediately call `browser(action="vault_fill", entry_id=...)` to sign in.
+  - **Step 2b - Page offers MULTIPLE login options** (e.g. Email + Password AND "Continue with Google" / GitHub / Apple SSO / Magic Link / Passkey):
+    - **Ask the user which login option they want to use** (listing the exact options visible on the page, e.g. via `ask`):
+      - If they choose **Email/Username + Password** -> call `vault(action="request_login", origin, label, fields=[...], reason)` (masked in-terminal modal) -> `browser(action="vault_fill", entry_id=...)`.
+      - If they choose **"Continue with Google" / SSO / OAuth / Passkey** -> call `browser(action="human_login", url=...)` so they complete SSO in a visible Chromium/BrowserCast window with session persistence.
+      - If they choose **Email/SMS OTP** -> trigger the code on the page and collect it via `vault(action="request_secret", ...)` (or linked Gmail if available).
 - Tabs survive across `run` calls and across in-process subagents. Open once, reuse many times.
 - Browser kinds, selected by the `app` field on `open`:
   - default (no `app`) → headless Chromium with stealth patches.

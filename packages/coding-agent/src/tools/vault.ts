@@ -15,11 +15,13 @@ import * as z from "zod/v4";
 import { ZeroLlmVault } from "../security/vault";
 import { requestVaultLoginViaLocalForm } from "../security/vault-prompt";
 
+const VaultLoginFieldSchema = z.enum(["username", "email", "password", "totp"]);
+
 const VaultParamsSchema = z.object({
 	action: z
 		.enum(["list", "status", "request_login", "request_secret", "run_with_secrets"])
 		.describe(
-			"Vault action: list saved metadata, check status, request_login (browser form for site logins), request_secret (masked terminal popup for API keys/tokens), or run_with_secrets (execute shell command with encrypted secrets injected as env vars and auto-redacted output)",
+			"Vault action: list saved metadata, check status, request_login (masked in-terminal login modal saved encrypted to Vault; falls back to browser form when headless), request_secret (masked terminal popup for API keys/tokens/OTP codes), or run_with_secrets (execute shell command with encrypted secrets injected as env vars and auto-redacted output)",
 		),
 	kind: z.enum(["login", "card", "secret"]).optional().describe("Optional filter by entry kind"),
 	origin: z.string().optional().describe("Site origin (e.g. https://github.com) for filtering or request_login"),
@@ -37,6 +39,18 @@ const VaultParamsSchema = z.object({
 		.optional()
 		.describe("Shell command to execute for action='run_with_secrets' (reference secrets as $ENV_VAR)"),
 	username_hint: z.string().optional().describe("Optional pre-filled username/email hint for request_login"),
+	fields: z
+		.array(VaultLoginFieldSchema)
+		.optional()
+		.describe(
+			"Optional list of login fields to request in the terminal modal for request_login (e.g. ['email', 'password'], ['username', 'password'], or ['email', 'password', 'totp']). Defaults to ['username', 'password', 'totp'].",
+		),
+	mode: z
+		.enum(["terminal", "browser"])
+		.optional()
+		.describe(
+			"Input UI mode for request_login: 'terminal' (default in interactive TUI - masked in-terminal overlay, no external browser) or 'browser' (localhost HTML form for password-manager autofill)",
+		),
 	reason: z.string().optional().describe("Short explanation shown to the user explaining why the secret/login is needed"),
 	timeout_seconds: z
 		.number()
@@ -142,6 +156,218 @@ async function promptMaskedSecretInTerminal(
 	return undefined;
 }
 
+interface TerminalLoginPromptResult {
+	username: string;
+	password: string;
+	totpSecret?: string;
+}
+
+type VaultLoginField = z.infer<typeof VaultLoginFieldSchema>;
+
+async function promptLoginInTerminal(
+	context: AgentToolContext,
+	options: {
+		label: string;
+		origin: string;
+		usernameHint?: string;
+		reason?: string;
+		fields?: VaultLoginField[];
+	},
+): Promise<TerminalLoginPromptResult | undefined> {
+	const ui = context.ui;
+	if (!ui || typeof ui.custom !== "function") return undefined;
+
+	const requestedFields: VaultLoginField[] =
+		options.fields && options.fields.length > 0 ? Array.from(new Set(options.fields)) : ["username", "password", "totp"];
+
+	type FieldSpec = {
+		key: "username" | "password" | "totp";
+		label: string;
+		masked: boolean;
+		required: boolean;
+		placeholder: string;
+	};
+
+	const specs: FieldSpec[] = [];
+	const seenKeys = new Set<string>();
+	for (const f of requestedFields) {
+		if (f === "email" && !seenKeys.has("username")) {
+			seenKeys.add("username");
+			specs.push({
+				key: "username",
+				label: "Email",
+				masked: false,
+				required: true,
+				placeholder: "you@example.com",
+			});
+		} else if (f === "username" && !seenKeys.has("username")) {
+			seenKeys.add("username");
+			specs.push({
+				key: "username",
+				label: "Username / Email",
+				masked: false,
+				required: true,
+				placeholder: "username or email",
+			});
+		} else if (f === "password" && !seenKeys.has("password")) {
+			seenKeys.add("password");
+			specs.push({
+				key: "password",
+				label: "Password",
+				masked: true,
+				required: true,
+				placeholder: "masked - never shown to AI",
+			});
+		} else if (f === "totp" && !seenKeys.has("totp")) {
+			seenKeys.add("totp");
+			specs.push({
+				key: "totp",
+				label: "2FA / TOTP Secret (optional)",
+				masked: true,
+				required: false,
+				placeholder: "optional base32 secret (Enter to skip)",
+			});
+		}
+	}
+	if (specs.length === 0) {
+		specs.push(
+			{ key: "username", label: "Username / Email", masked: false, required: true, placeholder: "username or email" },
+			{ key: "password", label: "Password", masked: true, required: true, placeholder: "masked - never shown to AI" },
+		);
+	}
+
+	return ui.custom<TerminalLoginPromptResult | undefined>(
+		(tui, uiTheme, _kb, done) => {
+			const values: Record<"username" | "password" | "totp", string> = {
+				username: options.usernameHint?.trim() ?? "",
+				password: "",
+				totp: "",
+			};
+			let activeIndex = 0;
+			let showError = "";
+
+			const submit = () => {
+				for (let i = 0; i < specs.length; i++) {
+					const sp = specs[i]!;
+					if (sp.required && !values[sp.key].trim()) {
+						activeIndex = i;
+						showError = `${sp.label} is required.`;
+						tui.requestRender();
+						return;
+					}
+				}
+				const totpClean = values.totp.replace(/\s+/g, "").trim();
+				done({
+					username: values.username.trim(),
+					password: values.password,
+					...(totpClean ? { totpSecret: totpClean } : {}),
+				});
+			};
+
+			return {
+				render(width: number): string[] {
+					const innerW = Math.max(44, Math.min(width - 4, 74));
+					const border = uiTheme.fg("border", "─".repeat(innerW));
+					const lines: string[] = [
+						border,
+						`  ${uiTheme.bold(`🔐 Zero-LLM Vault Login: ${options.label}`)}`,
+						`  ${uiTheme.fg("muted", "Origin:")} ${uiTheme.fg("accent", options.origin)}`,
+					];
+					if (options.reason?.trim()) {
+						lines.push(`  ${uiTheme.fg("muted", `Reason: ${options.reason.trim()}`)}`);
+					}
+					lines.push("");
+
+					for (let i = 0; i < specs.length; i++) {
+						const sp = specs[i]!;
+						const isActive = i === activeIndex;
+						const val = values[sp.key];
+						const cursor = isActive ? uiTheme.fg("accent", "❯") : " ";
+						const fieldLabel = isActive ? uiTheme.bold(sp.label) : uiTheme.fg("muted", sp.label);
+						let displayVal: string;
+						if (val.length > 0) {
+							displayVal = sp.masked
+								? `${uiTheme.fg("accent", "•".repeat(Math.min(val.length, 40)))} ${uiTheme.fg("dim", `(${val.length} chars)`)}`
+								: isActive
+									? uiTheme.fg("accent", val)
+									: val;
+						} else {
+							displayVal = uiTheme.fg("dim", sp.placeholder);
+						}
+						lines.push(`  ${cursor} ${fieldLabel}: ${displayVal}`);
+					}
+
+					if (showError) {
+						lines.push("");
+						lines.push(`  ${uiTheme.fg("error", showError)}`);
+					}
+					lines.push("");
+					lines.push(
+						`  ${uiTheme.fg("dim", "Tab / Enter: next field (Enter on last: encrypt & save) · Shift+Tab: prev · Esc: cancel")}`,
+					);
+					lines.push(border);
+					return lines;
+				},
+				handleInput(data: string): void {
+					if (data === "\x1b" || data === "\x03") {
+						done(undefined);
+						return;
+					}
+					// Shift+Tab or Up arrow -> previous field
+					if (data === "\x1b[Z" || data === "\x1b[A") {
+						activeIndex = (activeIndex - 1 + specs.length) % specs.length;
+						showError = "";
+						tui.requestRender();
+						return;
+					}
+					// Tab or Down arrow -> next field
+					if (data === "\t" || data === "\x1b[B") {
+						activeIndex = (activeIndex + 1) % specs.length;
+						showError = "";
+						tui.requestRender();
+						return;
+					}
+					// Enter -> advance to next field, or submit on last field
+					if (data === "\r" || data === "\n") {
+						const currentSpec = specs[activeIndex]!;
+						if (currentSpec.required && !values[currentSpec.key].trim()) {
+							showError = `${currentSpec.label} cannot be empty.`;
+							tui.requestRender();
+							return;
+						}
+						if (activeIndex < specs.length - 1) {
+							activeIndex += 1;
+							showError = "";
+							tui.requestRender();
+						} else {
+							submit();
+						}
+						return;
+					}
+					// Backspace
+					if (data === "\x7f" || data === "\b") {
+						const key = specs[activeIndex]!.key;
+						if (values[key].length > 0) {
+							values[key] = values[key].slice(0, -1);
+							showError = "";
+							tui.requestRender();
+						}
+						return;
+					}
+					const clean = stripBracketedPaste(data).replace(/[\r\n]/g, "");
+					if (!clean || clean.startsWith("\x1b")) return;
+					const key = specs[activeIndex]!.key;
+					values[key] += clean;
+					showError = "";
+					tui.requestRender();
+				},
+				invalidate(): void {},
+			};
+		},
+		{ overlay: true },
+	);
+}
+
 export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly name = "vault";
 	readonly label = "Zero-LLM Vault";
@@ -149,14 +375,22 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly summary = "Store, retrieve, and manage encrypted user vault secrets and credentials";
 	readonly description =
 		"Zero-LLM encrypted Vault for website logins, API keys, tokens, and secrets. " +
-		"Use `request_secret` to pop up a masked terminal prompt where the user pastes an API key/token without exposing it to the AI, then `run_with_secrets` to execute commands with those secrets injected as env vars and auto-redacted from output. " +
-		"Use `request_login` for username/password login forms (paired with browser `vault_fill`), `browser(action='human_login')` for 'Continue with Google' / Gmail SSO / OAuth sites, and `list`/`status` to inspect metadata.";
+		"Use `request_secret` to pop up a masked terminal prompt where the user pastes an API key/token/OTP without exposing it to the AI, then `run_with_secrets` to execute commands with those secrets injected as env vars and auto-redacted from output. " +
+		"Use `request_login` for username/email + password login forms — it opens a masked in-terminal modal directly in Aery (passing `fields` like ['email','password'] to match what the page asks for) and saves encrypted to Vault, paired with `browser(action='vault_fill')`. " +
+		"If a login page offers multiple auth options (e.g. password + Continue with Google/SSO/Magic Link), ask the user which method they want first; use `browser(action='human_login')` for SSO/OAuth/Passkeys and `list`/`status` to inspect metadata.";
 	readonly parameters = VaultParamsSchema;
 
 	readonly #dbPath: string;
 	readonly #openBrowser: boolean;
 	readonly #onPromptUrl?: (url: string) => void;
 	readonly #onSecretPrompt?: (req: { envVar: string; label: string; reason?: string }) => Promise<string | undefined>;
+	readonly #onLoginPrompt?: (req: {
+		label: string;
+		origin: string;
+		usernameHint?: string;
+		reason?: string;
+		fields?: VaultLoginField[];
+	}) => Promise<TerminalLoginPromptResult | undefined>;
 	readonly #cwd: string;
 
 	constructor(
@@ -165,6 +399,13 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 			openBrowser?: boolean;
 			onPromptUrl?: (url: string) => void;
 			onSecretPrompt?: (req: { envVar: string; label: string; reason?: string }) => Promise<string | undefined>;
+			onLoginPrompt?: (req: {
+				label: string;
+				origin: string;
+				usernameHint?: string;
+				reason?: string;
+				fields?: VaultLoginField[];
+			}) => Promise<TerminalLoginPromptResult | undefined>;
 			cwd?: string;
 		},
 	) {
@@ -172,6 +413,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 		this.#openBrowser = options?.openBrowser ?? true;
 		this.#onPromptUrl = options?.onPromptUrl;
 		this.#onSecretPrompt = options?.onSecretPrompt;
+		this.#onLoginPrompt = options?.onLoginPrompt;
 		this.#cwd = options?.cwd ?? process.cwd();
 	}
 
@@ -304,10 +546,52 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 				if (!params.origin?.trim()) {
 					throw new Error("Action 'request_login' requires 'origin' (e.g. https://github.com).");
 				}
-				const label = params.label?.trim() || new URL(params.origin).hostname;
+				const origin = params.origin.trim();
+				const label = params.label?.trim() || new URL(origin).hostname;
+				const useTerminal =
+					params.mode !== "browser" &&
+					(Boolean(this.#onLoginPrompt) || Boolean(context?.hasUI && context.ui && typeof context.ui.custom === "function"));
+
+				if (useTerminal) {
+					const entered = this.#onLoginPrompt
+						? await this.#onLoginPrompt({
+								label,
+								origin,
+								usernameHint: params.username_hint,
+								reason: params.reason,
+								fields: params.fields,
+							})
+						: await promptLoginInTerminal(context!, {
+								label,
+								origin,
+								usernameHint: params.username_hint,
+								reason: params.reason,
+								fields: params.fields,
+							});
+					if (!entered) {
+						throw new Error(`User cancelled login entry for ${label}.`);
+					}
+					const meta = vault.addLogin({
+						label,
+						origin,
+						username: entered.username,
+						password: entered.password,
+						totpSecret: entered.totpSecret,
+					});
+					return {
+						content: [
+							{
+								type: "text",
+								text: `User saved encrypted login "${meta.label}" (${meta.origin}) via terminal Vault modal [entry_id=${meta.id}] (user=${meta.kind === "login" ? meta.username : ""}, totp=${meta.kind === "login" && meta.hasTotp ? "yes" : "no"}). Raw password was never exposed to the model. You can now call browser action="vault_fill" with entry_id="${meta.id}".`,
+							},
+						],
+						details: { entry: meta, mode: "terminal" },
+					};
+				}
+
 				const meta = await requestVaultLoginViaLocalForm(vault, {
 					label,
-					origin: params.origin.trim(),
+					origin,
 					usernameHint: params.username_hint,
 					reason: params.reason,
 					timeoutMs: (params.timeout_seconds ?? 180) * 1000,
@@ -322,7 +606,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 									text: `🔐 Opened encrypted Vault login form for ${label}: ${url}\nEnter your credentials in the browser window (or click the link above).`,
 								},
 							],
-							details: { url, label, origin: (params.origin ?? "").trim() },
+							details: { url, label, origin },
 						});
 					},
 				});
@@ -333,7 +617,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 							text: `User saved encrypted login "${meta.label}" (${meta.origin}) [entry_id=${meta.id}] (user=${meta.kind === "login" ? meta.username : ""}, totp=${meta.kind === "login" && meta.hasTotp ? "yes" : "no"}). You can now call browser action="vault_fill" with entry_id="${meta.id}".`,
 						},
 					],
-					details: { entry: meta },
+					details: { entry: meta, mode: "browser" },
 				};
 			}
 
