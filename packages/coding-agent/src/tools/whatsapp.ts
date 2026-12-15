@@ -43,6 +43,7 @@ import {
 	type WhatsAppChatSummary,
 } from "../connectors/whatsapp";
 import {
+	downloadWhatsAppWebDocument,
 	filterWhatsAppMessages,
 	getWhatsAppWebProfileDir,
 	isWhatsAppWebLinked,
@@ -83,6 +84,7 @@ const whatsappSchema = z.object({
 		"group_info",
 		"check_number",
 		"mark_read",
+		"download_document",
 	] as const),
 	chat: z
 		.string()
@@ -107,6 +109,10 @@ const whatsappSchema = z.object({
 	selectable_count: z.number().int().min(1).max(12).optional().describe("Max selectable choices for action='send_poll' (default 1)"),
 	numbers: z.array(z.string()).optional().describe("Phone numbers to check registration for action='check_number'"),
 	file_path: z.string().optional().describe("Absolute or workspace-relative file path for action='send_file'"),
+	filename: z
+		.string()
+		.optional()
+		.describe("Optional document filename or substring for action='download_document' (defaults to latest document in chat)"),
 	query: z
 		.string()
 		.optional()
@@ -153,6 +159,7 @@ export interface WhatsAppToolDeps {
 	getWhatsAppGroupInfo: typeof getWhatsAppGroupInfo;
 	checkWhatsAppNumbers: typeof checkWhatsAppNumbers;
 	markWhatsAppWebChatRead: typeof markWhatsAppWebChatRead;
+	downloadWhatsAppWebDocument: typeof downloadWhatsAppWebDocument;
 	resolveWhatsAppChatTarget: typeof resolveWhatsAppChatTarget;
 	upsertWhatsAppChatCache: typeof upsertWhatsAppChatCache;
 }
@@ -216,6 +223,7 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			getWhatsAppGroupInfo,
 			checkWhatsAppNumbers,
 			markWhatsAppWebChatRead,
+			downloadWhatsAppWebDocument,
 			resolveWhatsAppChatTarget,
 			upsertWhatsAppChatCache,
 			...deps,
@@ -476,6 +484,69 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 			}
 			return toolResult<Record<string, unknown>>({ jid: resolved.jid, chatName: resolved.chatName, allowed })
 				.text(`Read access revoked and cached messages purged for ${resolved.chatName} (${resolved.jid}).`)
+				.done();
+		}
+
+		if (params.action === "download_document") {
+			const targetChat = params.chat?.trim() || params.to?.trim();
+			if (!targetChat) {
+				throw new ToolError("Missing required 'chat' (group/contact name, phone, or JID) for action 'download_document'.");
+			}
+			if (!webLinked) {
+				throw new ToolError(
+					"Downloading WhatsApp documents requires WhatsApp Web. Run whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp first.",
+				);
+			}
+			const resolved = this.#deps.resolveWhatsAppChatTarget(this.#authDir, targetChat);
+			const chatLabel = resolved?.chatName ?? targetChat;
+			const chatKey = resolved?.jid ?? targetChat;
+			const approvalKeys = buildApprovalKeys(chatKey, chatLabel, targetChat);
+			const readable = loadReadableWhatsAppChats(this.#authDir);
+			const readableKeys = buildApprovalKeys(...readable);
+			const isSelf = Boolean(selfJid && resolved?.jid === selfJid);
+			const sessionAllowed = [...approvalKeys].some(k => this.#sessionApprovedChats.has(k));
+			const diskAllowed = [...approvalKeys].some(k => readableKeys.has(k));
+			const alreadyApproved = isSelf || sessionAllowed || diskAllowed;
+
+			if (!alreadyApproved) {
+				if (context?.hasUI && context.ui) {
+					const ALLOW_ONCE = "✓ Allow";
+					const ALLOW_SESSION = "✓ Allow for this session";
+					const DENY = "✖ Deny";
+					const choice = await context.ui.select(
+						`Allow Aery to download a document from WhatsApp chat "${chatLabel}"?`,
+						[ALLOW_ONCE, ALLOW_SESSION, DENY],
+						{ signal },
+					);
+					if (choice === ALLOW_SESSION) {
+						for (const key of approvalKeys) {
+							this.#sessionApprovedChats.add(key);
+						}
+					} else if (choice !== ALLOW_ONCE) {
+						throw new ToolError(`User denied downloading document from WhatsApp chat "${chatLabel}".`);
+					}
+				} else {
+					throw new ToolError(
+						`Privacy guard: "${chatLabel}" (${chatKey}) is not on your approved readable WhatsApp chats list. Ask the user for permission, then call whatsapp(action="allow_read", chat="${chatLabel}").`,
+					);
+				}
+			}
+
+			const dl = await this.#deps.downloadWhatsAppWebDocument({
+				profileDir: webProfileDir,
+				chat: chatLabel,
+				filename: params.filename?.trim() || params.query?.trim() || undefined,
+				signal,
+			});
+			return toolResult<Record<string, unknown>>({
+				chatName: dl.chatName,
+				filePath: dl.filePath,
+				filename: dl.filename,
+				bytes: dl.bytes,
+			})
+				.text(
+					`Downloaded WhatsApp document "${dl.filename}" (${dl.bytes} bytes) from ${dl.chatName} to ${dl.filePath}. Use the read or read_doc tool on "${dl.filePath}" to inspect its contents.`,
+				)
 				.done();
 		}
 

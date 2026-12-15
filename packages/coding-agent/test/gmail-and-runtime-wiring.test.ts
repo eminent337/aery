@@ -1345,4 +1345,42 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 
 		inh.dispose();
 	});
+
+	test("WhatsAppTool download_document enforces chat privacy guard and returns saved local file path when approved", async () => {
+		const dir = makeTempDir("aery-wa-doc-");
+		const authDir = path.join(dir, "whatsapp-auth");
+		const webProfileDir = path.join(dir, "whatsapp-web-profile");
+		fs.mkdirSync(authDir, { recursive: true });
+		fs.mkdirSync(webProfileDir, { recursive: true });
+		fs.writeFileSync(path.join(webProfileDir, ".linked"), new Date().toISOString());
+
+		const tool = new WhatsAppTool(undefined, authDir, {
+			downloadWhatsAppWebDocument: async opts => ({
+				chatName: opts.chat,
+				filePath: "/tmp/aery-whatsapp-media/scholarship-guide.pdf",
+				filename: opts.filename || "scholarship-guide.pdf",
+				bytes: 42_100,
+			}),
+		});
+
+		expect(tool.parameters.shape.action.options).toContain("download_document");
+
+		// Unapproved headless call must be blocked by privacy guard
+		await expect(
+			tool.execute("wa-doc-1", { action: "download_document", chat: "Study Abroad Group 6" }),
+		).rejects.toThrow(/Privacy guard/);
+
+		// Approved interactive call downloads and returns local path for read / read_doc
+		const res = await tool.execute(
+			"wa-doc-2",
+			{ action: "download_document", chat: "Study Abroad Group 6", filename: "scholarship-guide.pdf" },
+			undefined,
+			undefined,
+			{ hasUI: true, ui: { select: async () => "✓ Allow" } } as any,
+		);
+		const text = res.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text).toContain("scholarship-guide.pdf");
+		expect(text).toContain("/tmp/aery-whatsapp-media/scholarship-guide.pdf");
+		expect(text).toContain("read_doc");
+	});
 });

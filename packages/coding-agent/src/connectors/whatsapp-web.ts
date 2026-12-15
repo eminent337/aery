@@ -1508,7 +1508,9 @@ async function scrapeVisibleMainChatMessages(page: Page): Promise<RawScrapedWhat
 			} else if (hasDoc) {
 				const docTitleEl = msgNode.querySelector?.('a[title], span[title*="."]');
 				const docTitle = docTitleEl?.getAttribute?.("title")?.trim();
-				mediaTag = docTitle ? `[Document: ${docTitle}]` : "[Document]";
+				mediaTag = docTitle
+					? `[Document: ${docTitle} - use whatsapp(action="download_document", filename="${docTitle}") to download & read]`
+					: `[Document - use whatsapp(action="download_document") to download & read]`;
 			} else if (hasSticker) {
 				mediaTag = "[Sticker]";
 			}
@@ -2536,6 +2538,152 @@ export async function markWhatsAppWebChatRead(options: {
 			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
 			await sleepAbortable(1_500, options.signal);
 			return { chatName, markedRead: true };
+		},
+		options.signal,
+	);
+}
+
+/**
+ * Open a WhatsApp chat in WhatsApp Web, locate a document attachment (PDF, DOCX, XLSX, etc.)
+ * matching `filename` (or the latest document in the chat), click its download button,
+ * wait for Chromium to finish saving it to `/tmp/aery-whatsapp-media/`, and return the local path.
+ */
+export async function downloadWhatsAppWebDocument(options: {
+	profileDir: string;
+	chat: string;
+	filename?: string;
+	signal?: AbortSignal;
+}): Promise<{ chatName: string; filePath: string; filename: string; bytes: number }> {
+	if (!isWhatsAppWebLinked(options.profileDir)) {
+		throw new Error(
+			"WhatsApp Web is not linked yet. Call whatsapp(action='connect_web') or link in /settings -> Connect -> WhatsApp.",
+		);
+	}
+	const mediaDir = path.join(os.tmpdir(), "aery-whatsapp-media");
+	fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+
+	return withWhatsAppWebPage(
+		options.profileDir,
+		async page => {
+			const chatName = await openWhatsAppWebChatOnPage(page, options.chat.trim());
+			await waitForMainChatMessagesSync(page, 20_000, options.signal);
+
+			// Configure Chromium CDP download path into our private mediaDir
+			const cdp = await page.createCDPSession();
+			try {
+				await cdp
+					.send("Browser.setDownloadBehavior", {
+						behavior: "allow",
+						downloadPath: mediaDir,
+						eventsEnabled: false,
+					})
+					.catch(async () => {
+						await cdp
+							.send("Page.setDownloadBehavior", {
+								behavior: "allow",
+								downloadPath: mediaDir,
+							})
+							.catch(() => {});
+					});
+
+				const beforeSnapshot = new Map<string, number>();
+				for (const name of fs.readdirSync(mediaDir)) {
+					try {
+						const st = fs.statSync(path.join(mediaDir, name));
+						beforeSnapshot.set(name, st.mtimeMs);
+					} catch {}
+				}
+
+				const wantFile = options.filename?.trim().toLowerCase() ?? "";
+				let clickedDocLabel: string | null = null;
+
+				for (let step = 0; step <= 8; step++) {
+					throwIfWhatsAppAborted(options.signal);
+					clickedDocLabel = await page
+						.evaluate((targetFilename: string) => {
+							const doc = document as any;
+							const main = doc.querySelector("#main");
+							if (!main) return null;
+							const rows = Array.from(main.querySelectorAll('[role="row"]') as Iterable<any>);
+							const docExtRe = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|7z|json|xml|rtf|odt|ods)\b/i;
+
+							// Walk bottom-to-top so the newest matching document is picked first
+							for (let i = rows.length - 1; i >= 0; i--) {
+								const row = rows[i]!;
+								const hasDocIcon = Boolean(row.querySelector?.('[data-icon*="document" i]'));
+								const text = String(row.innerText ?? "").replace(/\s+/g, " ").trim();
+								const titleAttr = String(
+									row.querySelector?.('a[title], span[title*="."]')?.getAttribute?.("title") ?? "",
+								).trim();
+								const combined = `${titleAttr} ${text}`.toLowerCase();
+								const looksLikeDoc = hasDocIcon || docExtRe.test(combined);
+								if (!looksLikeDoc) continue;
+								if (targetFilename && !combined.includes(targetFilename)) {
+									const tokens = targetFilename.split(/[^a-z0-9]+/).filter(Boolean);
+									if (tokens.length === 0 || !tokens.every(t => combined.includes(t))) continue;
+								}
+
+								row.scrollIntoView?.({ block: "center", inline: "nearest" });
+								const dlBtn =
+									row.querySelector?.('[data-icon*="download" i]')?.closest?.('button, [role="button"], div') ??
+									row.querySelector?.('button[aria-label*="Download" i], [role="button"][aria-label*="Download" i]') ??
+									row.querySelector?.('[data-icon*="document" i]')?.closest?.('button, [role="button"], div') ??
+									row.querySelector?.('a[title], span[title*="."]')?.closest?.('button, [role="button"], div');
+								if (dlBtn && typeof dlBtn.click === "function") {
+									dlBtn.click();
+									return titleAttr || text.slice(0, 80) || "document";
+								}
+							}
+							return null;
+						}, wantFile)
+						.catch(() => null);
+
+					if (clickedDocLabel) break;
+					const moved = await scrollMainChatUpOneStep(page);
+					if (!moved) break;
+					await sleepAbortable(650, options.signal);
+				}
+
+				if (!clickedDocLabel) {
+					throw new Error(
+						options.filename
+							? `Could not find document matching "${options.filename}" in WhatsApp chat "${chatName}".`
+							: `Could not find any downloadable document attachment in WhatsApp chat "${chatName}".`,
+					);
+				}
+
+				// Poll mediaDir for the newly downloaded file (ignore .crdownload / .tmp until complete)
+				const deadline = Date.now() + 25_000;
+				let prevSizes = new Map<string, number>();
+				while (Date.now() < deadline) {
+					throwIfWhatsAppAborted(options.signal);
+					await sleepAbortable(400, options.signal);
+					const entries = fs.readdirSync(mediaDir);
+					for (const name of entries) {
+						if (name.endsWith(".crdownload") || name.endsWith(".tmp") || name.startsWith(".")) continue;
+						const full = path.join(mediaDir, name);
+						let st: fs.Stats;
+						try {
+							st = fs.statSync(full);
+						} catch {
+							continue;
+						}
+						if (!st.isFile() || st.size <= 0) continue;
+						const prevMtime = beforeSnapshot.get(name);
+						if (prevMtime !== undefined && st.mtimeMs <= prevMtime) continue;
+						const lastSize = prevSizes.get(name);
+						if (lastSize === st.size) {
+							return { chatName, filePath: full, filename: name, bytes: st.size };
+						}
+						prevSizes.set(name, st.size);
+					}
+				}
+				throw new Error(
+					`Clicked document "${clickedDocLabel}" in "${chatName}", but timed out waiting for Chromium to finish downloading the file.`,
+				);
+			} finally {
+				await cdp.detach().catch(() => {});
+			}
 		},
 		options.signal,
 	);
