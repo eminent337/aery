@@ -1281,4 +1281,59 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		const tool = new ColabTool();
 		expect(tool.parameters.shape.action.options).toContain("save_to_github");
 	});
+
+	test("SleepInhibitor holds sleep lock during active tasks and suspends after grace delay only when screen stays locked", async () => {
+		const { SleepInhibitor } = await import("../src/session/sleep-inhibitor");
+		let spawned = 0;
+		let killed = 0;
+		let locked = false;
+		let suspended = 0;
+
+		const inh = new SleepInhibitor({
+			platform: "linux",
+			postTaskSuspendDelayMs: 40,
+			spawnInhibitor: () => {
+				spawned += 1;
+				return {
+					kill: () => {
+						killed += 1;
+					},
+				};
+			},
+			isScreenLocked: async () => locked,
+			triggerSuspend: async () => {
+				suspended += 1;
+			},
+		});
+
+		// 1. Unlocked screen -> acquire/release spawns & kills inhibitor, does NOT suspend
+		inh.acquire();
+		inh.acquire();
+		expect(spawned).toBe(1);
+		expect(inh.isActive).toBe(true);
+		inh.release();
+		expect(killed).toBe(0);
+		inh.release();
+		expect(killed).toBe(1);
+		await new Promise(r => setTimeout(r, 80));
+		expect(suspended).toBe(0);
+
+		// 2. Locked screen -> release schedules suspend, cancelled if user starts a new task
+		locked = true;
+		inh.acquire();
+		inh.release();
+		await new Promise(r => setTimeout(r, 15));
+		expect(inh.hasPendingSuspend).toBe(true);
+		inh.acquire(); // cancels pending suspend
+		expect(inh.hasPendingSuspend).toBe(false);
+		await new Promise(r => setTimeout(r, 60));
+		expect(suspended).toBe(0);
+
+		// 3. Locked screen and stays locked -> suspends after grace delay
+		inh.release();
+		await new Promise(r => setTimeout(r, 90));
+		expect(suspended).toBe(1);
+
+		inh.dispose();
+	});
 });

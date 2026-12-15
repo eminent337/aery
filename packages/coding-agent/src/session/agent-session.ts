@@ -23,6 +23,7 @@ import { OwnerMemoryCurator } from "../memory/owner-curator";
 import { TrustGate } from "../security/trust-gate";
 import { TrustRulesStore } from "../security/trust-rules-store";
 import { stopAllContinuousEyeSessions } from "../tools/continuous-eye";
+import { SleepInhibitor } from "./sleep-inhibitor";
 import { ToolFailureCircuitBreaker, TurnFenceManager, type TurnLease } from "./turn-fence";
 import type {
 	AssistantMessage,
@@ -1143,6 +1144,7 @@ export class AgentSession {
 	#progressiveTurnIndex = 0;
 	#checkpointState: CheckpointState | undefined = undefined;
 	#pendingRewindReport: string | undefined = undefined;
+	readonly #sleepInhibitor = new SleepInhibitor();
 	#lastSuccessfulYieldToolCallId: string | undefined = undefined;
 	#unexpectedStopRetryCount = 0;
 	#promptGeneration = 0;
@@ -2238,6 +2240,12 @@ export class AgentSession {
 			this.#maybeAbortStreamingEdit(event);
 		}
 
+		// Hold a Linux sleep inhibitor (--what=sleep) only while Aery is actively working
+		// so the screen can still dim/lock/turn off, and suspend 5 min after completion if locked.
+		if (event.type === "agent_start") {
+			this.#sleepInhibitor.acquire("Aery is executing an active task");
+		}
+
 		// Handle session persistence
 		if (event.type === "message_end") {
 			// Check if this is a hook/custom message
@@ -2400,6 +2408,7 @@ export class AgentSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
+			this.#sleepInhibitor.release();
 			const usage = this.getSessionStats().tokens;
 			await this.#goalRuntime.onAgentEnd({
 				currentUsage: {
@@ -3517,6 +3526,7 @@ export class AgentSession {
 		this.abortRetry();
 		this.abortCompaction();
 		this.agent.abort();
+		this.#sleepInhibitor.dispose();
 		stopAllContinuousEyeSessions();
 		await this.#cancelPostPromptTasks();
 		// Cancel jobs this agent registered so a subagent's teardown doesn't
