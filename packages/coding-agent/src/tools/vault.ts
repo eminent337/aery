@@ -83,19 +83,22 @@ async function promptMaskedSecretInTerminal(
 			(tui, uiTheme, _kb, done) => {
 				let buffer = "";
 				let showError = "";
+				let hideSecret = false;
 
 				return {
 					render(width: number): string[] {
 						const innerW = Math.max(40, Math.min(width - 4, 72));
 						const border = uiTheme.fg("border", "─".repeat(innerW));
-						const masked =
+						const display =
 							buffer.length > 0
-								? `${uiTheme.fg("accent", "•".repeat(Math.min(buffer.length, 44)))} ${uiTheme.fg("dim", `(${buffer.length} chars)`)}`
+								? hideSecret
+									? `${uiTheme.fg("accent", "•".repeat(Math.min(buffer.length, 44)))} ${uiTheme.fg("dim", `(${buffer.length} chars)`)}`
+									: `${uiTheme.fg("accent", buffer)} ${uiTheme.fg("dim", `(${buffer.length} chars)`)}`
 								: uiTheme.fg(
 										"dim",
 										options.ephemeral
-											? "Enter one-time verification code (masked - NOT saved to Vault)..."
-											: "Paste or type secret here (masked - never shown to AI)...",
+											? "Enter one-time verification code (NOT saved to Vault)..."
+											: "Paste or type secret here (never shown to AI)...",
 									);
 						const lines: string[] = [
 							border,
@@ -113,7 +116,7 @@ async function promptMaskedSecretInTerminal(
 							lines.push(`  ${uiTheme.fg("muted", `Reason: ${options.reason.trim()}`)}`);
 						}
 						lines.push("");
-						lines.push(`  ❯ ${masked}`);
+						lines.push(`  ❯ ${display}`);
 						if (showError) {
 							lines.push(`  ${uiTheme.fg("error", showError)}`);
 						}
@@ -122,8 +125,8 @@ async function promptMaskedSecretInTerminal(
 							`  ${uiTheme.fg(
 								"dim",
 								options.ephemeral
-									? "Enter: fill once & discard · Backspace: delete · Esc: cancel"
-									: "Enter: encrypt & save to Vault · Backspace: delete · Esc: cancel",
+									? `Enter: fill once & discard · Ctrl+R: ${hideSecret ? "show" : "hide"} · Esc: cancel`
+									: `Enter: encrypt & save · Ctrl+R: ${hideSecret ? "show" : "hide"} · Esc: cancel`,
 							)}`,
 						);
 						lines.push(border);
@@ -132,6 +135,12 @@ async function promptMaskedSecretInTerminal(
 					handleInput(data: string): void {
 						if (data === "\x1b" || data === "\x03") {
 							done(undefined);
+							return;
+						}
+						// Ctrl+R toggles visibility
+						if (data === "\x12") {
+							hideSecret = !hideSecret;
+							tui.requestRender();
 							return;
 						}
 						if (data === "\r" || data === "\n") {
@@ -234,7 +243,7 @@ async function promptLoginInTerminal(
 				label: "Password",
 				masked: true,
 				required: true,
-				placeholder: "masked - never shown to AI",
+				placeholder: "type password (Ctrl+R to hide - never shown to AI)",
 			});
 		} else if (f === "totp" && !seenKeys.has("totp")) {
 			seenKeys.add("totp");
@@ -263,6 +272,7 @@ async function promptLoginInTerminal(
 			};
 			let activeIndex = 0;
 			let showError = "";
+			let hideSecrets = false;
 
 			const submit = () => {
 				for (let i = 0; i < specs.length; i++) {
@@ -304,11 +314,12 @@ async function promptLoginInTerminal(
 						const fieldLabel = isActive ? uiTheme.bold(sp.label) : uiTheme.fg("muted", sp.label);
 						let displayVal: string;
 						if (val.length > 0) {
-							displayVal = sp.masked
-								? `${uiTheme.fg("accent", "•".repeat(Math.min(val.length, 40)))} ${uiTheme.fg("dim", `(${val.length} chars)`)}`
-								: isActive
-									? uiTheme.fg("accent", val)
-									: val;
+							displayVal =
+								sp.masked && hideSecrets
+									? `${uiTheme.fg("accent", "•".repeat(Math.min(val.length, 40)))} ${uiTheme.fg("dim", `(${val.length} chars)`)}`
+									: isActive
+										? uiTheme.fg("accent", val)
+										: val;
 						} else {
 							displayVal = uiTheme.fg("dim", sp.placeholder);
 						}
@@ -321,7 +332,7 @@ async function promptLoginInTerminal(
 					}
 					lines.push("");
 					lines.push(
-						`  ${uiTheme.fg("dim", "Tab / Enter: next field (Enter on last: encrypt & save) · Shift+Tab: prev · Esc: cancel")}`,
+						`  ${uiTheme.fg("dim", `Tab / Enter: next (Enter on last: save) · Shift+Tab: prev · Ctrl+R: ${hideSecrets ? "show" : "hide"} · Esc: cancel`)}`,
 					);
 					lines.push(border);
 					return lines;
@@ -329,6 +340,12 @@ async function promptLoginInTerminal(
 				handleInput(data: string): void {
 					if (data === "\x1b" || data === "\x03") {
 						done(undefined);
+						return;
+					}
+					// Ctrl+R toggles password/TOTP masking
+					if (data === "\x12") {
+						hideSecrets = !hideSecrets;
+						tui.requestRender();
 						return;
 					}
 					// Shift+Tab or Up arrow -> previous field

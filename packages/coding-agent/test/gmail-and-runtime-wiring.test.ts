@@ -942,8 +942,11 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 								resolvedValue = val;
 							},
 						);
-						// Simulate bracketed paste of the secret + Enter
+						// Simulate bracketed paste of the secret + Ctrl+R mask toggle + Enter
 						comp.handleInput(`\x1b[200~${rawSecret}\x1b[201~`);
+						const visibleFrame = comp.render(80).join("\n");
+						expect(visibleFrame).toContain(rawSecret);
+						comp.handleInput("\x12"); // Ctrl+R hides secret
 						renderedDuringInput = comp.render(80).join("\n");
 						comp.handleInput("\r");
 						return resolvedValue;
@@ -952,7 +955,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			} as any,
 		);
 
-		// Terminal overlay MUST mask the secret and never display plaintext
+		// Ctrl+R masks the secret cleanly and tool output NEVER leaks plaintext
 		expect(renderedDuringInput).toContain("••••");
 		expect(renderedDuringInput).not.toContain(rawSecret);
 
@@ -1113,8 +1116,11 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 						// Type email + Enter -> advances to Password
 						comp.handleInput("user@example.com");
 						comp.handleInput("\r");
-						// Paste password via bracketed paste, capture render, then Enter to submit
+						// Paste password via bracketed paste -> visible while typing, Ctrl+R hides it, Enter submits
 						comp.handleInput(`\x1b[200~${rawPass}\x1b[201~`);
+						const visiblePassFrame = comp.render(80).join("\n");
+						expect(visiblePassFrame).toContain(rawPass);
+						comp.handleInput("\x12"); // Ctrl+R masks password
 						renderedDuringPassword = comp.render(80).join("\n");
 						comp.handleInput("\r");
 						return resolvedValue;
@@ -1123,7 +1129,7 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			} as any,
 		);
 
-		// Overlay shows only Email + Password (no TOTP), masks password, never leaks raw password
+		// Overlay shows only Email + Password (no TOTP), masks on Ctrl+R, and tool output never leaks raw password
 		expect(renderedDuringPassword).toContain("Email: user@example.com");
 		expect(renderedDuringPassword).toContain("Password:");
 		expect(renderedDuringPassword).toContain("••••");
@@ -1183,6 +1189,9 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 							},
 						);
 						comp.handleInput(rawOtp);
+						const visibleOtpFrame = comp.render(80).join("\n");
+						expect(visibleOtpFrame).toContain(rawOtp);
+						comp.handleInput("\x12"); // Ctrl+R masks OTP
 						renderedOtp = comp.render(80).join("\n");
 						comp.handleInput("\r");
 						return out;
