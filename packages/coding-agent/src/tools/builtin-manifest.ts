@@ -30,6 +30,7 @@ export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = [
 	"invoke_subagent",
 	"search_web",
 	"browser",
+	"desktop_control",
 	"search_tool_bm25",
 	"call_mcp_tool"
 ] as const;
