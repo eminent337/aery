@@ -721,7 +721,13 @@ return await page.evaluate(() => {
 						]
 					: postState.otpCheck
 						? [
-								`Notice: Verification code / OTP box detected. Call vault(action="request_otp", origin="${postState.url ?? tab.info.url}", label="${signInResult.entry.label}", reason="Enter verification code") to prompt the user in the terminal (not saved to Vault), then immediately call browser(action="vault_fill", entry_id="otp:...") to fill the box(es).`,
+								`Notice: Verification code / OTP box detected. Call vault(action="request_otp", origin="${(() => {
+									try {
+										return new URL(postState.url ?? tab.info.url).origin;
+									} catch {
+										return postState.url ?? tab.info.url;
+									}
+								})()}", label="${signInResult.entry.label}", reason="Enter verification code") to prompt the user in the terminal (not saved to Vault), then immediately call browser(action="vault_fill", entry_id="otp:...") to fill the box(es).`,
 							]
 						: postState.securityCheck
 							? [
