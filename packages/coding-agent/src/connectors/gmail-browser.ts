@@ -60,6 +60,8 @@ export async function runGmailBrowserAccountLogin(options: {
 export function buildGmailSearchUrl(query?: string): string {
 	const q = query?.trim();
 	if (!q) return GMAIL_INBOX_URL;
+	if (/^in:scheduled$/i.test(q)) return "https://mail.google.com/mail/u/0/#scheduled";
+	if (/^in:drafts$/i.test(q)) return "https://mail.google.com/mail/u/0/#drafts";
 	return `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(q)}`;
 }
 
@@ -251,6 +253,37 @@ export class GmailBrowserClient {
 		return page;
 	}
 
+	/**
+	 * Safely "Save & close" any leftover floating Compose popups on the warm Gmail tab
+	 * so they never block buttons underneath (e.g. Schedule send / Cancel send) or hijack
+	 * compose selectors on subsequent actions. Never discards drafts.
+	 */
+	async #closeStaleComposeDialogs(page: Page): Promise<void> {
+		const closedCount = await page
+			.evaluate(() => {
+				const closeBtns = Array.from(
+					document.querySelectorAll(
+						'img[aria-label*="Save & close" i], button[aria-label*="Save & close" i], div[role="button"][aria-label*="Save & close" i], img[data-tooltip*="Save & close" i], [aria-label*="Save and close" i]',
+					),
+				).filter(el => {
+					const r = el.getBoundingClientRect();
+					return r.width > 0 && r.height > 0;
+				});
+				let count = 0;
+				for (const btn of closeBtns) {
+					if (btn instanceof HTMLElement) {
+						btn.click();
+						count += 1;
+					}
+				}
+				return count;
+			})
+			.catch(() => 0);
+		if (closedCount > 0) {
+			await new Promise(r => setTimeout(r, 450));
+		}
+	}
+
 	async #withGmailPage<T>(url: string, fn: (page: Page) => Promise<T>): Promise<T> {
 		const prev = GmailBrowserClient.#profileLocks.get(this.#profileDir) ?? Promise.resolve();
 		let releaseLock!: () => void;
@@ -265,6 +298,9 @@ export class GmailBrowserClient {
 			const current = page.url();
 			const alreadyOnGmail = current.startsWith("https://mail.google.com/mail/");
 			if (alreadyOnGmail && url.startsWith("https://mail.google.com/mail/")) {
+				// Always save & close any leftover floating compose popups on the warm tab first
+				// so they never cover buttons or hijack selectors on the next action.
+				await this.#closeStaleComposeDialogs(page);
 				// Fast SPA navigation when Gmail is already loaded in the warm tab
 				const targetUrl = new URL(url);
 				if (targetUrl.search === "?compose=new") {
@@ -482,13 +518,17 @@ export class GmailBrowserClient {
 	async #scheduleComposeOnPage(page: Page, sendAt: string): Promise<{ scheduledFor: string }> {
 		const { dateStr, timeStr, iso } = formatGmailScheduleParts(sendAt);
 
-		// 1. Click visible "More send options" dropdown using real mouse events (Closure UI requires mousedown/mouseup)
+		// 1. Click visible "More send options" dropdown on the TOPMOST/newest compose dialog
 		const moreBox = await this.#pollBox(page, () => {
 			const btns = Array.from(
 				document.querySelectorAll('div[aria-label="More send options"], div[data-tooltip="More send options"]'),
-			);
-			const vis = btns.find(b => b.getBoundingClientRect().width > 0);
+			).filter(b => {
+				const r = b.getBoundingClientRect();
+				return r.width > 0 && r.height > 0;
+			});
+			const vis = btns[btns.length - 1];
 			if (!vis) return null;
+			vis.scrollIntoView({ block: "center", inline: "nearest" });
 			const r = vis.getBoundingClientRect();
 			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 		});
@@ -499,11 +539,12 @@ export class GmailBrowserClient {
 
 		// 2. Poll & click visible "Schedule send" menu item
 		const schedBox = await this.#pollBox(page, () => {
-			const items = Array.from(document.querySelectorAll('div[selector="scheduledSend"], div[role="menuitem"]'));
-			const vis = items.find(
+			const items = Array.from(document.querySelectorAll('div[selector="scheduledSend"], div[role="menuitem"]')).filter(
 				el => /schedule send/i.test(el.textContent ?? "") && el.getBoundingClientRect().width > 0,
 			);
+			const vis = items[items.length - 1];
 			if (!vis) return null;
+			vis.scrollIntoView({ block: "center", inline: "nearest" });
 			const r = vis.getBoundingClientRect();
 			return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 		});
