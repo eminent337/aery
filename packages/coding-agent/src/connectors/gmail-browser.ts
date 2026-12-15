@@ -13,6 +13,7 @@ import { postmortem } from "@aryee337/aery-utils";
 import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
+import { clearStaleColabLock, parseDevToolsActivePort } from "./colab-browser";
 import type { GmailLabel, GmailMessageDetail, GmailMessageSummary, GmailProfile } from "./gmail";
 
 export const GMAIL_INBOX_URL = "https://mail.google.com/mail/u/0/#inbox";
@@ -100,8 +101,54 @@ export function formatGmailScheduleParts(sendAt: string): { dateStr: string; tim
 	};
 }
 
-async function launchGmailChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
+async function tryAttachExistingGmailBrowser(profileDir: string): Promise<Browser | null> {
+	const portFile = path.join(profileDir, "DevToolsActivePort");
+	if (!fs.existsSync(portFile)) return null;
+	const raw = fs.readFileSync(portFile, "utf8");
+	const browserWSEndpoint = parseDevToolsActivePort(raw);
+	if (!browserWSEndpoint) return null;
+	try {
+		const puppeteer = await loadPuppeteer();
+		return await puppeteer.connect({
+			browserWSEndpoint,
+			defaultViewport: { width: 1280, height: 840 },
+			protocolTimeout: 60_000,
+		});
+	} catch {
+		return null;
+	}
+}
+
+async function launchGmailChromium(options: {
+	profileDir: string;
+	headless: boolean;
+	allowAttach?: boolean;
+}): Promise<{ browser: Browser; attachedExternal: boolean }> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
+	const lockDeadline = Date.now() + 2_000;
+	let activePid = clearStaleColabLock(options.profileDir);
+	while (activePid !== null && Date.now() < lockDeadline) {
+		if (options.allowAttach !== false) {
+			const attached = await tryAttachExistingGmailBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
+		await new Promise(r => setTimeout(r, 150));
+		activePid = clearStaleColabLock(options.profileDir);
+	}
+	if (activePid !== null) {
+		if (options.allowAttach !== false) {
+			const attached = await tryAttachExistingGmailBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
+		throw new Error(
+			`Gmail browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}) and CDP attach was unavailable.`,
+		);
+	}
+
 	const puppeteer = await loadPuppeteer();
 	const executablePath = await ensureChromiumExecutable();
 	const args = [
@@ -110,14 +157,27 @@ async function launchGmailChromium(options: { profileDir: string; headless: bool
 		"--no-default-browser-check",
 		"--window-size=1280,840",
 	];
-	return puppeteer.launch({
-		executablePath,
-		headless: options.headless,
-		userDataDir: options.profileDir,
-		ignoreDefaultArgs: ["--enable-automation"],
-		defaultViewport: options.headless ? { width: 1280, height: 840 } : null,
-		args,
-	});
+	try {
+		const browser = await puppeteer.launch({
+			executablePath,
+			headless: options.headless,
+			userDataDir: options.profileDir,
+			ignoreDefaultArgs: ["--enable-automation"],
+			defaultViewport: options.headless ? { width: 1280, height: 840 } : null,
+			args,
+		});
+		return { browser, attachedExternal: false };
+	} catch (err) {
+		// Handle millisecond launch race with another Aery terminal on the same profile
+		if (options.allowAttach !== false && /already running/i.test(String(err))) {
+			await new Promise(r => setTimeout(r, 350));
+			const attached = await tryAttachExistingGmailBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
+		throw err;
+	}
 }
 
 async function detectSignedInEmail(page: Page): Promise<string | null> {
@@ -155,7 +215,7 @@ export async function runGmailBrowserLogin(options: {
 	onOpened?: (url: string) => void;
 }): Promise<GmailBrowserLoginResult> {
 	const timeoutMs = options.timeoutMs ?? 240_000;
-	const browser = await launchGmailChromium({ profileDir: options.profileDir, headless: false });
+	const { browser } = await launchGmailChromium({ profileDir: options.profileDir, headless: false, allowAttach: false });
 	try {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
@@ -195,14 +255,23 @@ export async function runGmailBrowserLogin(options: {
 }
 
 export class GmailBrowserClient {
-	static readonly #warmSessions = new Map<string, { browser: Browser; page: Page }>();
+	static readonly #warmSessions = new Map<string, { browser: Browser; page: Page; attachedExternal: boolean }>();
 	static readonly #profileLocks = new Map<string, Promise<void>>();
 	static #cleanupRegistered = false;
+
+	static async #releaseWarmSession(sess: { browser: Browser; page: Page; attachedExternal: boolean }): Promise<void> {
+		if (sess.attachedExternal) {
+			await sess.page.close().catch(() => {});
+			await sess.browser.disconnect().catch(() => {});
+		} else {
+			await sess.browser.close().catch(() => {});
+		}
+	}
 
 	static async closeAllWarm(): Promise<void> {
 		for (const [key, sess] of GmailBrowserClient.#warmSessions) {
 			GmailBrowserClient.#warmSessions.delete(key);
-			await sess.browser.close().catch(() => {});
+			await GmailBrowserClient.#releaseWarmSession(sess);
 		}
 	}
 
@@ -238,12 +307,17 @@ export class GmailBrowserClient {
 		}
 		if (existing) {
 			GmailBrowserClient.#warmSessions.delete(this.#profileDir);
-			await existing.browser.close().catch(() => {});
+			await GmailBrowserClient.#releaseWarmSession(existing);
 		}
-		const browser = await launchGmailChromium({ profileDir: this.#profileDir, headless: true });
-		const pages = await browser.pages();
-		const page = pages[0] ?? (await browser.newPage());
-		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page });
+		const { browser, attachedExternal } = await launchGmailChromium({
+			profileDir: this.#profileDir,
+			headless: true,
+			allowAttach: true,
+		});
+		// When attaching to another terminal's Chromium, open a dedicated tab so two Aery
+		// terminals never fight over the same Gmail page!
+		const page = attachedExternal ? await browser.newPage() : ((await browser.pages())[0] ?? (await browser.newPage()));
+		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page, attachedExternal });
 		const emailLabel = this.#knownEmail ?? path.basename(this.#profileDir);
 		const pageId = `gmail:${emailLabel}`;
 		ProjectorBridge.getInstance().registerPage(pageId, `Gmail (${emailLabel})`, page);

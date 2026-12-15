@@ -13,6 +13,7 @@ import type { Browser, Page } from "puppeteer-core";
 import { ProjectorBridge } from "../hub/projector-bridge";
 import { ensureChromiumExecutable, loadPuppeteer } from "../tools/browser/launch";
 import { dropHeadlessTabsForProfile } from "../tools/browser/tab-supervisor";
+import { parseDevToolsActivePort } from "./colab-browser";
 import {
 	extractWhatsAppPhoneDigits,
 	isWhatsAppUsername,
@@ -27,7 +28,7 @@ const WHATSAPP_WARM_IDLE_MS = 5 * 60 * 1000;
 const whatsappProfileLocks = new Map<string, Promise<void>>();
 const warmWhatsAppSessions = new Map<
 	string,
-	{ browser: Browser; page: Page; idleTimer?: ReturnType<typeof setTimeout> }
+	{ browser: Browser; page: Page; attachedExternal: boolean; idleTimer?: ReturnType<typeof setTimeout> }
 >();
 
 let exitHookRegistered = false;
@@ -37,9 +38,11 @@ function ensureWarmExitCleanup(): void {
 	process.once("exit", () => {
 		for (const session of warmWhatsAppSessions.values()) {
 			if (session.idleTimer) clearTimeout(session.idleTimer);
-			try {
-				session.browser.process()?.kill("SIGTERM");
-			} catch {}
+			if (!session.attachedExternal) {
+				try {
+					session.browser.process()?.kill("SIGTERM");
+				} catch {}
+			}
 		}
 		warmWhatsAppSessions.clear();
 	});
@@ -56,7 +59,11 @@ export async function closeWarmWhatsAppWebSession(profileDir?: string): Promise<
 		warmWhatsAppSessions.delete(dir);
 		if (session.idleTimer) clearTimeout(session.idleTimer);
 		ProjectorBridge.getInstance().unregisterPage("whatsapp");
-		await session.browser.close().catch(() => {});
+		if (session.attachedExternal) {
+			await session.browser.disconnect().catch(() => {});
+		} else {
+			await session.browser.close().catch(() => {});
+		}
 	}
 }
 
@@ -318,37 +325,83 @@ function clearStaleWhatsAppLock(profileDir: string): number | null {
 	return null;
 }
 
-async function launchWhatsAppChromium(options: { profileDir: string; headless: boolean }): Promise<Browser> {
+async function tryAttachExistingWhatsAppBrowser(profileDir: string): Promise<Browser | null> {
+	const portFile = path.join(profileDir, "DevToolsActivePort");
+	if (!fs.existsSync(portFile)) return null;
+	const raw = fs.readFileSync(portFile, "utf8");
+	const browserWSEndpoint = parseDevToolsActivePort(raw);
+	if (!browserWSEndpoint) return null;
+	try {
+		const puppeteer = await loadPuppeteer();
+		return await puppeteer.connect({
+			browserWSEndpoint,
+			defaultViewport: { width: 1280, height: 860 },
+			protocolTimeout: 60_000,
+		});
+	} catch {
+		return null;
+	}
+}
+
+async function launchWhatsAppChromium(options: {
+	profileDir: string;
+	headless: boolean;
+	allowAttach?: boolean;
+}): Promise<{ browser: Browser; attachedExternal: boolean }> {
 	fs.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
 	await dropHeadlessTabsForProfile(options.profileDir).catch(() => {});
-	const lockDeadline = Date.now() + 3_000;
+	const lockDeadline = Date.now() + 2_000;
 	let activePid = clearStaleWhatsAppLock(options.profileDir);
 	while (activePid !== null && Date.now() < lockDeadline) {
-		await new Promise(r => setTimeout(r, 200));
+		if (options.allowAttach !== false) {
+			const attached = await tryAttachExistingWhatsAppBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
+		await new Promise(r => setTimeout(r, 150));
 		activePid = clearStaleWhatsAppLock(options.profileDir);
 	}
 	if (activePid !== null) {
+		if (options.allowAttach !== false) {
+			const attached = await tryAttachExistingWhatsAppBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
 		throw new Error(
-			`WhatsApp Web browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}). Wait for the other WhatsApp operation to finish.`,
+			`WhatsApp Web browser profile is currently locked by Chromium PID ${activePid} (${options.profileDir}) and CDP attach was unavailable.`,
 		);
 	}
 	const puppeteer = await loadPuppeteer();
 	const executablePath = await ensureChromiumExecutable();
-	return puppeteer.launch({
-		executablePath,
-		headless: options.headless,
-		userDataDir: options.profileDir,
-		protocolTimeout: 60_000,
-		ignoreDefaultArgs: ["--enable-automation"],
-		defaultViewport: options.headless ? { width: 1280, height: 860 } : null,
-		args: [
-			"--disable-blink-features=AutomationControlled",
-			"--no-first-run",
-			"--no-default-browser-check",
-			"--window-size=1280,860",
-			"--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-		],
-	});
+	try {
+		const browser = await puppeteer.launch({
+			executablePath,
+			headless: options.headless,
+			userDataDir: options.profileDir,
+			protocolTimeout: 60_000,
+			ignoreDefaultArgs: ["--enable-automation"],
+			defaultViewport: options.headless ? { width: 1280, height: 860 } : null,
+			args: [
+				"--disable-blink-features=AutomationControlled",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--window-size=1280,860",
+				"--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+			],
+		});
+		return { browser, attachedExternal: false };
+	} catch (err) {
+		if (options.allowAttach !== false && /already running/i.test(String(err))) {
+			await new Promise(r => setTimeout(r, 350));
+			const attached = await tryAttachExistingWhatsAppBrowser(options.profileDir);
+			if (attached) {
+				return { browser: attached, attachedExternal: true };
+			}
+		}
+		throw err;
+	}
 }
 
 async function isWhatsAppWebChatListReady(page: Page): Promise<boolean> {
@@ -409,7 +462,11 @@ export async function runWhatsAppWebLogin(options: {
 }): Promise<{ profileDir: string }> {
 	const timeoutMs = options.timeoutMs ?? 240_000;
 	await closeWarmWhatsAppWebSession(options.profileDir);
-	const browser = await launchWhatsAppChromium({ profileDir: options.profileDir, headless: false });
+	const { browser } = await launchWhatsAppChromium({
+		profileDir: options.profileDir,
+		headless: false,
+		allowAttach: false,
+	});
 	try {
 		const pages = await browser.pages();
 		const page = pages[0] ?? (await browser.newPage());
@@ -1167,11 +1224,21 @@ async function withWhatsAppWebPage<T>(
 		}
 
 		if (!session) {
-			const browser = await launchWhatsAppChromium({ profileDir, headless: true });
+			const { browser, attachedExternal } = await launchWhatsAppChromium({
+				profileDir,
+				headless: true,
+				allowAttach: true,
+			});
 			const pages = await browser.pages();
-			const page = pages[0] ?? (await browser.newPage());
-			session = { browser, page };
+			const existingWaPage = attachedExternal
+				? pages.find(p => !p.isClosed() && p.url().includes("web.whatsapp.com"))
+				: undefined;
+			const page = existingWaPage ?? pages[0] ?? (await browser.newPage());
+			session = { browser, page, attachedExternal };
 			warmWhatsAppSessions.set(profileDir, session);
+			if (existingWaPage && (await isWhatsAppWebChatListReady(page).catch(() => false))) {
+				reused = true;
+			}
 			ProjectorBridge.getInstance().registerPage("whatsapp", "WhatsApp Web", page, async () => {
 				await closeWarmWhatsAppWebSession(profileDir);
 			});
