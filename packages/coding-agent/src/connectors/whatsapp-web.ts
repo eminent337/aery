@@ -529,6 +529,19 @@ export function matchesWhatsAppWebLabel(label: string, target: string): boolean 
 	if (isWhatsAppUsername(t) && lowerL.includes(lowerT.slice(1))) return true;
 	const targetClean = toWhatsAppWebSearchQuery(t);
 	if (targetClean && lowerL.includes(targetClean.toLowerCase())) return true;
+	// Multi-token match (e.g. "study abroad 6" -> "Study Abroad Group 6"):
+	// every word/number token must appear in the label, with word-boundary matching for short tokens/numbers.
+	const tokens = lowerT.split(/[^a-z0-9]+/).filter(Boolean);
+	if (tokens.length >= 2) {
+		const allMatch = tokens.every(tok => {
+			if (tok.length <= 2 || /^\d+$/.test(tok)) {
+				const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+				return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`).test(lowerL);
+			}
+			return lowerL.includes(tok);
+		});
+		if (allMatch) return true;
+	}
 	const qDigits = extractWhatsAppPhoneDigits(t);
 	const lDigits = extractWhatsAppPhoneDigits(l);
 	return matchesPhoneDigits(lDigits, qDigits);
