@@ -1250,4 +1250,35 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 			vault.close();
 		}
 	});
+
+	test("Colab normalizeColabNotebookUrl converts plain GitHub and raw URLs and ColabTool exposes save_to_github", async () => {
+		const { normalizeColabNotebookUrl } = await import("../src/connectors/colab-browser");
+		const { ColabTool } = await import("../src/tools/colab");
+
+		expect(
+			normalizeColabNotebookUrl(
+				"https://github.com/eminent337/sar-foundation-hazards/blob/main/notebooks/01_sar_foundation_walkthrough.ipynb",
+			),
+		).toBe(
+			"https://colab.research.google.com/github/eminent337/sar-foundation-hazards/blob/main/notebooks/01_sar_foundation_walkthrough.ipynb",
+		);
+		expect(
+			normalizeColabNotebookUrl(
+				"https://raw.githubusercontent.com/eminent337/sar-foundation-hazards/main/notebooks/01_sar_foundation_walkthrough.ipynb",
+			),
+		).toBe(
+			"https://colab.research.google.com/github/eminent337/sar-foundation-hazards/blob/main/notebooks/01_sar_foundation_walkthrough.ipynb",
+		);
+		expect(
+			normalizeColabNotebookUrl(
+				"github.com/eminent337/sar-foundation-hazards/blob/dev/nb.ipynb",
+			),
+		).toBe("https://colab.research.google.com/github/eminent337/sar-foundation-hazards/blob/dev/nb.ipynb");
+		expect(
+			normalizeColabNotebookUrl("https://colab.research.google.com/drive/1abc123"),
+		).toBe("https://colab.research.google.com/drive/1abc123");
+
+		const tool = new ColabTool();
+		expect(tool.parameters.shape.action.options).toContain("save_to_github");
+	});
 });

@@ -461,12 +461,43 @@ function normalizeColabUrlKey(rawUrl: string): string {
 	}
 }
 
+/**
+ * Convert plain GitHub / raw.githubusercontent.com `.ipynb` URLs into native
+ * `https://colab.research.google.com/github/...` URLs automatically.
+ */
+export function normalizeColabNotebookUrl(rawUrl: string): string {
+	const trimmed = rawUrl.trim();
+	if (!trimmed) return trimmed;
+	const withScheme = /^(?:github\.com|raw\.githubusercontent\.com)\//i.test(trimmed) ? `https://${trimmed}` : trimmed;
+	try {
+		const parsed = new URL(withScheme);
+		const host = parsed.hostname.toLowerCase();
+		if (host === "github.com" || host === "www.github.com") {
+			// /<owner>/<repo>/blob/<branch>/<path...>
+			const m = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/);
+			if (m) {
+				return `https://colab.research.google.com/github/${m[1]}/${m[2]}/blob/${m[3]}`;
+			}
+		}
+		if (host === "raw.githubusercontent.com") {
+			// /<owner>/<repo>/<branch>/<path...>
+			const m = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
+			if (m) {
+				return `https://colab.research.google.com/github/${m[1]}/${m[2]}/blob/${m[3]}/${m[4]}`;
+			}
+		}
+	} catch {
+		// Return original trimmed URL if not parseable
+	}
+	return trimmed;
+}
+
 async function ensureColabNotebookPage(
 	page: Page,
 	targetUrl?: string,
 	options: { createIfMissing?: boolean } = {},
 ): Promise<void> {
-	const trimmed = targetUrl?.trim();
+	const trimmed = targetUrl?.trim() ? normalizeColabNotebookUrl(targetUrl) : "";
 	const current = page.url();
 	if (trimmed) {
 		if (!current || normalizeColabUrlKey(current) !== normalizeColabUrlKey(trimmed)) {

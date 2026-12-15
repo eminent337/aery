@@ -82,6 +82,7 @@ const colabSchema = z.object({
 		"download_file",
 		"upload_notebook",
 		"download_notebook",
+		"save_to_github",
 		"create_local_notebook",
 		"mount_drive",
 		"sync_push",
@@ -93,7 +94,12 @@ const colabSchema = z.object({
 		"mcp_tools",
 		"mcp_call",
 	] as const),
-	url: z.string().optional().describe("Colab, Google Drive, or GitHub notebook URL"),
+	url: z
+		.string()
+		.optional()
+		.describe(
+			"Colab, Google Drive, or plain GitHub notebook URL (github.com/.../blob/...ipynb and raw.githubusercontent.com URLs are auto-converted to colab.research.google.com/github/...)",
+		),
 	code: z.string().optional().describe("Python code for add_cell / run_cell / edit_cell"),
 	command: z.string().optional().describe("Bash command to execute on the Colab GPU VM for run_shell or terminal"),
 	query: z
@@ -159,6 +165,14 @@ const colabSchema = z.object({
 		.record(z.string(), z.any())
 		.optional()
 		.describe("JSON arguments object passed to the native Colab MCP tool for mcp_call"),
+	commit_message: z
+		.string()
+		.optional()
+		.describe("Commit message for save_to_github when syncing a downloaded notebook into a local git repo"),
+	push: z
+		.boolean()
+		.optional()
+		.describe("For save_to_github with local_path: whether to git push after committing (default false)"),
 });
 
 export type ColabToolParams = z.infer<typeof colabSchema>;
@@ -746,6 +760,87 @@ export class ColabTool implements AgentTool<typeof colabSchema> {
 				content: res.result.content,
 			})
 				.text(wrapUntrustedData(`colab-mcp:${res.toolName}`, body))
+				.done();
+		}
+
+		if (params.action === "save_to_github") {
+			if (params.local_path?.trim()) {
+				const resolved = path.isAbsolute(params.local_path.trim())
+					? params.local_path.trim()
+					: path.resolve(this.#cwd, params.local_path.trim());
+				const dl = await downloadColabNotebook({
+					profileDir: this.#profileDir,
+					localPath: resolved,
+					url: params.url,
+				});
+				const repoDir = path.dirname(resolved);
+				const commitMsg = params.commit_message?.trim() || "chore(colab): sync executed notebook outputs";
+				const runGit = async (args: string[]) => {
+					const proc = Bun.spawn(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+					const [stdout, stderr, exitCode] = await Promise.all([
+						new Response(proc.stdout).text(),
+						new Response(proc.stderr).text(),
+						proc.exited,
+					]);
+					return { exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
+				};
+				const addRes = await runGit(["add", resolved]);
+				if (addRes.exitCode !== 0) {
+					return toolResult<Record<string, unknown>>({ downloaded: dl, gitError: addRes.stderr })
+						.text(`Downloaded Colab notebook to ${dl.localPath} (${dl.bytes} bytes), but git add failed: ${addRes.stderr}`)
+						.done();
+				}
+				const diffRes = await runGit(["diff", "--cached", "--quiet"]);
+				let committed = false;
+				let pushed = false;
+				let commitOut = "";
+				let pushOut = "";
+				if (diffRes.exitCode !== 0) {
+					const cRes = await runGit(["commit", "-m", commitMsg]);
+					if (cRes.exitCode !== 0) {
+						throw new ToolError(`Downloaded notebook to ${dl.localPath}, but git commit failed: ${cRes.stderr || cRes.stdout}`);
+					}
+					committed = true;
+					commitOut = cRes.stdout;
+					if (params.push) {
+						const pRes = await runGit(["push"]);
+						if (pRes.exitCode !== 0) {
+							throw new ToolError(`Committed ${dl.localPath}, but git push failed: ${pRes.stderr || pRes.stdout}`);
+						}
+						pushed = true;
+						pushOut = pRes.stderr || pRes.stdout;
+					}
+				}
+				return toolResult<Record<string, unknown>>({
+					localPath: dl.localPath,
+					bytes: dl.bytes,
+					committed,
+					pushed,
+				})
+					.text(
+						[
+							`Downloaded Colab notebook to ${dl.localPath} (${dl.bytes} bytes).`,
+							committed ? `Committed: ${commitOut}` : "No git diff (notebook already up to date).",
+							pushed ? `Pushed to remote: ${pushOut || "ok"}` : params.push ? "" : "Pass push=true to push to GitHub.",
+						]
+							.filter(Boolean)
+							.join("\n"),
+					)
+					.done();
+			}
+
+			// No local_path provided -> trigger Colab's native "Save a copy in GitHub" dialog via Command Palette
+			const pal = await runColabCommandPalette({
+				profileDir: this.#profileDir,
+				query: "Save a copy in GitHub",
+				execute: true,
+				url: params.url,
+			});
+			return toolResult<Record<string, unknown>>({ ...pal })
+				.text(
+					`Triggered Colab "Save a copy in GitHub" dialog (${pal.executed ? "opened" : "searched"}). ` +
+						`Complete repo/branch confirmation in Browsercast (/projector) if prompted, or pass local_path (and optional push=true) to download + commit + push directly via git.`,
+				)
 				.done();
 		}
 
