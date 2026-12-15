@@ -254,18 +254,48 @@ export async function runGmailBrowserLogin(options: {
 	}
 }
 
+const GMAIL_WARM_IDLE_MS = 5 * 60 * 1000;
+
 export class GmailBrowserClient {
-	static readonly #warmSessions = new Map<string, { browser: Browser; page: Page; attachedExternal: boolean }>();
+	static readonly #warmSessions = new Map<
+		string,
+		{ browser: Browser; page: Page; attachedExternal: boolean; pageId: string; idleTimer?: ReturnType<typeof setTimeout> }
+	>();
 	static readonly #profileLocks = new Map<string, Promise<void>>();
 	static #cleanupRegistered = false;
 
-	static async #releaseWarmSession(sess: { browser: Browser; page: Page; attachedExternal: boolean }): Promise<void> {
+	static async #releaseWarmSession(sess: {
+		browser: Browser;
+		page: Page;
+		attachedExternal: boolean;
+		pageId: string;
+		idleTimer?: ReturnType<typeof setTimeout>;
+	}): Promise<void> {
+		if (sess.idleTimer) clearTimeout(sess.idleTimer);
+		ProjectorBridge.getInstance().unregisterPage(sess.pageId);
 		if (sess.attachedExternal) {
 			await sess.page.close().catch(() => {});
 			await sess.browser.disconnect().catch(() => {});
 		} else {
 			await sess.browser.close().catch(() => {});
 		}
+	}
+
+	static async closeWarm(profileDir: string): Promise<void> {
+		const sess = GmailBrowserClient.#warmSessions.get(profileDir);
+		if (!sess) return;
+		GmailBrowserClient.#warmSessions.delete(profileDir);
+		await GmailBrowserClient.#releaseWarmSession(sess);
+	}
+
+	static #scheduleIdleClose(profileDir: string): void {
+		const sess = GmailBrowserClient.#warmSessions.get(profileDir);
+		if (!sess) return;
+		if (sess.idleTimer) clearTimeout(sess.idleTimer);
+		sess.idleTimer = setTimeout(() => {
+			void GmailBrowserClient.closeWarm(profileDir);
+		}, GMAIL_WARM_IDLE_MS);
+		sess.idleTimer.unref?.();
 	}
 
 	static async closeAllWarm(): Promise<void> {
@@ -303,6 +333,10 @@ export class GmailBrowserClient {
 	async #acquireWarmPage(): Promise<Page> {
 		const existing = GmailBrowserClient.#warmSessions.get(this.#profileDir);
 		if (existing && existing.browser.connected && !existing.page.isClosed()) {
+			if (existing.idleTimer) {
+				clearTimeout(existing.idleTimer);
+				existing.idleTimer = undefined;
+			}
 			return existing.page;
 		}
 		if (existing) {
@@ -317,11 +351,18 @@ export class GmailBrowserClient {
 		// When attaching to another terminal's Chromium, open a dedicated tab so two Aery
 		// terminals never fight over the same Gmail page!
 		const page = attachedExternal ? await browser.newPage() : ((await browser.pages())[0] ?? (await browser.newPage()));
-		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page, attachedExternal });
 		const emailLabel = this.#knownEmail ?? path.basename(this.#profileDir);
 		const pageId = `gmail:${emailLabel}`;
-		ProjectorBridge.getInstance().registerPage(pageId, `Gmail (${emailLabel})`, page);
+		GmailBrowserClient.#warmSessions.set(this.#profileDir, { browser, page, attachedExternal, pageId });
+		ProjectorBridge.getInstance().registerPage(pageId, `Gmail (${emailLabel})`, page, async () => {
+			await GmailBrowserClient.closeWarm(this.#profileDir);
+		});
 		browser.on("disconnected", () => {
+			const cur = GmailBrowserClient.#warmSessions.get(this.#profileDir);
+			if (cur?.browser === browser) {
+				if (cur.idleTimer) clearTimeout(cur.idleTimer);
+				GmailBrowserClient.#warmSessions.delete(this.#profileDir);
+			}
 			ProjectorBridge.getInstance().unregisterPage(pageId);
 		});
 		return page;
@@ -426,6 +467,7 @@ export class GmailBrowserClient {
 			}
 			throw err;
 		} finally {
+			GmailBrowserClient.#scheduleIdleClose(this.#profileDir);
 			releaseLock();
 		}
 	}
