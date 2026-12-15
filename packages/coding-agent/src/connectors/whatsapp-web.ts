@@ -668,9 +668,14 @@ export function scrapeVisibleWhatsAppRowsInBrowser(mode: string = "pane-side"): 
 			if (sp.closest?.('[aria-hidden="true"], [data-icon], svg, [aria-label*="unread" i], [aria-label*="pinned" i], [aria-label*="muted" i]')) {
 				continue;
 			}
+			// Skip search-highlight child spans (e.g. <span class="matched-text">) nested inside a full title/dir="auto" span
+			if (sp.parentElement?.closest?.('span[title], span[dir="auto"]')) {
+				continue;
+			}
 			const hasTitleAttr = Boolean(sp.getAttribute?.("title"));
+			const hasDirAuto = sp.getAttribute?.("dir") === "auto";
 			const isLeaf = !sp.querySelector?.("span");
-			if (!hasTitleAttr && !isLeaf) continue;
+			if (!hasTitleAttr && !hasDirAuto && !isLeaf) continue;
 			const r = sp.getBoundingClientRect();
 			if (r.width <= 4 || r.height <= 4) continue;
 			const text = ((hasTitleAttr ? sp.getAttribute("title") : null) ?? sp.textContent ?? "")
@@ -1044,15 +1049,24 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 								: (Array.from(doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]')) as any[]);
 						let bestEl: any = null;
 						for (const el of rowEls) {
-							const spans = Array.from(el.querySelectorAll?.('span[title], span[dir="auto"]') ?? []) as any[];
-							const exactSpan = spans.some(
-								sp => norm(String(sp.getAttribute?.("title") ?? sp.textContent ?? "")) === want,
-							);
-							if (exactSpan) {
+							// Only check the row's PRIMARY title span (topmost non-icon title/dir="auto" span),
+							// NOT lower-band message preview / group-sender spans (e.g. "Daddy: Photo" inside a group row).
+							const spans = (Array.from(el.querySelectorAll?.('span[title], span[dir="auto"]') ?? []) as any[])
+								.filter(sp => {
+									if (sp.closest?.('[aria-hidden="true"], [data-icon], svg, [aria-label*="unread" i]')) return false;
+									const r = sp.getBoundingClientRect?.();
+									return r && r.width > 4 && r.height > 4;
+								})
+								.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+							const primarySpan = spans[0];
+							const primaryText = primarySpan
+								? norm(String(primarySpan.getAttribute?.("title") ?? primarySpan.textContent ?? ""))
+								: "";
+							if (primaryText === want) {
 								bestEl = el;
 								break;
 							}
-							if (!bestEl && norm(String(el.innerText ?? "")).includes(want)) {
+							if (!bestEl && primaryText && primaryText.includes(want)) {
 								bestEl = el;
 							}
 						}
@@ -1060,6 +1074,9 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 						bestEl.scrollIntoView?.({ block: "center", inline: "nearest" });
 						if (triggerDomClick) {
 							const target = bestEl.querySelector?.('[role="gridcell"]') ?? bestEl;
+							// WhatsApp Web React list rows often respond to mousedown + mouseup + click
+							target.dispatchEvent?.(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+							target.dispatchEvent?.(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
 							if (typeof target.click === "function") target.click();
 						}
 						const r = bestEl.getBoundingClientRect?.();
@@ -1077,6 +1094,37 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 				.catch(() => null);
 		};
 
+		const readHeaderTitleNow = async () =>
+			page
+				.evaluate(() => {
+					const doc = document as any;
+					const ignoreRe =
+						/^(click here for contact info|tap here for contact info|business account|online|typing\.{0,3}|recording audio\.{0,3}|last seen\b.*|ic-[a-z-]+)$/i;
+					const spans = Array.from(
+						doc.querySelectorAll('#main header span[dir="auto"], #main header span[title]') as Iterable<any>,
+					);
+					for (const el of spans) {
+						const raw = ((el?.getAttribute?.("title") ?? el?.textContent ?? "") as string).replace(/\s+/g, " ").trim();
+						if (raw && !ignoreRe.test(raw)) return raw;
+					}
+					return "";
+				})
+				.catch(() => "");
+
+		const waitForChatSwitch = async (timeoutMs: number) => {
+			const wantLower = matchedRow!.title.trim().toLowerCase();
+			const prevLower = currentHeader.trim().toLowerCase();
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				const h = (await readHeaderTitleNow()).trim().toLowerCase();
+				if (h && (h === wantLower || h.includes(wantLower) || wantLower.includes(h) || (prevLower && h !== prevLower))) {
+					return true;
+				}
+				await new Promise(r => setTimeout(r, 200));
+			}
+			return false;
+		};
+
 		const scrolled = await scrollAndGetFreshPoint(matchedRow.title, matchedMode, false);
 		await new Promise(r => setTimeout(r, 150));
 		const fresh = await scrollAndGetFreshPoint(matchedRow.title, matchedMode, false);
@@ -1087,13 +1135,20 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 			await scrollAndGetFreshPoint(matchedRow.title, matchedMode, true);
 		}
 
-		// Verify `#main` opened; if not, retry once with a direct DOM click on the scrolled row
-		const mainOpened = await page
-			.waitForSelector('#main header, #main [role="row"]', { timeout: 5_000 })
-			.then(() => true)
-			.catch(() => false);
-		if (!mainOpened) {
-			await scrollAndGetFreshPoint(matchedRow.title, matchedMode, true);
+		// Verify `#main header` actually switched to the target chat; if not, retry with React mouse events + fresh click
+		let switched = await waitForChatSwitch(3_000);
+		if (!switched) {
+			const retryPt = await scrollAndGetFreshPoint(matchedRow.title, matchedMode, true);
+			await new Promise(r => setTimeout(r, 150));
+			if (retryPt && retryPt.inView) {
+				await page.mouse.click(retryPt.x, retryPt.y);
+			}
+			switched = await waitForChatSwitch(3_500);
+		}
+		if (!switched) {
+			// Final fallback: clear search box focus with Enter on the highlighted row if still not opened
+			await page.keyboard.press("Enter").catch(() => {});
+			await waitForChatSwitch(2_000);
 		}
 	} else {
 		const isIntlPhone =
