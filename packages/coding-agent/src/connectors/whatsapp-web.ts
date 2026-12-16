@@ -2526,32 +2526,56 @@ export async function sendWhatsAppWebFile(options: {
 				throw new Error(`Could not find Attach button in WhatsApp chat "${chatName}".`);
 			}
 			await attachBtn.click();
-			await page.waitForSelector('input[type="file"]', { timeout: 6_000 });
+			await sleepAbortable(600, options.signal);
 
-			const fileInputs = await page.$$('input[type="file"]');
-			if (fileInputs.length === 0) {
-				throw new Error("Could not find file upload input in WhatsApp Web.");
-			}
-			let chosenInput = fileInputs[0]!;
-			if (fileInputs.length > 1) {
-				for (const inp of fileInputs) {
-					const accept = await page.evaluate(el => (el.getAttribute("accept") ?? "").toLowerCase(), inp);
-					if (isMedia && accept.includes("image")) {
-						chosenInput = inp;
-						break;
-					}
-					if (!isMedia && (accept === "*" || !accept || !accept.includes("image"))) {
-						chosenInput = inp;
-						break;
+			// Modern WhatsApp Web uses <button role="menuitem"> items ("Document", "Photos & videos") that trigger
+			// a native file chooser on click instead of pre-mounting <input type="file"> inside the menu.
+			const targetMenuSelector = isMedia
+				? 'button[aria-label*="Photos" i][role="menuitem"], button[aria-label*="Photo" i][role="menuitem"]'
+				: 'button[aria-label="Document" i][role="menuitem"], button[aria-label*="Document" i][role="menuitem"]';
+			const clickedViaFileChooser = await (async () => {
+				try {
+					const menuBtn = await page.waitForSelector(targetMenuSelector, { timeout: 4_000 }).catch(() => null);
+					if (!menuBtn) return false;
+					const chooserPromise = page.waitForFileChooser({ timeout: 6_000 });
+					// Allow CDP Page.setInterceptFileChooserDialog to arm before clicking
+					await sleepAbortable(200, options.signal);
+					await menuBtn.click();
+					const fileChooser = await chooserPromise;
+					await fileChooser.accept([options.filePath]);
+					return true;
+				} catch {
+					return false;
+				}
+			})();
+
+			if (!clickedViaFileChooser) {
+				await page.waitForSelector('input[type="file"]', { timeout: 6_000 });
+				const fileInputs = await page.$$('input[type="file"]');
+				if (fileInputs.length === 0) {
+					throw new Error("Could not find file upload input in WhatsApp Web.");
+				}
+				let chosenInput = fileInputs[0]!;
+				if (fileInputs.length > 1) {
+					for (const inp of fileInputs) {
+						const accept = await page.evaluate(el => (el.getAttribute("accept") ?? "").toLowerCase(), inp);
+						if (isMedia && accept.includes("image")) {
+							chosenInput = inp;
+							break;
+						}
+						if (!isMedia && (accept === "*" || !accept || !accept.includes("image"))) {
+							chosenInput = inp;
+							break;
+						}
 					}
 				}
+				await (chosenInput as { uploadFile: (p: string) => Promise<void> }).uploadFile(options.filePath);
 			}
-			await (chosenInput as { uploadFile: (p: string) => Promise<void> }).uploadFile(options.filePath);
 
 			const sendBtn = await page
 				.waitForSelector(
-					'button[aria-label="Send" i], [role="button"][aria-label="Send" i], [data-icon="send"], [data-icon="wds-ic-send-filled"]',
-					{ timeout: 12_000 },
+					'button[aria-label="Send" i], [role="button"][aria-label="Send" i], button[aria-label^="Send " i], [role="button"][aria-label^="Send " i], [data-icon="send"], [data-icon="wds-ic-send-filled"]',
+					{ timeout: 15_000 },
 				)
 				.catch(() => null);
 			if (!sendBtn) {
