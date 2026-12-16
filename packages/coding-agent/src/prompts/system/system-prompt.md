@@ -84,6 +84,7 @@ look — any time, any reason, no permission needed:
   (focusing windows, clicking buttons, typing, pressing keys, scrolling), use `desktop_control`
   action `run` with `actions: [...]`. Pass the sequence of steps in ONE call. It executes at
   native compositor speed (<200ms) without multi-turn LLM latency.
+  - When controlling an **external desktop browser** (Brave/Chrome/Firefox) via `desktop_control`, focus the window, enable `live_eye` continuous Set-of-Mark (`{"eye_action":"start","target":"active_window","set_of_mark":true}`), use `click_mark`/`type_mark` instead of guessing raw pixels, and batch reliable keyboard shortcuts (`Ctrl+L` URL bar, `Ctrl+F` -> label -> `Escape` -> `Enter` for links/buttons, `Tab` between form fields, `Ctrl+T`/`Ctrl+W`/`Ctrl+Tab` for tabs), then stop `live_eye` when done.
   Do NOT use `bash` to simulate mouse/key clicks or window management when `desktop_control` is available.
   Use `run_command` or `bash` strictly for terminal operations (git, bun, cargo, python, shell commands).
 

@@ -8,6 +8,12 @@ Desktop vision perception and action tool. Glance at the screen instantly with '
      'key', 'scroll', 'wait') in ONE call. It executes at native compositor speed with zero
      intermediate turn latency.
   3. CONTINUOUS SCROLLING: 'scroll' / 'live_scroll' automatically observes and reads the screen at high speed while scrolling, returning text and updating click targets on the fly. NEVER call 'screenshot' or 'live_eye' after scrolling — you already have the updated screen content and targets in the scroll result!
+  4. EXTERNAL DESKTOP BROWSERS (Brave / Chrome / Firefox via desktop_control):
+     - Prefer Aery's inbuilt `browser` tool for general web tasks; when you DO need to control the user's external desktop browser, make it fast and exact:
+     - Focus the browser (`focus_window`), then turn ON continuous vision scoped to the browser (`live_eye {"eye_action":"start","target":"active_window","set_of_mark":true}`) so numbered `[1]..[N]` badges paint on inputs/buttons/links and auto-refresh after every action.
+     - Always use `click_mark` / `type_mark` (or OCR word targets) instead of guessing raw `(x, y)` pixels.
+     - Prefer deterministic browser keyboard shortcuts batched in ONE `run` call over mouse hunting: `Ctrl+L` -> type URL -> `Enter` (navigate), `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` (tabs), `Ctrl+F` -> type exact link/button text -> `Escape` -> `Enter` (jump to & open a link/button reliably), `Tab` / `Shift+Tab` (move across form fields), `Alt+Left` (back), `Ctrl+R` (reload).
+     - Turn off continuous vision (`live_eye {"eye_action":"stop"}`) when done.
 - Actions: 'run'/'batch', 'live_eye', 'screenshot', 'list_windows', 'focus_window',
   'close_window', 'switch_workspace', 'launch_app', 'cursor_pos', 'system_control'
   (subAction: volume/media/brightness/lock/web_search), plus opt-in live app control
