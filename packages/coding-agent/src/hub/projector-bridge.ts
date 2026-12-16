@@ -585,8 +585,12 @@ export class ProjectorBridge {
 	}
 
 	async selectPage(pageId: string): Promise<void> {
-		if (!this.#pages.has(pageId)) return;
+		const target = this.#pages.get(pageId);
+		if (!target) return;
 		this.#selectedPageId = pageId;
+		if (target.kind === "browser" && typeof target.page.bringToFront === "function") {
+			await target.page.bringToFront().catch(() => {});
+		}
 		this.#emit("projector_pages", this.getPagesState());
 		if (this.#viewers.size > 0) {
 			await this.#ensureScreencast();
@@ -658,9 +662,11 @@ export class ProjectorBridge {
 						return;
 					}
 					if (event.kind === "click") {
+						await currentTarget.page.bringToFront?.().catch(() => {});
 						if (buttonOpt) await currentTarget.page.mouse.click(event.x, event.y, buttonOpt);
 						else await currentTarget.page.mouse.click(event.x, event.y);
 					} else if (event.kind === "mousedown") {
+						await currentTarget.page.bringToFront?.().catch(() => {});
 						await currentTarget.page.mouse.move(event.x, event.y);
 						if (buttonOpt) await currentTarget.page.mouse.down(buttonOpt);
 						else await currentTarget.page.mouse.down();
