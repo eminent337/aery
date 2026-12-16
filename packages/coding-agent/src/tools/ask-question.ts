@@ -72,7 +72,12 @@ export class AskQuestionTool implements AgentTool<typeof askQuestionSchema> {
 							break;
 						}
 						if (choice === OTHER_LABEL) {
-							const custom = await interactiveUi.editor(q.question, "");
+							const custom = await interactiveUi.editor(
+								q.question,
+								"",
+								signal ? { signal } : undefined,
+								{ promptStyle: true },
+							);
 							if (custom?.trim()) selected.add(custom.trim());
 							continue;
 						}
@@ -95,7 +100,12 @@ export class AskQuestionTool implements AgentTool<typeof askQuestionSchema> {
 				if (choice === undefined) {
 					results.push({ question: q.question, answers: ["(cancelled)"] });
 				} else if (choice === OTHER_LABEL) {
-					const custom = await interactiveUi.editor(q.question, "");
+					const custom = await interactiveUi.editor(
+						q.question,
+						"",
+						signal ? { signal } : undefined,
+						{ promptStyle: true },
+					);
 					results.push({
 						question: q.question,
 						answers: [custom?.trim() || "(cancelled)"],
