@@ -40,9 +40,9 @@ export class UserMessageComponent extends Container {
 			? (value: string) => theme.fg("dim", value)
 			: (value: string) => theme.fg("userMessageText", highlightMagicKeywords(value, keywordReset));
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(`${theme.fg("warning", "▎")} ${theme.bold(theme.fg("warning", "You"))}`, 0, 0));
+		this.addChild(new Text(`${theme.fg("warning", "❯")} ${theme.bold(theme.fg("warning", "You"))}`, 0, 0));
 		this.addChild(
-			new Markdown(formatPasteSummary(this.#text), 1, 1, getMarkdownTheme(), {
+			new Markdown(formatPasteSummary(this.#text), 1, 0, getMarkdownTheme(), {
 				color,
 			}),
 		);
@@ -54,19 +54,15 @@ export class UserMessageComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		// Reduce width to account for the left bar
+		// AGY / Claude Code style: clean copy-friendly body indent without vertical `▎` gutter
 		const contentWidth = Math.max(1, width - 2);
 		const lines = super.render(contentWidth);
 		if (lines.length === 0) {
 			return lines;
 		}
 
-		const bar = `${theme.fg("warning", "▎")} `;
-
-		// Skip the first 2 lines (Spacer + You header) from prefixing with BAR, because the header already has it, and the spacer shouldn't.
-		// Actually, let's prefix everything except the Spacer (index 0) and the Header (index 1).
 		for (let i = 2; i < lines.length; i++) {
-			lines[i] = bar + lines[i];
+			lines[i] = `  ${lines[i]}`;
 		}
 
 		lines[0] = OSC133_ZONE_START + lines[0];

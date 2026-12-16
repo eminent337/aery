@@ -44,27 +44,20 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		// Read bar color from the live theme singleton on every render so theme
-		// switches are reflected immediately — the same pattern OpenClaude uses
-		// by calling useTheme() inside each component's render function.
-		const BAR_COLOR = theme.fg.bind(theme, "accent");
-		const _RESET = "\x1b[0m";
-		const bar = `${BAR_COLOR("▎")} `;
-
-		// Reduce width to account for the left bar
+		// Read accent color from the live theme singleton on every render so theme
+		// switches are reflected immediately. Use AGY / Claude Code style: crisp header
+		// + clean 2-space body indent with NO vertical border glyph on body lines so
+		// mouse-selecting and copying code/text never drags `▎` characters into the clipboard.
+		const ACCENT = theme.fg.bind(theme, "accent");
 		const contentWidth = Math.max(1, width - 2);
 		const lines = super.render(contentWidth);
 		if (lines.length === 0) {
 			return lines;
 		}
 
-		// Insert the header immediately before the content, avoiding double-spacing if possible.
-		// We'll just prepend the header as a new line.
-		const header = `${bar}${theme.bold(BAR_COLOR("Aery"))}`;
-
-		// Prefix all content lines
+		const header = `${ACCENT("●")} ${theme.bold(ACCENT("Aery"))}`;
 		for (let i = 0; i < lines.length; i++) {
-			lines[i] = bar + lines[i];
+			lines[i] = `  ${lines[i]}`;
 		}
 
 		return ["", header, ...lines];

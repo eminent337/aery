@@ -238,9 +238,10 @@ export class ToolExecutionComponent extends Container {
 
 		this.addChild(new Spacer(1));
 
-		// Always create both - contentBox for custom tools/bash/tools with renderers, contentText for other built-ins
-		this.#contentBox = new Box(1, 1, (text: string) => theme.fg("accent", text));
-		this.#contentText = new Text("", 1, 1, (text: string) => theme.fg("accent", text));
+		// Always create both - contentBox for custom tools/bash/tools with renderers, contentText for other built-ins.
+		// Use compact vertical padding (0) so multi-tool turns stay crisp and scannable like Claude Code / AGY.
+		this.#contentBox = new Box(1, 0, (text: string) => theme.fg("accent", text));
+		this.#contentText = new Text("", 1, 0, (text: string) => theme.fg("accent", text));
 
 		// Use Box for custom tools or built-in tools that have renderers
 		const hasRenderer = toolName in toolRenderers;

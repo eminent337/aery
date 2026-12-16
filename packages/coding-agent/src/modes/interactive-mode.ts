@@ -286,7 +286,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	isBackgrounded = false;
 	isBashMode = false;
 	toolOutputExpanded = false;
-	todoExpanded = false;
+	todoExpanded = true;
 	planModeEnabled = false;
 	planModePaused = false;
 	goalModeEnabled = false;
@@ -1332,7 +1332,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (phases.length === 0) return;
 		const indent = "  ";
 		const hook = theme.tree.hook;
-		const lines = ["", indent + theme.bold(theme.fg("accent", "Todos"))];
+		const allTasks = phases.flatMap(phase => phase.tasks);
+		const completedCount = allTasks.filter(t => t.status === "completed").length;
+		const progressLabel = theme.fg("dim", `(${completedCount}/${allTasks.length})`);
+		const lines = ["", `${indent}${theme.bold(theme.fg("accent", "Tasks"))} ${progressLabel}`];
 
 		const activeDescs = this.#getActiveSubagentDescriptions();
 		// A pending todo "lights up" (accent + running glyph) when an in-flight
