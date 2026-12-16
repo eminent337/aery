@@ -951,6 +951,11 @@ export async function listWhatsAppWebChats(options: {
 
 			let scraped = await collectScrolledPaneSideRows(page, maxCount, searchQuery ? 2 : 8);
 			let chats = extractWhatsAppWebChatsFromRows(scraped, rawQuery, maxCount);
+			// If WhatsApp Web's own search returned visible chat rows (e.g. matched by initials, nickname, or phone)
+			// that didn't literally match the strict client-side label filter, return those visible chats to the AI!
+			if (rawQuery && chats.length === 0 && scraped.length > 0) {
+				chats = extractWhatsAppWebChatsFromRows(scraped, "", maxCount);
+			}
 
 			const qDigits = rawQuery ? extractWhatsAppPhoneDigits(rawQuery) : "";
 			if (chats.length === 0 && qDigits.length >= 10) {
@@ -1015,12 +1020,19 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 		throw new Error("Could not find WhatsApp Web search input.");
 	}
 
+	let lastVisibleCandidates: string[] = [];
+	const recordCandidates = (rows: WhatsAppWebScrapedRow[]) => {
+		const titles = Array.from(new Set(rows.map(r => r.title.trim()).filter(Boolean))).slice(0, 8);
+		if (titles.length > 0) lastVisibleCandidates = titles;
+	};
+
 	const pollForMatchedRow = async (timeoutMs: number) => {
 		const searchDeadline = Date.now() + timeoutMs;
 		let lastRows: WhatsAppWebScrapedRow[] = [];
 		while (Date.now() < searchDeadline) {
 			const rows = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser, "pane-side").catch(() => []);
 			lastRows = rows;
+			recordCandidates(rows);
 			const best = pickBestWhatsAppWebRow(rows, rawTarget);
 			if (best) return best;
 			await new Promise(r => setTimeout(r, 300));
@@ -1074,6 +1086,7 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 
 	if (!matchedRow) {
 		const drawerRows = await searchWhatsAppWebNewChatDrawer(page, primarySearch || rawTarget, rawTarget);
+		recordCandidates(drawerRows);
 		matchedRow = pickBestWhatsAppWebRow(drawerRows, rawTarget);
 		if (matchedRow) matchedMode = "drawer";
 	}
@@ -1207,7 +1220,11 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 				rawTarget.toLowerCase().includes("@c.us") ||
 				(!rawTarget.startsWith("0") && qDigits.length >= 11));
 		if (!isIntlPhone) {
-			throw new Error(`Could not find WhatsApp chat "${rawTarget}" in WhatsApp Web.`);
+			const visibleHint =
+				lastVisibleCandidates.length > 0
+					? ` Visible search results on screen: ${lastVisibleCandidates.map(t => `"${t}"`).join(", ")}. Ask the user which one to open or retry with the exact chat name.`
+					: "";
+			throw new Error(`Could not find WhatsApp chat "${rawTarget}" in WhatsApp Web.${visibleHint}`);
 		}
 		await page.goto(`${WHATSAPP_WEB_URL}send?phone=${encodeURIComponent(qDigits)}`, {
 			waitUntil: "domcontentloaded",
