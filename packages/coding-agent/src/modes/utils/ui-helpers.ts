@@ -14,9 +14,9 @@ import { CustomMessageComponent } from "../../modes/components/custom-message";
 import { DynamicBorder } from "../../modes/components/dynamic-border";
 import { EvalExecutionComponent } from "../../modes/components/eval-execution";
 import {
+	type ExplorationToolKind,
+	isGroupableExplorationTool,
 	ReadToolGroupComponent,
-	readArgsHaveTarget,
-	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
 import { ToolExecutionComponent } from "../../modes/components/tool-execution";
@@ -350,7 +350,7 @@ export class UiHelpers {
 		}
 
 		let readGroup: ReadToolGroupComponent | null = null;
-		const readToolCallArgs = new Map<string, Record<string, unknown>>();
+		const readToolCallArgs = new Map<string, { args: Record<string, unknown>; toolName: ExplorationToolKind }>();
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		for (const message of sessionContext.messages) {
@@ -388,11 +388,7 @@ export class UiHelpers {
 						continue;
 					}
 
-					if (
-						content.name === "read" &&
-						readArgsHaveTarget(content.arguments) &&
-						!readArgsTargetInternalUrl(content.arguments)
-					) {
+					if (isGroupableExplorationTool(content.name, content.arguments)) {
 						if (hasErrorStop && errorMessage) {
 							if (!readGroup) {
 								readGroup = new ReadToolGroupComponent({
@@ -401,7 +397,7 @@ export class UiHelpers {
 								readGroup.setExpanded(this.ctx.toolOutputExpanded);
 								this.ctx.chatContainer.addChild(readGroup);
 							}
-							readGroup.updateArgs(content.arguments, content.id);
+							readGroup.updateArgs(content.arguments, content.id, content.name);
 							readGroup.updateResult(
 								{ content: [{ type: "text", text: errorMessage }], isError: true },
 								false,
@@ -412,7 +408,7 @@ export class UiHelpers {
 								content.arguments && typeof content.arguments === "object" && !Array.isArray(content.arguments)
 									? (content.arguments as Record<string, unknown>)
 									: {};
-							readToolCallArgs.set(content.id, normalizedArgs);
+							readToolCallArgs.set(content.id, { args: normalizedArgs, toolName: content.name });
 							if (assistantComponent) {
 								readToolCallAssistantComponents.set(content.id, assistantComponent);
 							}
@@ -455,8 +451,9 @@ export class UiHelpers {
 				}
 			} else if (message.role === "toolResult") {
 				const pendingReadComponent = this.ctx.pendingTools.get(message.toolCallId);
+				const trackedExplorationCall = readToolCallArgs.get(message.toolCallId);
 				const isReadGroupResult =
-					message.toolName === "read" &&
+					(trackedExplorationCall !== undefined || message.toolName === "read") &&
 					(!pendingReadComponent || pendingReadComponent instanceof ReadToolGroupComponent);
 				if (isReadGroupResult) {
 					const assistantComponent = readToolCallAssistantComponents.get(message.toolCallId);
@@ -481,9 +478,12 @@ export class UiHelpers {
 							readGroup.setExpanded(this.ctx.toolOutputExpanded);
 							this.ctx.chatContainer.addChild(readGroup);
 						}
-						const args = readToolCallArgs.get(message.toolCallId);
-						if (args) {
-							readGroup.updateArgs(args, message.toolCallId);
+						if (trackedExplorationCall) {
+							readGroup.updateArgs(
+								trackedExplorationCall.args,
+								message.toolCallId,
+								trackedExplorationCall.toolName,
+							);
 						}
 						component = readGroup;
 						this.ctx.pendingTools.set(message.toolCallId, readGroup);

@@ -6,6 +6,8 @@ import { settings } from "../../config/settings";
 import { getFileSnapshotStore } from "../../edit/file-snapshot-store";
 import { AssistantMessageComponent } from "../../modes/components/assistant-message";
 import {
+	type ExplorationToolKind,
+	isGroupableExplorationTool,
 	ReadToolGroupComponent,
 	readArgsHaveTarget,
 	readArgsTargetInternalUrl,
@@ -383,26 +385,28 @@ export class EventController {
 
 			for (const content of this.ctx.streamingMessage.content) {
 				if (content.type !== "toolCall") continue;
-				if (content.name === "read") {
-					if (!readArgsHaveTarget(content.arguments)) {
-						// Args still streaming — defer until path is parseable so we can route to the
-						// read group (regular files) vs ToolExecutionComponent (internal URLs).
-						// Creating either component now would lock the read into the wrong shape.
-						continue;
-					}
-					if (!readArgsTargetInternalUrl(content.arguments)) {
+				if (content.name === "read" && !readArgsHaveTarget(content.arguments)) {
+					// Args still streaming — defer until path is parseable so we can route to the
+					// read group (regular files) vs ToolExecutionComponent (internal URLs).
+					// Creating either component now would lock the read into the wrong shape.
+					continue;
+				}
+				if (isGroupableExplorationTool(content.name, content.arguments)) {
+					if (content.name === "read") {
 						this.#trackReadToolCall(content.id, content.arguments);
-						const component = this.ctx.pendingTools.get(content.id);
-						if (component) {
-							component.updateArgs(content.arguments, content.id);
-						} else {
-							const group = this.#getReadGroup();
-							group.updateArgs(content.arguments, content.id);
-							this.ctx.pendingTools.set(content.id, group);
-						}
-						continue;
 					}
-					// Internal URL read falls through to ToolExecutionComponent below.
+					const kind = content.name as ExplorationToolKind;
+					const component = this.ctx.pendingTools.get(content.id);
+					if (component instanceof ReadToolGroupComponent) {
+						component.updateArgs(content.arguments, content.id, kind);
+					} else if (component) {
+						component.updateArgs(content.arguments, content.id);
+					} else {
+						const group = this.#getReadGroup();
+						group.updateArgs(content.arguments, content.id, kind);
+						this.ctx.pendingTools.set(content.id, group);
+					}
+					continue;
 				}
 
 				// Preserve the raw partial JSON for renderers that need to surface fields before the JSON object closes.
@@ -517,14 +521,19 @@ export class EventController {
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		this.#updateWorkingMessageFromIntent(event.intent);
 		if (!this.ctx.pendingTools.has(event.toolCallId)) {
-			if (event.toolName === "read" && readArgsHaveTarget(event.args) && !readArgsTargetInternalUrl(event.args)) {
-				this.#trackReadToolCall(event.toolCallId, event.args);
+			if (isGroupableExplorationTool(event.toolName, event.args)) {
+				if (event.toolName === "read") {
+					this.#trackReadToolCall(event.toolCallId, event.args);
+				}
+				const kind = event.toolName as ExplorationToolKind;
 				const component = this.ctx.pendingTools.get(event.toolCallId);
-				if (component) {
+				if (component instanceof ReadToolGroupComponent) {
+					component.updateArgs(event.args, event.toolCallId, kind);
+				} else if (component) {
 					component.updateArgs(event.args, event.toolCallId);
 				} else {
 					const group = this.#getReadGroup();
-					group.updateArgs(event.args, event.toolCallId);
+					group.updateArgs(event.args, event.toolCallId, kind);
 					this.ctx.pendingTools.set(event.toolCallId, group);
 				}
 				this.ctx.ui.requestRender();
@@ -789,12 +798,14 @@ export class EventController {
 				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.invalidate();
 				this.ctx.updateEditorTopBorder();
+				await this.ctx.reloadTodos();
 				this.ctx.showStatus("Auto-shake completed");
 			}
 		} else if (event.result) {
 			this.ctx.rebuildChatFromMessages();
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorTopBorder();
+			await this.ctx.reloadTodos();
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {

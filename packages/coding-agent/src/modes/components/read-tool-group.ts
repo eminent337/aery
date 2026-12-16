@@ -64,8 +64,51 @@ function getSuffixResolution(details: ReadToolResultDetails | undefined): ReadTo
 	return { from: details.suffixResolution.from, to: details.suffixResolution.to };
 }
 
+export type ExplorationToolKind = "read" | "search" | "find" | "ast_grep";
+
+export function isGroupableExplorationTool(toolName: string, args: unknown): toolName is ExplorationToolKind {
+	if (toolName === "read") {
+		return readArgsHaveTarget(args) && !readArgsTargetInternalUrl(args);
+	}
+	return toolName === "search" || toolName === "find" || toolName === "ast_grep";
+}
+
+function summarizeExplorationArgs(toolName: ExplorationToolKind, args: Record<string, unknown>): string {
+	if (toolName === "read") {
+		const basePath =
+			typeof args.file_path === "string"
+				? args.file_path
+				: typeof args.path === "string"
+					? args.path
+					: "";
+		const sel = typeof args.sel === "string" ? args.sel : "";
+		return sel ? `${basePath}:${sel}` : basePath;
+	}
+	if (toolName === "search" || toolName === "ast_grep") {
+		const pattern =
+			typeof args.pattern === "string"
+				? args.pattern
+				: typeof args.query === "string"
+					? args.query
+					: "";
+		const scope = typeof args.path === "string" ? ` in ${shortenPath(args.path)}` : "";
+		return pattern ? `"${pattern.slice(0, 48)}"${scope}` : scope.trim();
+	}
+	// find
+	const pattern =
+		typeof args.pattern === "string"
+			? args.pattern
+			: typeof args.glob === "string"
+				? args.glob
+				: typeof args.path === "string"
+					? shortenPath(args.path)
+					: "";
+	return pattern.slice(0, 60);
+}
+
 type ReadEntry = {
 	toolCallId: string;
+	kind: ExplorationToolKind;
 	path: string;
 	status: "pending" | "success" | "warning" | "error";
 	correctedFrom?: string;
@@ -90,16 +133,18 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 		this.#updateDisplay();
 	}
 
-	updateArgs(args: ReadRenderArgs, toolCallId?: string): void {
+	updateArgs(args: ReadRenderArgs & Record<string, unknown>, toolCallId?: string, toolName: ExplorationToolKind = "read"): void {
 		if (!toolCallId) return;
-		const basePath = args.file_path || args.path || "";
-		const rawPath = args.sel ? `${basePath}:${args.sel}` : basePath;
-		const entry: ReadEntry = this.#entries.get(toolCallId) ?? {
+		const existing = this.#entries.get(toolCallId);
+		const kind = existing?.kind ?? toolName;
+		const summary = summarizeExplorationArgs(kind, (args ?? {}) as Record<string, unknown>);
+		const entry: ReadEntry = existing ?? {
 			toolCallId,
-			path: rawPath,
+			kind,
+			path: summary,
 			status: "pending",
 		};
-		entry.path = rawPath;
+		entry.path = summary;
 		this.#entries.set(toolCallId, entry);
 		this.#updateDisplay();
 	}
@@ -163,10 +208,9 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 			const entry = entries[0];
 			if (!this.#shouldRenderPreview(entry)) {
 				const statusSymbol = this.#formatStatus(entry.status);
-				const pathDisplay = this.#formatPath(entry);
-				this.#text.setText(
-					` ${statusSymbol} ${theme.fg("toolTitle", theme.bold("Read"))} ${pathDisplay}`.trimEnd(),
-				);
+				const label = this.#formatToolLabel(entry.kind);
+				const targetDisplay = entry.kind === "read" ? this.#formatPath(entry) : theme.fg("accent", entry.path || "…");
+				this.#text.setText(` ${statusSymbol} ${theme.fg("toolTitle", theme.bold(label))} ${targetDisplay}`.trimEnd());
 				this.addChild(this.#text);
 			}
 			if (this.#shouldRenderPreview(entry)) {
@@ -175,15 +219,42 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 			return;
 		}
 
-		const header = `${theme.fg("toolTitle", theme.bold("Read"))}${theme.fg("dim", ` (${entries.length})`)}`;
+		// Claude Code / AGY style compact 1-line summary when collapsed and error-free
+		const hasError = entries.some(e => e.status === "error");
+		const hasPending = entries.some(e => e.status === "pending");
+		const hasPreview = entries.some(e => this.#shouldRenderPreview(e));
+		if (!this.#expanded && !hasError && !hasPreview) {
+			const counts = { read: 0, search: 0, find: 0, ast_grep: 0 };
+			for (const e of entries) counts[e.kind] += 1;
+			const parts: string[] = [];
+			if (counts.read > 0) parts.push(`${counts.read} ${counts.read === 1 ? "file" : "files"}`);
+			const searchTotal = counts.search + counts.ast_grep;
+			if (searchTotal > 0) parts.push(`${searchTotal} ${searchTotal === 1 ? "search" : "searches"}`);
+			if (counts.find > 0) parts.push(`${counts.find} ${counts.find === 1 ? "find" : "finds"}`);
+			const statusGlyph = hasPending
+				? theme.fg("dim", theme.status.pending)
+				: theme.fg("success", theme.status.success);
+			const verb = hasPending ? "Exploring" : "Explored";
+			const hint = theme.fg("dim", "(Ctrl+O to expand)");
+			this.#text.setText(
+				` ${statusGlyph} ${theme.fg("toolTitle", theme.bold(verb))} ${theme.fg("muted", parts.join(" · "))}  ${hint}`,
+			);
+			this.addChild(this.#text);
+			return;
+		}
+
+		const allReads = entries.every(e => e.kind === "read");
+		const groupTitle = allReads ? "Read" : "Explored";
+		const header = `${theme.fg("toolTitle", theme.bold(groupTitle))}${theme.fg("dim", ` (${entries.length})`)}`;
 		const lines = [` ${theme.format.bullet} ${header}`];
 		const entriesWithoutPreview = entries.filter(entry => !this.#shouldRenderPreview(entry));
 		const total = entriesWithoutPreview.length;
 		for (const [index, entry] of entriesWithoutPreview.entries()) {
 			const connector = index === total - 1 ? theme.tree.last : theme.tree.branch;
 			const statusSymbol = this.#formatStatus(entry.status);
-			const pathDisplay = this.#formatPath(entry);
-			lines.push(`   ${theme.fg("dim", connector)} ${statusSymbol} ${pathDisplay}`.trimEnd());
+			const prefix = entry.kind === "read" ? "" : `${theme.fg("dim", `${this.#formatToolLabel(entry.kind)} `)}`;
+			const targetDisplay = entry.kind === "read" ? this.#formatPath(entry) : theme.fg("accent", entry.path || "…");
+			lines.push(`   ${theme.fg("dim", connector)} ${statusSymbol} ${prefix}${targetDisplay}`.trimEnd());
 		}
 
 		this.#text.setText(lines.join("\n"));
@@ -236,7 +307,14 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 	}
 
 	#shouldRenderPreview(entry: ReadEntry): boolean {
-		return this.#showContentPreview && entry.contentText !== undefined;
+		return entry.kind === "read" && this.#showContentPreview && entry.contentText !== undefined;
+	}
+
+	#formatToolLabel(kind: ExplorationToolKind): string {
+		if (kind === "search") return "Search";
+		if (kind === "find") return "Find";
+		if (kind === "ast_grep") return "AST Grep";
+		return "Read";
 	}
 
 	#formatPath(entry: ReadEntry): string {
