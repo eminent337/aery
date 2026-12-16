@@ -257,7 +257,7 @@ describe("HookEditorComponent prompt-style mode", () => {
 		expect(onSubmit).toHaveBeenCalledWith("a\nb");
 	});
 
-	it("treats Ctrl+Enter as newline in prompt-style mode", () => {
+	it("submits on Ctrl+Enter (Kitty and legacy CSI) in prompt-style mode", () => {
 		const onSubmit = vi.fn();
 		const onCancel = vi.fn();
 		const component = new HookEditorComponent(createTui(), "Prompt", undefined, onSubmit, onCancel, {
@@ -267,13 +267,16 @@ describe("HookEditorComponent prompt-style mode", () => {
 		component.handleInput("x");
 		component.handleInput("\x1b[13;5u");
 
-		expect(onSubmit).not.toHaveBeenCalled();
-
-		component.handleInput("y");
-		component.handleInput("\r");
-
 		expect(onSubmit).toHaveBeenCalledTimes(1);
-		expect(onSubmit).toHaveBeenCalledWith("x\ny");
+		expect(onSubmit).toHaveBeenCalledWith("x");
+
+		const onSubmitLegacy = vi.fn();
+		const componentLegacy = new HookEditorComponent(createTui(), "Prompt", "ok", onSubmitLegacy, onCancel, {
+			promptStyle: true,
+		});
+		componentLegacy.handleInput("\x1b[13;5~");
+		expect(onSubmitLegacy).toHaveBeenCalledTimes(1);
+		expect(onSubmitLegacy).toHaveBeenCalledWith("ok");
 	});
 
 	it("renders prompt-style editor with legacy ask chrome", () => {

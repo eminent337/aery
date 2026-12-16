@@ -18,7 +18,12 @@ export interface HookEditorOptions {
 }
 
 function isCtrlEnterSubmit(keyData: string): boolean {
-	return matchesKey(keyData, "ctrl+enter") || (keyData.charCodeAt(0) === 10 && keyData.length > 1);
+	return (
+		matchesKey(keyData, "ctrl+enter") ||
+		matchesKey(keyData, "ctrl+return") ||
+		keyData === "\x1b[13;5~" ||
+		(keyData.charCodeAt(0) === 10 && keyData.length > 1)
+	);
 }
 
 export class HookEditorComponent extends Container {
@@ -100,8 +105,8 @@ export class HookEditorComponent extends Container {
 			return;
 		}
 
-		// Submit on any plain Enter encoding, including terminals that report unmodified Enter as LF.
-		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return")) {
+		// Submit on plain Enter OR Ctrl+Enter (Shift+Enter / Alt+Enter insert newlines)
+		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || isCtrlEnterSubmit(keyData)) {
 			this.#submitCurrentText();
 			return;
 		}

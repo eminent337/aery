@@ -521,6 +521,9 @@ export function decodePrintableKey(data: string): string | undefined {
  * @param keyId - Key identifier (e.g., "ctrl+c", "escape", Key.ctrl("c"))
  */
 export function matchesKey(data: string, keyId: KeyId): boolean {
+	if ((keyId === "ctrl+enter" || keyId === "ctrl+return") && data === "\x1b[13;5~") {
+		return true;
+	}
 	return matchesKeyNative(data, keyId, kittyProtocolActive);
 }
 
