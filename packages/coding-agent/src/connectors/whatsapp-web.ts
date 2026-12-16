@@ -654,7 +654,7 @@ export function scrapeVisibleWhatsAppRowsInBrowser(mode: string = "pane-side"): 
 			? (Array.from(doc.querySelectorAll('[role="listitem"]')) as any[]).filter(el => !el.closest?.("#pane-side"))
 			: (Array.from(doc.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"]')) as any[]);
 	const skipRe =
-		/^(chats|messages|contacts|groups|unread|favorites|archived|locked chats|pinned|muted|new chat|new group|new contact|new community|contacts on whatsapp|frequently contacted|other people( on whatsapp)?|people|looking for.*|no results.*|\d+\s+unread\s+messages?|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?|[a-z#])$|\bis also in this group$/i;
+		/^(chats|messages|contacts|groups|groups in common|in a group with you|chats and messages|unread|favorites|archived|locked chats|pinned|muted|new chat|new group|new contact|new community|contacts on whatsapp|frequently contacted|other people( on whatsapp)?|people|looking for.*|no results.*|\d+\s+unread\s+messages?|\d{1,2}:\d{2}(\s*(am|pm))?|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}[/-]\d{1,2}([/-]\d{2,4})?|[a-z#])$|\bis also in this group$/i;
 	const rowsWithRect = rowEls
 		.map(el => ({ el, rect: el.getBoundingClientRect() }))
 		.filter(item => item.rect.width > 120 && item.rect.height >= 24 && (mode !== "drawer" || item.rect.top > 90))
@@ -1017,16 +1017,52 @@ async function openWhatsAppWebChatOnPage(page: Page, rawTarget: string): Promise
 
 	const pollForMatchedRow = async (timeoutMs: number) => {
 		const searchDeadline = Date.now() + timeoutMs;
+		let lastRows: WhatsAppWebScrapedRow[] = [];
 		while (Date.now() < searchDeadline) {
 			const rows = await page.evaluate(scrapeVisibleWhatsAppRowsInBrowser, "pane-side").catch(() => []);
+			lastRows = rows;
 			const best = pickBestWhatsAppWebRow(rows, rawTarget);
 			if (best) return best;
 			await new Promise(r => setTimeout(r, 300));
 		}
+		// Fallback: WhatsApp Web's own server-side search matches phone numbers, pushnames, and contact fields
+		// even when the displayed row title doesn't literally contain the query (e.g. searching a phone number
+		// shows saved contact "Daddy"). If `#pane-side` shows a "Chats" section with a real chat row right under it,
+		// click that top chat result instead of clearing and re-searching in a loop.
+		if (lastRows.length > 0) {
+			const topChatUnderChatsSection = await page
+				.evaluate(() => {
+					const doc = document as any;
+					const pane = doc.querySelector("#pane-side");
+					if (!pane) return null;
+					const rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]')) as any[];
+					let chatsHeaderTop: number | null = null;
+					let messagesHeaderTop: number | null = null;
+					for (const el of rows) {
+						const txt = String(el.innerText ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+						const r = el.getBoundingClientRect?.();
+						if (!r || r.width < 80) continue;
+						if (txt === "chats" && chatsHeaderTop === null) chatsHeaderTop = r.top;
+						if (txt === "messages" && messagesHeaderTop === null) messagesHeaderTop = r.top;
+					}
+					if (chatsHeaderTop === null) return null;
+					return { chatsHeaderTop, messagesHeaderTop };
+				})
+				.catch(() => null);
+			if (topChatUnderChatsSection) {
+				const candidate = lastRows.find(
+					r =>
+						typeof r.top === "number" &&
+						r.top > topChatUnderChatsSection.chatsHeaderTop + 10 &&
+						(topChatUnderChatsSection.messagesHeaderTop === null || r.top < topChatUnderChatsSection.messagesHeaderTop - 4),
+				);
+				if (candidate) return candidate;
+			}
+		}
 		return null;
 	};
 
-	let matchedRow: WhatsAppWebScrapedRow | null = await pollForMatchedRow(4_500);
+	let matchedRow: WhatsAppWebScrapedRow | null = await pollForMatchedRow(3_000);
 	let matchedMode: "pane-side" | "drawer" = "pane-side";
 	const qDigits = extractWhatsAppPhoneDigits(rawTarget);
 	if (!matchedRow && qDigits.length >= 10) {

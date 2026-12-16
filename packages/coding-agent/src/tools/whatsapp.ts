@@ -191,8 +191,8 @@ export class WhatsAppTool implements AgentTool<typeof whatsappSchema> {
 		"Full WhatsApp tool: list/unread chats, filtered read_messages (date/sender/query/media_only), native in-chat search_messages, send text/files/polls/reactions by contact, group, unsaved phone, or @username";
 	readonly description =
 		"Interact directly with the user's linked WhatsApp account (warm persistent WhatsApp Web session - no need to drop down to the browser tool). Supports saved contacts, groups, unsaved phone numbers, and global @username handles across: " +
-		"status, list_chats (with unread_only), list_unread, read_messages (prefer passing date/sender/query/media_only filters such as date='Thursday' or media_only=true instead of blind scrolling), search_messages (native in-chat search or global WhatsApp search), " +
-		"allow_read, revoke_read, send_self, send, send_file, react, send_poll, edit_message, delete_message, group_info, check_number, and mark_read. " +
+		"status, list_chats (with unread_only), list_unread, read_messages (call read_messages directly with chat='<name/phone>' when the user asks to read a chat - do NOT call list_chats(query=...) first; pass date/sender/query/media_only filters such as date='Thursday' or media_only=true), search_messages (native in-chat search or global WhatsApp search), " +
+		"download_document (download PDF/DOCX/XLSX/files from a chat to read with read/read_doc), allow_read, revoke_read, send_self, send, send_file, react, send_poll, edit_message, delete_message, group_info, check_number, and mark_read. " +
 		"External sends/mutations require TrustGate confirmation or interactive popup approval.";
 	readonly parameters = whatsappSchema;
 	readonly strict = true;
