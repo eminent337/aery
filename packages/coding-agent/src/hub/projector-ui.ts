@@ -758,29 +758,58 @@ export function renderProjectorHtml(): string {
     connectSessionWs(targetWsUrl, myGen);
   }
 
+  let lastViewportW = 0;
+  let lastViewportH = 0;
+  let sessionReconnectCount = 0;
+  let sessionConnectTimer = null;
+  const MAX_RECONNECT_ATTEMPTS = 5;
+
   function connectSessionWs(wsUrl, gen) {
     if (gen !== sessionConnGen) return;
-    connBadge.textContent = 'Connecting...';
+    if (sessionConnectTimer) { clearTimeout(sessionConnectTimer); sessionConnectTimer = null; }
+    connBadge.textContent = sessionReconnectCount > 0
+      ? ('Reconnecting (' + sessionReconnectCount + '/' + MAX_RECONNECT_ATTEMPTS + ')...')
+      : 'Connecting...';
     connBadge.style.color = 'var(--warn)';
-    const sock = new WebSocket(wsUrl);
+    let sock;
+    try {
+      sock = new WebSocket(wsUrl);
+    } catch {
+      scheduleSessionRetry(wsUrl, gen);
+      return;
+    }
     sessionWs = sock;
+    let settled = false;
+    // Abort hung CONNECTING sockets after 5s instead of stalling on "Connecting..." for 60s
+    sessionConnectTimer = setTimeout(() => {
+      if (gen !== sessionConnGen || settled) return;
+      if (sock.readyState === WebSocket.CONNECTING) {
+        try { sock.close(); } catch {}
+      }
+    }, 5000);
+
     sock.addEventListener('open', () => {
+      settled = true;
+      if (sessionConnectTimer) { clearTimeout(sessionConnectTimer); sessionConnectTimer = null; }
       if (gen !== sessionConnGen) { try { sock.close(); } catch {} return; }
+      sessionReconnectCount = 0;
       connBadge.textContent = 'Live';
       connBadge.style.color = 'var(--ok)';
       send({ type: 'subscribe_projector' });
     });
     sock.addEventListener('close', () => {
+      settled = true;
+      if (sessionConnectTimer) { clearTimeout(sessionConnectTimer); sessionConnectTimer = null; }
       if (gen !== sessionConnGen) return;
-      connBadge.textContent = 'Reconnecting...';
-      connBadge.style.color = 'var(--warn)';
-      setTimeout(() => connectSessionWs(wsUrl, gen), 1500);
+      scheduleSessionRetry(wsUrl, gen);
     });
     sock.addEventListener('message', ev => {
       if (gen !== sessionConnGen) return;
       const msg = JSON.parse(ev.data);
       if (msg.type === 'projector_pages') renderPages(msg.payload || {});
       else if (msg.type === 'projector_frame' && msg.payload && msg.payload.data) {
+        if (msg.payload.viewportWidth) lastViewportW = msg.payload.viewportWidth;
+        if (msg.payload.viewportHeight) lastViewportH = msg.payload.viewportHeight;
         screen.src = 'data:image/jpeg;base64,' + msg.payload.data;
         screen.style.display = 'block';
         emptyScreen.style.display = 'none';
@@ -790,6 +819,34 @@ export function renderProjectorHtml(): string {
       else if (msg.type === 'projector_cursor') renderAgentCursor(msg.payload || {});
       else if (msg.type === 'projector_element_selected') renderInspectedElement(msg.payload || {});
     });
+  }
+
+  function scheduleSessionRetry(wsUrl, gen) {
+    if (gen !== sessionConnGen) return;
+    sessionReconnectCount += 1;
+    if (sessionReconnectCount > MAX_RECONNECT_ATTEMPTS) {
+      connBadge.textContent = 'Session ended';
+      connBadge.style.color = 'var(--err)';
+      emptyScreen.style.display = 'block';
+      emptyScreen.innerHTML =
+        '<div style="max-width:420px;line-height:1.5;">' +
+          '<div style="font-weight:600;color:var(--fg);margin-bottom:6px;">Aery session disconnected</div>' +
+          '<div style="margin-bottom:10px;">This BrowserCast port is no longer active. Run <code>/browsercast</code> in Aery to open a new viewer, or retry below.</div>' +
+          '<button id="retry-conn-btn" class="pill">Retry Connection</button>' +
+        '</div>';
+      const retryBtn = document.getElementById('retry-conn-btn');
+      if (retryBtn) {
+        retryBtn.addEventListener('click', () => {
+          sessionReconnectCount = 0;
+          connectSessionWs(wsUrl, gen);
+        });
+      }
+      return;
+    }
+    connBadge.textContent = 'Reconnecting (' + sessionReconnectCount + '/' + MAX_RECONNECT_ATTEMPTS + ')...';
+    connBadge.style.color = 'var(--warn)';
+    const delay = Math.min(4000, 1200 * sessionReconnectCount);
+    setTimeout(() => connectSessionWs(wsUrl, gen), delay);
   }
 
   function renderInspectedElement(payload) {
@@ -1186,22 +1243,27 @@ export function renderProjectorHtml(): string {
     const relX = e.clientX - r.left - offX;
     const relY = e.clientY - r.top - offY;
     if (relX < 0 || relY < 0 || relX > drawW || relY > drawH) return null;
+    const targetW = lastViewportW || nw;
+    const targetH = lastViewportH || nh;
     return {
-      x: Math.round((relX / drawW) * nw),
-      y: Math.round((relY / drawH) * nh),
+      x: Math.round((relX / drawW) * targetW),
+      y: Math.round((relY / drawH) * targetH),
     };
   }
 
   let lastMoveAt = 0;
   let lastWheelAt = 0;
+  screen.draggable = false;
   function mouseButtonOf(e) {
     return e.button === 2 ? 3 : e.button === 1 ? 2 : 1;
   }
+  screen.addEventListener('dragstart', e => e.preventDefault());
   screen.addEventListener('contextmenu', e => {
     if (controlEnabled) e.preventDefault();
   });
   screen.addEventListener('mousedown', e => {
     if (inspectMode) {
+      e.preventDefault();
       const pt = mapCoords(e);
       if (pt) {
         send({ type: 'inspect_element', x: pt.x, y: pt.y });
@@ -1209,6 +1271,7 @@ export function renderProjectorHtml(): string {
       return;
     }
     if (!controlEnabled) return;
+    e.preventDefault();
     const pt = mapCoords(e);
     if (!pt) return;
     send({ type: 'input_event', event: { kind: 'mousedown', x: pt.x, y: pt.y, button: mouseButtonOf(e) } });
@@ -1216,6 +1279,7 @@ export function renderProjectorHtml(): string {
   });
   screen.addEventListener('mouseup', e => {
     if (inspectMode || !controlEnabled) return;
+    e.preventDefault();
     const pt = mapCoords(e);
     if (!pt) return;
     send({ type: 'input_event', event: { kind: 'mouseup', x: pt.x, y: pt.y, button: mouseButtonOf(e) } });
@@ -1223,7 +1287,7 @@ export function renderProjectorHtml(): string {
   screen.addEventListener('mousemove', e => {
     if (!controlEnabled) return;
     const now = Date.now();
-    if (now - lastMoveAt < 16) return;
+    if (now - lastMoveAt < 60) return;
     lastMoveAt = now;
     const pt = mapCoords(e);
     if (pt) send({ type: 'input_event', event: { kind: 'move', x: pt.x, y: pt.y } });

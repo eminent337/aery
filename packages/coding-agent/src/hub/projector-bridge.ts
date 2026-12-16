@@ -274,12 +274,30 @@ export class ProjectorBridge {
 	#activeCdp: CDPSession | undefined;
 	#activeCdpPageId: string | undefined;
 	#activeFrameHandler: ((payload: { data: string; sessionId: number }) => void) | undefined;
+	#activeNavCleanup: (() => void) | undefined;
+	#framePollerTimer: ReturnType<typeof setInterval> | undefined;
+	#lastScreencastFrameAt = 0;
+	#lastFrameSignature = "";
+	#captureInFlight = false;
+	#browserInputQueue: Promise<void> = Promise.resolve();
+	#pendingMoveEvent: { x: number; y: number } | null = null;
 	#activeXvfbProc: ChildProcess | undefined;
 	#activeXvfbPageId: string | undefined;
 	#activeXvfbInputProc: ChildProcess | undefined;
 	#activeXvfbInputDisplay: string | undefined;
 	#xvfbInputQueue: Promise<void> = Promise.resolve();
-	#lastFrameByPage = new Map<string, { pageId: string; url: string; title: string; data: string; timestamp: number }>();
+	#lastFrameByPage = new Map<
+		string,
+		{
+			pageId: string;
+			url: string;
+			title: string;
+			data: string;
+			viewportWidth?: number;
+			viewportHeight?: number;
+			timestamp: number;
+		}
+	>();
 	#activity: ProjectorActivityItem[] = [];
 	#changes: ProjectorFileChange[] = [];
 	#cursor: ProjectorAgentCursor = { state: "idle", label: "Idle", timestamp: Date.now() };
@@ -609,40 +627,72 @@ export class ProjectorBridge {
 			this.#enqueueXvfbInput(target, event);
 			return;
 		}
-		const buttonOpt =
-			"button" in event && event.button
-				? { button: (event.button === 3 ? "right" : event.button === 2 ? "middle" : "left") as "left" | "right" | "middle" }
-				: undefined;
-		try {
-			if (event.kind === "click") {
-				if (buttonOpt) await target.page.mouse.click(event.x, event.y, buttonOpt);
-				else await target.page.mouse.click(event.x, event.y);
-			} else if (event.kind === "mousedown") {
-				await target.page.mouse.move(event.x, event.y);
-				if (buttonOpt) await target.page.mouse.down(buttonOpt);
-				else await target.page.mouse.down();
-			} else if (event.kind === "mouseup") {
-				await target.page.mouse.move(event.x, event.y);
-				if (buttonOpt) await target.page.mouse.up(buttonOpt);
-				else await target.page.mouse.up();
-			} else if (event.kind === "move") {
-				await target.page.mouse.move(event.x, event.y);
-			} else if (event.kind === "wheel") {
-				await target.page.mouse.wheel({ deltaX: event.deltaX, deltaY: event.deltaY });
-			} else if (event.kind === "key") {
-				const mods = (event.modifiers ?? []).filter(m => ["Control", "Alt", "Meta", "Shift"].includes(m));
-				if (event.text && mods.length === 0) {
-					await target.page.keyboard.type(event.text);
-				} else if (event.key) {
-					for (const m of mods) await target.page.keyboard.down(m as any);
-					try {
-						await target.page.keyboard.press(event.key as any);
-					} finally {
-						for (const m of [...mods].reverse()) await target.page.keyboard.up(m as any);
+		// Coalesce high-frequency mousemove events so they never starve clicks/keystrokes
+		if (event.kind === "move") {
+			const hadPending = this.#pendingMoveEvent !== null;
+			this.#pendingMoveEvent = { x: event.x, y: event.y };
+			if (hadPending) return;
+		}
+		const targetPageId = this.#selectedPageId;
+		this.#browserInputQueue = this.#browserInputQueue
+			.then(async () => {
+				if (!this.#controlEnabled) return;
+				const currentTarget = this.#pages.get(targetPageId);
+				if (!currentTarget || currentTarget.kind !== "browser" || currentTarget.page.isClosed()) return;
+				const buttonOpt =
+					"button" in event && event.button
+						? {
+								button: (event.button === 3 ? "right" : event.button === 2 ? "middle" : "left") as
+									| "left"
+									| "right"
+									| "middle",
+							}
+						: undefined;
+				try {
+					if (event.kind === "move") {
+						const latest = this.#pendingMoveEvent;
+						this.#pendingMoveEvent = null;
+						if (latest) {
+							await currentTarget.page.mouse.move(latest.x, latest.y);
+						}
+						return;
 					}
-				}
-			}
-		} catch {}
+					if (event.kind === "click") {
+						if (buttonOpt) await currentTarget.page.mouse.click(event.x, event.y, buttonOpt);
+						else await currentTarget.page.mouse.click(event.x, event.y);
+					} else if (event.kind === "mousedown") {
+						await currentTarget.page.mouse.move(event.x, event.y);
+						if (buttonOpt) await currentTarget.page.mouse.down(buttonOpt);
+						else await currentTarget.page.mouse.down();
+					} else if (event.kind === "mouseup") {
+						await currentTarget.page.mouse.move(event.x, event.y);
+						if (buttonOpt) await currentTarget.page.mouse.up(buttonOpt);
+						else await currentTarget.page.mouse.up();
+					} else if (event.kind === "wheel") {
+						await currentTarget.page.mouse.wheel({ deltaX: event.deltaX, deltaY: event.deltaY });
+					} else if (event.kind === "key") {
+						const mods = (event.modifiers ?? []).filter(m => ["Control", "Alt", "Meta", "Shift"].includes(m));
+						if (event.text && mods.length === 0) {
+							await currentTarget.page.keyboard.type(event.text);
+						} else if (event.key) {
+							for (const m of mods) await currentTarget.page.keyboard.down(m as any);
+							try {
+								await currentTarget.page.keyboard.press(event.key as any);
+							} finally {
+								for (const m of [...mods].reverse()) await currentTarget.page.keyboard.up(m as any);
+							}
+						}
+					}
+					// Force a quick frame capture after interactive clicks/scrolls/keys so Take Control feels instant
+					if (event.kind === "click" || event.kind === "mouseup" || event.kind === "wheel" || event.kind === "key") {
+						setTimeout(() => {
+							void this.#captureBrowserSnapshotNow(targetPageId, true);
+						}, 75).unref?.();
+					}
+				} catch {}
+			})
+			.catch(() => {});
+		await this.#browserInputQueue;
 	}
 
 	#ensureXvfbInputProc(display: string): ChildProcess | undefined {
@@ -887,6 +937,57 @@ export class ProjectorBridge {
 		return targetId ? this.#lastFrameByPage.get(targetId) : undefined;
 	}
 
+	#emitBrowserFrame(
+		targetId: string,
+		entry: Extract<RegisteredSource, { kind: "browser" }>,
+		base64Data: string,
+		forceEmit = false,
+	): void {
+		const sig = `${base64Data.length}:${base64Data.slice(0, 64)}:${base64Data.slice(-64)}`;
+		if (!forceEmit && sig === this.#lastFrameSignature) return;
+		this.#lastFrameSignature = sig;
+		let url = "";
+		try {
+			url = entry.page.url();
+		} catch {}
+		const vp = typeof entry.page.viewport === "function" ? entry.page.viewport() : null;
+		const frame = {
+			pageId: targetId,
+			url,
+			title: entry.title,
+			data: base64Data,
+			...(vp?.width && vp?.height ? { viewportWidth: vp.width, viewportHeight: vp.height } : {}),
+			timestamp: Date.now(),
+		};
+		this.#lastFrameByPage.set(targetId, frame);
+		this.#emit("projector_frame", frame);
+	}
+
+	async #captureBrowserSnapshotNow(targetId: string, forceEmit = false): Promise<void> {
+		if (this.#captureInFlight) return;
+		if (this.#viewers.size === 0 || this.#activeSourceId !== targetId) return;
+		const cdp = this.#activeCdp;
+		const entry = this.#pages.get(targetId);
+		if (!cdp || !entry || entry.kind !== "browser") return;
+		if (typeof entry.page.isClosed === "function" && entry.page.isClosed()) {
+			this.unregisterPage(targetId);
+			return;
+		}
+		this.#captureInFlight = true;
+		try {
+			const shot = (await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 65 })) as {
+				data?: string;
+			};
+			if (shot?.data && this.#activeCdp === cdp) {
+				this.#emitBrowserFrame(targetId, entry, shot.data, forceEmit);
+			}
+		} catch {
+			// Ignore transient screenshot errors during navigation
+		} finally {
+			this.#captureInFlight = false;
+		}
+	}
+
 	async #ensureScreencast(): Promise<void> {
 		if (this.#viewers.size === 0 || !this.#selectedPageId) return;
 		if (this.#activeSourceId === this.#selectedPageId && (this.#activeCdp || this.#activeXvfbProc)) return;
@@ -907,22 +1008,13 @@ export class ProjectorBridge {
 				return;
 			}
 			const cdp = await entry.page.createCDPSession();
+			this.#lastScreencastFrameAt = 0;
+			this.#lastFrameSignature = "";
 			const onFrame = (payload: { data: string; sessionId: number }) => {
 				if (this.#activeCdp !== cdp) return;
+				this.#lastScreencastFrameAt = Date.now();
 				void cdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
-				let url = "";
-				try {
-					url = entry.page.url();
-				} catch {}
-				const frame = {
-					pageId: targetId,
-					url,
-					title: entry.title,
-					data: payload.data,
-					timestamp: Date.now(),
-				};
-				this.#lastFrameByPage.set(targetId, frame);
-				this.#emit("projector_frame", frame);
+				this.#emitBrowserFrame(targetId, entry, payload.data, false);
 			};
 			cdp.on("Page.screencastFrame", onFrame);
 			await cdp.send("Page.startScreencast", {
@@ -937,28 +1029,37 @@ export class ProjectorBridge {
 			this.#activeCdpPageId = targetId;
 			this.#activeFrameHandler = onFrame;
 
-			// Emit an immediate snapshot so static / already-loaded pages appear right away
-			// instead of waiting for the next compositor frame from Page.startScreencast.
-			try {
-				const shot = (await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 65 })) as {
-					data?: string;
-				};
-				if (shot?.data && this.#activeCdp === cdp) {
-					let url = "";
+			// Refresh immediately whenever the main frame navigates (cross-origin navigations often stall Page.startScreencast)
+			const onFrameNavigated = (frame: unknown) => {
+				if (this.#activeCdp !== cdp) return;
+				if (typeof entry.page.mainFrame === "function" && frame !== entry.page.mainFrame()) return;
+				setTimeout(() => {
+					void this.#captureBrowserSnapshotNow(targetId, true);
+				}, 180).unref?.();
+			};
+			if (typeof entry.page.on === "function") {
+				entry.page.on("framenavigated", onFrameNavigated);
+				this.#activeNavCleanup = () => {
 					try {
-						url = entry.page.url();
+						entry.page.off?.("framenavigated", onFrameNavigated);
 					} catch {}
-					const frame = {
-						pageId: targetId,
-						url,
-						title: entry.title,
-						data: shot.data,
-						timestamp: Date.now(),
-					};
-					this.#lastFrameByPage.set(targetId, frame);
-					this.#emit("projector_frame", frame);
+				};
+			}
+
+			// Stall watchdog / fallback poller: in headless Chromium, Page.startScreencast often stops emitting
+			// after the initial paint or navigation. Whenever CDP screencast is silent >= 600ms, capture a fresh
+			// JPEG snapshot automatically (deduplicated so static pages send zero redundant frames).
+			const poller = setInterval(() => {
+				if (this.#activeCdp !== cdp || this.#viewers.size === 0) return;
+				if (Date.now() - this.#lastScreencastFrameAt >= 600) {
+					void this.#captureBrowserSnapshotNow(targetId, false);
 				}
-			} catch {}
+			}, 450);
+			poller.unref?.();
+			this.#framePollerTimer = poller;
+
+			// Emit an immediate snapshot so static / already-loaded pages appear right away
+			await this.#captureBrowserSnapshotNow(targetId, true);
 		} catch {
 			await this.#stopScreencast();
 		}
@@ -1038,6 +1139,16 @@ export class ProjectorBridge {
 
 	async #stopScreencast(): Promise<void> {
 		this.#activeSourceId = undefined;
+		if (this.#framePollerTimer) {
+			clearInterval(this.#framePollerTimer);
+			this.#framePollerTimer = undefined;
+		}
+		if (this.#activeNavCleanup) {
+			this.#activeNavCleanup();
+			this.#activeNavCleanup = undefined;
+		}
+		this.#lastFrameSignature = "";
+		this.#captureInFlight = false;
 		const xvfbProc = this.#activeXvfbProc;
 		this.#activeXvfbProc = undefined;
 		this.#activeXvfbPageId = undefined;
