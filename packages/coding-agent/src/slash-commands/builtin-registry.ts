@@ -2506,6 +2506,7 @@ export const DEFAULT_VISIBLE_USER_SLASH_COMMANDS: ReadonlySet<string> = new Set(
 	"compact",
 	"btw",
 	"exit",
+	"quit",
 	// Model & account
 	"model",
 	"settings",
