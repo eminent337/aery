@@ -55,6 +55,8 @@ import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
 import { executeAccessibilityBridgeAction, invokeMenuPath } from "../desktop/accessibility-bridge";
 import { MpxCursorManager } from "../desktop/mpx-cursor";
+import { tryClipboardFastType } from "../desktop/fast-type";
+import { probeXdgDesktopPortal } from "../desktop/xdg-portal";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
 import {
@@ -5143,6 +5145,7 @@ async function executeLiveAction(
 		const probe = await probeBackends();
 		const driver = detectPlatformDriver();
 		const win = await getDriverActiveWindow().catch(() => undefined);
+		const xdgPortal = await probeXdgDesktopPortal().catch(() => null);
 		const pointer = resolveBackend(probe, win?.xwayland, "pointer");
 		const keyboard = resolveBackend(probe, win?.xwayland, "keyboard");
 		const frame = lastInputFrame;
@@ -5150,6 +5153,7 @@ async function executeLiveAction(
 			`App-control mode: ${liveModeEnabled ? "ON" : "OFF"}${obsRefresherRunning ? " (observation refresher running)" : ""}`,
 			`Platform: ${driver.label} (driver: ${driver.id})`,
 			`Backends: ydotool=${probe.ydotool} (daemon: ${probe.ydotoold ? "up" : "DOWN"}) | xdotool=${probe.xdotool} | wtype=${probe.wtype} | cliclick=${!!probe.cliclick} | osascript=${!!probe.osascript} | powershell=${!!probe.powershell}`,
+			...(xdgPortal ? [`XDG Portal (${xdgPortal.desktopSession}): ${xdgPortal.note}`] : []),
 			`Focused window: ${win ? `"${win.title}" (${win.class}) — ${win.xwayland ? "XWayland" : "native Wayland"}` : "none (focus one first)"}`,
 			`Resolved backend → pointer: ${pointer}${pointer === "no-daemon" ? " — start ydotoold / add the uinput udev rule" : ""}; keyboard/type: ${keyboard}`,
 			`Authorized kinds: ${liveAuthorizedKinds.size ? [...liveAuthorizedKinds].join(", ") : "(none — first use of each kind prompts Peter)"}`,
@@ -5159,6 +5163,7 @@ async function executeLiveAction(
 			liveMode: liveModeEnabled,
 			platform: driver.id,
 			probe,
+			xdgPortal,
 			focused: win,
 			resolvedPointer: pointer,
 			resolvedKeyboard: keyboard,
@@ -6427,14 +6432,26 @@ async function executeLiveAction(
 		}
 
 		const text = params.keys ?? "";
-		const fail = await typeTextWith(chain, text, win.address);
-		if (fail) return errObserve(action, fail);
+		const isWayland = detectPlatformDriver().id === "hyprland" || Boolean(process.env.WAYLAND_DISPLAY);
+		const fastRes = await tryClipboardFastType({
+			text,
+			windowClass: win.class,
+			isWayland,
+			sendChord: async chord => {
+				const err = await keyTextWith(chain, chord, win.address);
+				return !err;
+			},
+		});
+		if (!fastRes.usedFast) {
+			const fail = await typeTextWith(chain, text, win.address);
+			if (fail) return errObserve(action, fail);
+		}
 		liveAuthorizedKinds.add(action);
 		if (params.press_enter) {
 			await keyTextWith(chain, "Return", win.address);
 		}
 		return withVerify(
-			`Typed ${text.length} chars into "${win.title}"${focusedFirst ? " (after focus click)" : ""}${params.press_enter ? " (followed by Return)" : ""}${chain[0] !== "ydotool" ? ` (backend: ${chain[0]})` : ""}.`,
+			`Typed ${text.length} chars into "${win.title}"${focusedFirst ? " (after focus click)" : ""}${params.press_enter ? " (followed by Return)" : ""}${fastRes.usedFast ? ` (fast_type via ${fastRes.chord})` : chain[0] !== "ydotool" ? ` (backend: ${chain[0]})` : ""}.`,
 			undefined,
 			text,
 		);
