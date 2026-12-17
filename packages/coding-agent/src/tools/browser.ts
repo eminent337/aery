@@ -52,12 +52,20 @@ import {
 	isExcludedGoogleAuthSite,
 	listChromeCookieSites,
 } from "./browser/chrome-cookies";
+import {
+	type BrowserDomSample,
+	BrowserScreenshotDedup,
+	type BrowserVerifyPredicate,
+	buildBrowserSampleScript,
+	runBrowserVerifyLoop,
+} from "./browser/verify-and-dedup";
 
 export { extractReadableFromHtml, type ReadableFormat, type ReadableResult } from "./browser/readable";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
 
 const DEFAULT_TAB_NAME = "main";
 const SESSION_APPROVED_VAULT_LOGINS = new Set<string>();
+const browserScreenshotDedup = new BrowserScreenshotDedup();
 
 const appSchema = z.object({
 	path: z.string().describe("binary path to spawn").optional(),
@@ -81,6 +89,7 @@ const browserSchema = z.object({
 			"webmcp_call_tool",
 			"list_chrome_sites",
 			"import_cookies",
+			"verify_state",
 		] as const)
 		.describe("operation"),
 	name: z.string().describe("tab id (default 'main')").optional(),
@@ -117,6 +126,29 @@ const browserSchema = z.object({
 	password_selector: z.string().describe("optional CSS selector for password field").optional(),
 	totp_selector: z.string().describe("optional CSS selector for TOTP field").optional(),
 	submit_selector: z.string().describe("optional CSS selector for submit button").optional(),
+	force: z.boolean().describe("For screenshot/run: bypass screenshot hash deduplication and always emit image.").optional(),
+	stable_samples: z
+		.number()
+		.int()
+		.min(1)
+		.max(5)
+		.describe("For verify_state: consecutive matching DOM/URL samples required (1-5, default 1).")
+		.optional(),
+	expect: z
+		.array(
+			z.object({
+				url_contains: z.string().optional(),
+				title_contains: z.string().optional(),
+				selector_exists: z.string().optional(),
+				selector_visible: z.string().optional(),
+				text_contains: z.string().optional(),
+				text_not_contains: z.string().optional(),
+			}),
+		)
+		.min(1)
+		.max(8)
+		.describe("For verify_state: 1-8 deterministic DOM/URL/text predicates combined with logical AND.")
+		.optional(),
 	timeout: z.number().default(30).describe("timeout in seconds (default 30, max 300)").optional(),
 	all: z.boolean().describe("close every tab").optional(),
 	kill: z.boolean().describe("also kill spawned-app browsers").optional(),
@@ -257,6 +289,9 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 					break;
 				case "import_cookies":
 					result = await this.#importCookies(name, params, details, timeoutMs, signal, ctx);
+					break;
+				case "verify_state":
+					result = await this.#verifyStateAction(name, params, details, timeoutMs, signal);
 					break;
 				default:
 					throw new ToolError(`Unsupported action: ${(params as BrowserParams).action}`);
@@ -401,7 +436,8 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 
 		if (screenshots.length) details.screenshots = screenshots;
 
-		const content = [...displays];
+		const deduped = browserScreenshotDedup.deduplicateDisplays(name, displays, params.force === true);
+		const content: Array<{ type: "text"; text: string } | (typeof displays)[number]> = [...deduped.items];
 		if (returnValue !== undefined) {
 			content.push({ type: "text", text: stringifyReturnValue(returnValue) });
 		}
@@ -1189,6 +1225,53 @@ return val;
 			`Imported ${imported} cookie(s) for ${extracted.site} into tab ${JSON.stringify(name)}.`,
 			`Source profile: ${extracted.profile.displayName} (${extracted.profile.name})`,
 			...(extracted.skipped > 0 ? [`Skipped: ${extracted.skipped} unreadable/excluded cookie(s)`] : []),
+		].join("\n");
+		details.result = summary;
+		return toolResult(details).text(summary).done();
+	}
+
+	async #verifyStateAction(
+		name: string,
+		params: BrowserParams,
+		details: BrowserToolDetails,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<BrowserToolDetails>> {
+		const predicates = (params.expect ?? []) as BrowserVerifyPredicate[];
+		if (predicates.length === 0) {
+			throw new ToolError("verify_state requires 1-8 predicates in 'expect'.");
+		}
+		const tab = getTab(name);
+		if (tab) {
+			details.browser = tab.browser.kind.kind;
+			details.url = tab.info.url;
+		}
+		const sampleScript = buildBrowserSampleScript(predicates);
+		const verifyRes = await runBrowserVerifyLoop({
+			expect: predicates,
+			timeoutMs: Math.min(timeoutMs, 30_000),
+			stableSamples: params.stable_samples ?? 1,
+			sampleFn: async () => {
+				const res = await runInTab(name, {
+					code: sampleScript,
+					timeoutMs: Math.min(timeoutMs, 5_000),
+					signal,
+					session: this.session,
+				});
+				return (res.returnValue ?? {
+					url: "",
+					title: "",
+					bodyText: "",
+					existingSelectors: {},
+					visibleSelectors: {},
+				}) as BrowserDomSample;
+			},
+		});
+		details.url = verifyRes.url || details.url;
+		const summary = [
+			`browser verify_state: ${verifyRes.satisfied ? "satisfied" : "unsatisfied"} (${verifyRes.samplesChecked} sample(s), ${verifyRes.consecutiveSatisfied} consecutive, ${verifyRes.elapsedMs}ms)`,
+			`URL: ${verifyRes.url} | Title: ${verifyRes.title}`,
+			...verifyRes.predicates.map(p => `  [${p.index}] ${p.satisfied ? "satisfied" : "unsatisfied"}: ${p.detail}`),
 		].join("\n");
 		details.result = summary;
 		return toolResult(details).text(summary).done();
