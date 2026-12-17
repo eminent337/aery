@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { invokeMenuPath, parseMenuPath } from "../src/desktop/accessibility-bridge";
 import {
 	CaptureTargetRegistry,
 	evaluateVerifyPredicates,
@@ -111,5 +112,60 @@ describe("Cua-inspired Desktop Control upgrades", () => {
 			delivery: "background",
 		});
 		expect((result.details as any)?.error).toBe("background_route_unavailable");
+	});
+
+	it("parseMenuPath and invokeMenuPath walk menu levels step-by-step and fail closed", async () => {
+		expect(parseMenuPath("File > Export > PDF")).toEqual(["File", "Export", "PDF"]);
+		expect(parseMenuPath(["Edit", "Find"])).toEqual(["Edit", "Find"]);
+
+		const calls: Array<{ action: string; name?: string; ref?: string }> = [];
+		const okRes = await invokeMenuPath(
+			{ menu_path: "File > Save As", app: "gedit" },
+			undefined,
+			async params => {
+				calls.push({ action: params.action, name: params.name, ref: params.ref });
+				if (params.action === "find_element") {
+					return {
+						content: [{ type: "text", text: "found" }],
+						details: { ref_id: params.name === "File" ? "@m1" : "@m2" },
+					};
+				}
+				return { content: [{ type: "text", text: "clicked" }], details: { ok: true } };
+			},
+		);
+		expect((okRes.details as any)?.invokedRefs).toEqual([
+			{ segment: "File", ref: "@m1" },
+			{ segment: "Save As", ref: "@m2" },
+		]);
+		expect(calls.map(c => c.action)).toEqual(["find_element", "click", "find_element", "click"]);
+
+		const failRes = await invokeMenuPath(
+			{ menu_path: ["File", "MissingItem"] },
+			undefined,
+			async params => {
+				if (params.action === "find_element" && params.name === "MissingItem") {
+					return { content: [{ type: "text", text: "not found" }], details: { error: "NOT_FOUND" } };
+				}
+				if (params.action === "find_element") {
+					return { content: [{ type: "text", text: "found" }], details: { ref_id: "@m1" } };
+				}
+				return { content: [{ type: "text", text: "clicked" }], details: { ok: true } };
+			},
+		);
+		expect((failRes.details as any)?.error).toBe("menu_step_not_found");
+		expect((failRes.details as any)?.failedStep).toBe(1);
+	});
+
+	it("DesktopControlTool validates set_window_frame and invoke_menu parameters", async () => {
+		const tool = new DesktopControlTool({
+			cwd: process.cwd(),
+			hasUI: false,
+		} as any);
+
+		const badMenu = await tool.execute("m1", { action: "invoke_menu" });
+		expect((badMenu.details as any)?.error).toBe("invalid_menu_path");
+
+		const badFrame = await tool.execute("f1", { action: "set_window_frame", query: "Brave" });
+		expect(["invalid_frame", "unsupported_platform"]).toContain((badFrame.details as any)?.error);
 	});
 });

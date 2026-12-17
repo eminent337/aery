@@ -53,7 +53,7 @@ import { promisify } from "node:util";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolApprovalDecision } from "@aryee337/aery-core";
 import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
-import { executeAccessibilityBridgeAction } from "../desktop/accessibility-bridge";
+import { executeAccessibilityBridgeAction, invokeMenuPath } from "../desktop/accessibility-bridge";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
 import {
@@ -206,9 +206,11 @@ export const desktopControlSchema = z
 				"wait",
 				// Window & Workspace Lifecycle
 				"focus_window",
+				"set_window_frame",
 				"close_window",
 				"switch_workspace",
 				"launch_app",
+				"invoke_menu",
 				// System Control
 				"system_control",
 				// Headless GUI Testing (xvfb)
@@ -566,6 +568,12 @@ export const desktopControlSchema = z
 			.optional()
 			.describe("Force physical mouse pointer/focus if semantic headless execution is not available."),
 		window_id: z.string().optional().describe("Target window ID for accessibility snapshot or actions."),
+		width: z.number().int().min(1).optional().describe("For 'set_window_frame': target window width in pixels."),
+		height: z.number().int().min(1).optional().describe("For 'set_window_frame': target window height in pixels."),
+		menu_path: z
+			.union([z.array(z.string()).min(1).max(8), z.string()])
+			.optional()
+			.describe("For 'invoke_menu': menu path segments (e.g. ['File', 'Save As'] or 'File > Save As')."),
 		timeout_ms: z.number().optional().describe("Timeout in milliseconds for accessibility actions (default: 10000)."),
 		capture_id: z
 			.string()
@@ -7382,6 +7390,99 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				return {
 					content: [{ type: "text", text: `Open Applications (${apps.length}):\n\n${formatted}` }],
 					details: { windows: apps, apps },
+				};
+			}
+
+			case "invoke_menu": {
+				if (!params.menu_path) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Error: 'menu_path' is required for invoke_menu (e.g. ['File', 'Save As'] or 'File > Save As').",
+							},
+						],
+						details: { error: "invalid_menu_path" },
+					};
+				}
+				return invokeMenuPath(
+					{
+						menu_path: params.menu_path,
+						app: params.app ?? params.query,
+						window_id: params.window_id,
+						headed: params.headed,
+						timeout_ms: params.timeout_ms,
+					},
+					signal,
+				);
+			}
+
+			case "set_window_frame": {
+				const driver = detectPlatformDriver();
+				if (!isSupportedDriver() || !driver.windows.setWindowFrame) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `set_window_frame is not supported on this platform (${driver.label}).`,
+							},
+						],
+						details: { error: "unsupported_platform", driver: driver.id },
+					};
+				}
+				if (
+					(params.x === undefined || params.y === undefined) &&
+					(params.width === undefined || params.height === undefined)
+				) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Error: set_window_frame requires (x, y) and/or (width, height).",
+							},
+						],
+						details: { error: "invalid_frame" },
+					};
+				}
+				const target = params.window_id ?? params.app ?? params.query;
+				const windows = await getDriverWindows();
+				const matched = target
+					? resolveTargetWindow(windows, target)
+					: windows.find(w => w.focused) ?? windows[0];
+				const targetAddress = target?.startsWith("0x") ? target : matched?.address;
+				if (!targetAddress) {
+					return {
+						content: [{ type: "text", text: `No window matching "${target ?? "active"}" found.` }],
+						details: { error: "not_found", query: target },
+					};
+				}
+				const err = await driver.windows.setWindowFrame(targetAddress, {
+					x: params.x,
+					y: params.y,
+					width: params.width,
+					height: params.height,
+				});
+				if (err) {
+					return {
+						content: [{ type: "text", text: `set_window_frame failed: ${err}` }],
+						details: { error: "set_window_frame_failed", message: err },
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Updated window frame for ${matched?.title ?? targetAddress} (${targetAddress}).`,
+						},
+					],
+					details: {
+						address: targetAddress,
+						title: matched?.title,
+						x: params.x,
+						y: params.y,
+						width: params.width,
+						height: params.height,
+					},
 				};
 			}
 

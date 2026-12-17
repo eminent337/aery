@@ -63,6 +63,10 @@ export interface WindowControl {
 	focusWindow(address: string): Promise<string | null>;
 	closeWindow(address: string): Promise<string | null>;
 	switchWorkspace(workspace: string): Promise<string | null>;
+	setWindowFrame?(
+		address: string,
+		frame: { x?: number; y?: number; width?: number; height?: number },
+	): Promise<string | null>;
 }
 /** Screen-capture + pointer-position surface. Geometry is the grim-style
  * "X,Y WxH" crop string the tool already builds (undefined = fullscreen). */
@@ -520,6 +524,25 @@ const hyprlandDriver: DesktopDriver = {
 			const res = await hyprDispatch(`hl.dsp.focus({ workspace = "${workspace}" })`, ["workspace", workspace]);
 			return res.ok ? null : `hyprctl workspace failed: ${res.error}`;
 		},
+		async setWindowFrame(address: string, frame: { x?: number; y?: number; width?: number; height?: number }) {
+			if (frame.x !== undefined && frame.y !== undefined) {
+				const moveArg = `exact ${Math.round(frame.x)} ${Math.round(frame.y)},address:${address}`;
+				const moveRes = await hyprDispatch(`hl.dsp.movewindowpixel(${JSON.stringify(moveArg)})`, [
+					"movewindowpixel",
+					moveArg,
+				]);
+				if (!moveRes.ok) return `hyprctl movewindowpixel failed: ${moveRes.error}`;
+			}
+			if (frame.width !== undefined && frame.height !== undefined) {
+				const sizeArg = `exact ${Math.max(1, Math.round(frame.width))} ${Math.max(1, Math.round(frame.height))},address:${address}`;
+				const sizeRes = await hyprDispatch(`hl.dsp.resizewindowpixel(${JSON.stringify(sizeArg)})`, [
+					"resizewindowpixel",
+					sizeArg,
+				]);
+				if (!sizeRes.ok) return `hyprctl resizewindowpixel failed: ${sizeRes.error}`;
+			}
+			return null;
+		},
 	},
 	capture: {
 		async capture(tmpPath: string, geometry?: string) {
@@ -690,6 +713,28 @@ const x11Driver: DesktopDriver = {
 		async switchWorkspace(workspace: string) {
 			const res = await runCmd("xdotool", ["set_desktop", workspace]);
 			return res.code === 0 ? null : `xdotool set_desktop failed: ${res.stderr}`;
+		},
+		async setWindowFrame(address: string, frame: { x?: number; y?: number; width?: number; height?: number }) {
+			const id = address.startsWith("x11:") ? address.slice(4) : address;
+			if (frame.x !== undefined && frame.y !== undefined) {
+				const moveRes = await runCmd("xdotool", [
+					"windowmove",
+					id,
+					String(Math.round(frame.x)),
+					String(Math.round(frame.y)),
+				]);
+				if (moveRes.code !== 0) return `xdotool windowmove failed: ${moveRes.stderr}`;
+			}
+			if (frame.width !== undefined && frame.height !== undefined) {
+				const sizeRes = await runCmd("xdotool", [
+					"windowsize",
+					id,
+					String(Math.max(1, Math.round(frame.width))),
+					String(Math.max(1, Math.round(frame.height))),
+				]);
+				if (sizeRes.code !== 0) return `xdotool windowsize failed: ${sizeRes.stderr}`;
+			}
+			return null;
 		},
 	},
 	capture: {

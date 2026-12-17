@@ -441,3 +441,148 @@ export async function executeAccessibilityBridgeAction(
 		};
 	}
 }
+
+/**
+ * Parse a menu path string (e.g. `"File > Save As"` or `"File/Save As"`) or array
+ * into trimmed, non-empty menu segment names.
+ */
+export function parseMenuPath(menuPath: string | string[] | undefined): string[] {
+	if (!menuPath) return [];
+	if (Array.isArray(menuPath)) {
+		return menuPath.map(s => String(s).trim()).filter(Boolean);
+	}
+	return menuPath
+		.split(/\s*(?:>|\/|→)\s*/)
+		.map(s => s.trim())
+		.filter(Boolean);
+}
+
+/**
+ * Cua-style `invoke_menu`: walk an application menu path one live accessibility
+ * level at a time (`find_element` -> `click`) and fail closed at the first
+ * missing segment rather than guessing pixel coordinates.
+ */
+export async function invokeMenuPath(
+	params: {
+		menu_path: string | string[];
+		app?: string;
+		window_id?: string;
+		headed?: boolean;
+		timeout_ms?: number;
+	},
+	signal?: AbortSignal,
+	executor: typeof executeAccessibilityBridgeAction = executeAccessibilityBridgeAction,
+): Promise<AgentToolResult<any>> {
+	const segments = parseMenuPath(params.menu_path);
+	if (segments.length === 0) {
+		return {
+			content: [{ type: "text", text: "Error: invoke_menu requires a non-empty 'menu_path' (e.g. ['File', 'Save As'])." }],
+			details: { error: "invalid_menu_path" },
+		};
+	}
+
+	const invokedRefs: Array<{ segment: string; ref: string }> = [];
+	for (let i = 0; i < segments.length; i++) {
+		const segment = segments[i];
+		const findRes = await executor(
+			{
+				action: "find_element",
+				app: params.app,
+				window_id: params.window_id,
+				name: segment,
+				headed: params.headed,
+				timeout_ms: params.timeout_ms,
+			},
+			signal,
+		);
+		const findDetails = (findRes.details ?? {}) as Record<string, unknown>;
+		if (findDetails.error) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `invoke_menu failed at step ${i + 1}/${segments.length} ("${segment}"): ${String(findDetails.message ?? findDetails.error)}`,
+					},
+				],
+				details: {
+					error: "menu_step_not_found",
+					failedStep: i,
+					segment,
+					invokedRefs,
+					upstreamError: findDetails.error,
+				},
+			};
+		}
+
+		const matches = Array.isArray(findDetails.matches)
+			? (findDetails.matches as Array<Record<string, unknown>>)
+			: Array.isArray(findDetails.elements)
+				? (findDetails.elements as Array<Record<string, unknown>>)
+				: [];
+		const directRef =
+			(typeof findDetails.ref_id === "string" && findDetails.ref_id) ||
+			(typeof findDetails.ref === "string" && findDetails.ref) ||
+			(typeof matches[0]?.ref_id === "string" && (matches[0].ref_id as string)) ||
+			(typeof matches[0]?.ref === "string" && (matches[0].ref as string)) ||
+			"";
+
+		if (!directRef) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `invoke_menu could not resolve an accessibility ref at step ${i + 1}/${segments.length} ("${segment}").`,
+					},
+				],
+				details: {
+					error: "menu_step_not_found",
+					failedStep: i,
+					segment,
+					invokedRefs,
+				},
+			};
+		}
+
+		const clickRes = await executor(
+			{
+				action: "click",
+				ref: directRef,
+				headed: params.headed,
+				timeout_ms: params.timeout_ms,
+			},
+			signal,
+		);
+		const clickDetails = (clickRes.details ?? {}) as Record<string, unknown>;
+		if (clickDetails.error) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `invoke_menu failed clicking step ${i + 1}/${segments.length} ("${segment}", ${directRef}): ${String(clickDetails.message ?? clickDetails.error)}`,
+					},
+				],
+				details: {
+					error: "menu_click_failed",
+					failedStep: i,
+					segment,
+					ref: directRef,
+					invokedRefs,
+				},
+			};
+		}
+		invokedRefs.push({ segment, ref: directRef });
+	}
+
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Invoked menu path: ${segments.join(" > ")} (${invokedRefs.length} step${invokedRefs.length === 1 ? "" : "s"}).`,
+			},
+		],
+		details: {
+			menuPath: segments,
+			invokedRefs,
+		},
+	};
+}
