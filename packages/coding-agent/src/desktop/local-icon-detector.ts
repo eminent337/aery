@@ -38,6 +38,7 @@ export function decodePngRgba(png: Buffer): DecodedRgba | null {
 	let height = 0;
 	let bitDepth = 0;
 	let colorType = 0;
+	let palette: Buffer | null = null;
 	const idatChunks: Buffer[] = [];
 
 	while (offset + 8 <= png.length) {
@@ -52,6 +53,8 @@ export function decodePngRgba(png: Buffer): DecodedRgba | null {
 			height = png.readUInt32BE(dataStart + 4);
 			bitDepth = png[dataStart + 8];
 			colorType = png[dataStart + 9];
+		} else if (type === "PLTE") {
+			palette = png.subarray(dataStart, dataEnd);
 		} else if (type === "IDAT") {
 			idatChunks.push(png.subarray(dataStart, dataEnd));
 		} else if (type === "IEND") {
@@ -61,8 +64,8 @@ export function decodePngRgba(png: Buffer): DecodedRgba | null {
 	}
 
 	if (width <= 0 || height <= 0 || bitDepth !== 8 || idatChunks.length === 0) return null;
-	const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 0 ? 1 : colorType === 4 ? 2 : 0;
-	if (bpp === 0) return null;
+	const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 0 || colorType === 3 ? 1 : colorType === 4 ? 2 : 0;
+	if (bpp === 0 || (colorType === 3 && !palette)) return null;
 
 	let raw: Buffer;
 	try {
@@ -111,6 +114,12 @@ export function decodePngRgba(png: Buffer): DecodedRgba | null {
 			rgba[o + 1] = recon[p];
 			rgba[o + 2] = recon[p];
 			rgba[o + 3] = recon[p + 1];
+		} else if (colorType === 3 && palette) {
+			const idx = recon[p] * 3;
+			rgba[o] = palette[idx] ?? 0;
+			rgba[o + 1] = palette[idx + 1] ?? 0;
+			rgba[o + 2] = palette[idx + 2] ?? 0;
+			rgba[o + 3] = 255;
 		} else {
 			rgba[o] = recon[p];
 			rgba[o + 1] = recon[p];
@@ -138,7 +147,7 @@ export function detectUiRegionsFromPng(
 	const gh = Math.floor(height / cell);
 	if (gw < 4 || gh < 4) return [];
 
-	const threshold = options?.contrastThreshold ?? 28;
+	const threshold = options?.contrastThreshold ?? 18;
 	const active = new Uint8Array(gw * gh);
 
 	// Mark 4x4 cells that have high internal luminance contrast (edges/icons/buttons)
