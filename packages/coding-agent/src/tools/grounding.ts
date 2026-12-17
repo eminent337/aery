@@ -26,6 +26,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { type Settings, Settings as SettingsClass } from "../config/settings";
+import { detectUiRegionsFromPng } from "../desktop/local-icon-detector";
 import { type OcrFrameResult, type OcrWordBox, ocrFrame } from "./screen-ocr";
 
 /** One element of OmniParser's `parsed_content_list`. */
@@ -76,6 +77,22 @@ export async function groundingFrame(
 	if (backend === "omniparser") {
 		const attempt = await runOmniParser(imgPath, serverUrl, timeoutMs);
 		if (attempt) return attempt;
+	}
+	if (backend === "local_ui") {
+		try {
+			const png = await readFile(imgPath);
+			const words = detectUiRegionsFromPng(png);
+			if (words.length > 0) {
+				return {
+					text: words.map(w => w.text).join(" "),
+					words,
+					mode: "native",
+					ms: 0,
+				};
+			}
+		} catch {
+			// Fall back to tesseract
+		}
 	}
 	return ocrFrame(imgPath, opts);
 }

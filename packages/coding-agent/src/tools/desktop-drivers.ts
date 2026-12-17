@@ -910,6 +910,24 @@ end tell`;
 		async switchWorkspace(_workspace: string) {
 			return null;
 		},
+		async setWindowFrame(address: string, frame: { x?: number; y?: number; width?: number; height?: number }) {
+			const target = address.startsWith("macos:") ? address.slice(6) : address;
+			const isPid = /^\d+$/.test(target);
+			const procRef = isPid
+				? `(first application process whose unix id is ${target})`
+				: `application process "${target.replace(/"/g, '\\"')}"`;
+			const stmts: string[] = [];
+			if (frame.x !== undefined && frame.y !== undefined) {
+				stmts.push(`set position of window 1 to {${Math.round(frame.x)}, ${Math.round(frame.y)}}`);
+			}
+			if (frame.width !== undefined && frame.height !== undefined) {
+				stmts.push(`set size of window 1 to {${Math.max(1, Math.round(frame.width))}, ${Math.max(1, Math.round(frame.height))}}`);
+			}
+			if (stmts.length === 0) return null;
+			const script = `tell application "System Events" to tell ${procRef}\n${stmts.join("\n")}\nend tell`;
+			const res = await runCmd("osascript", ["-e", script], { timeout: 5000 });
+			return res.code === 0 ? null : `macOS setWindowFrame failed: ${res.stderr}`;
+		},
 	},
 	capture: {
 		async capture(tmpPath: string, geometry?: string) {
@@ -1045,6 +1063,26 @@ if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
 		},
 		async switchWorkspace(_workspace: string) {
 			return null;
+		},
+		async setWindowFrame(address: string, frame: { x?: number; y?: number; width?: number; height?: number }) {
+			const target = address.startsWith("win32:") ? address.slice(6) : address;
+			const pid = Number.parseInt(target, 10);
+			if (!Number.isFinite(pid)) return `Invalid Windows PID target: ${address}`;
+			const flags =
+				(frame.x === undefined || frame.y === undefined ? 0x0002 : 0) | // SWP_NOMOVE
+				(frame.width === undefined || frame.height === undefined ? 0x0001 : 0) | // SWP_NOSIZE
+				0x0004; // SWP_NOZORDER
+			const cmd = `
+$sig = @'
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+'@
+Add-Type -MemberDefinition $sig -Name Win32Frame -Namespace Win32API
+$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+	[void][Win32API.Win32Frame]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, ${Math.round(frame.x ?? 0)}, ${Math.round(frame.y ?? 0)}, ${Math.max(1, Math.round(frame.width ?? 0))}, ${Math.max(1, Math.round(frame.height ?? 0))}, ${flags})
+}`;
+			const res = await runCmd("powershell", ["-NoProfile", "-NonInteractive", "-Command", cmd], { timeout: 5000 });
+			return res.code === 0 ? null : `Windows setWindowFrame failed: ${res.stderr}`;
 		},
 	},
 	capture: {

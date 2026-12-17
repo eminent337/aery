@@ -56,6 +56,8 @@ import desktopControlDescription from "../prompts/tools/desktop-control.md" with
 import { executeAccessibilityBridgeAction, invokeMenuPath } from "../desktop/accessibility-bridge";
 import { MpxCursorManager } from "../desktop/mpx-cursor";
 import { tryClipboardFastType } from "../desktop/fast-type";
+import { probeWaylandLibei } from "../desktop/libei-cursor";
+import { DesktopMacroRecorder } from "../desktop/macro-recorder";
 import { probeXdgDesktopPortal } from "../desktop/xdg-portal";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
@@ -146,6 +148,7 @@ import {
 const execFileAsync = promisify(execFile);
 const captureTargetRegistry = new CaptureTargetRegistry();
 const mpxCursorManager = new MpxCursorManager();
+const macroRecorder = new DesktopMacroRecorder();
 export interface DesktopWindowInfo {
 	address: string;
 	title: string;
@@ -216,6 +219,9 @@ export const desktopControlSchema = z
 				"launch_app",
 				"invoke_menu",
 				"mpx_cursor",
+				"record_macro",
+				"replay_macro",
+				"list_macros",
 				// System Control
 				"system_control",
 				// Headless GUI Testing (xvfb)
@@ -5146,6 +5152,7 @@ async function executeLiveAction(
 		const driver = detectPlatformDriver();
 		const win = await getDriverActiveWindow().catch(() => undefined);
 		const xdgPortal = await probeXdgDesktopPortal().catch(() => null);
+		const libei = await probeWaylandLibei().catch(() => null);
 		const pointer = resolveBackend(probe, win?.xwayland, "pointer");
 		const keyboard = resolveBackend(probe, win?.xwayland, "keyboard");
 		const frame = lastInputFrame;
@@ -5154,6 +5161,7 @@ async function executeLiveAction(
 			`Platform: ${driver.label} (driver: ${driver.id})`,
 			`Backends: ydotool=${probe.ydotool} (daemon: ${probe.ydotoold ? "up" : "DOWN"}) | xdotool=${probe.xdotool} | wtype=${probe.wtype} | cliclick=${!!probe.cliclick} | osascript=${!!probe.osascript} | powershell=${!!probe.powershell}`,
 			...(xdgPortal ? [`XDG Portal (${xdgPortal.desktopSession}): ${xdgPortal.note}`] : []),
+			...(libei ? [`Wayland libei: ${libei.note}`] : []),
 			`Focused window: ${win ? `"${win.title}" (${win.class}) — ${win.xwayland ? "XWayland" : "native Wayland"}` : "none (focus one first)"}`,
 			`Resolved backend → pointer: ${pointer}${pointer === "no-daemon" ? " — start ydotoold / add the uinput udev rule" : ""}; keyboard/type: ${keyboard}`,
 			`Authorized kinds: ${liveAuthorizedKinds.size ? [...liveAuthorizedKinds].join(", ") : "(none — first use of each kind prompts Peter)"}`,
@@ -5164,6 +5172,7 @@ async function executeLiveAction(
 			platform: driver.id,
 			probe,
 			xdgPortal,
+			libei,
 			focused: win,
 			resolvedPointer: pointer,
 			resolvedKeyboard: keyboard,
@@ -6981,6 +6990,9 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 		onUpdate?: AgentToolUpdateCallback,
 	): Promise<AgentToolResult> {
 		const result = await this.#executeInternal(_id, params, signal, onUpdate);
+		if (!result.details?.error) {
+			macroRecorder.recordIfActive(params.action, params as unknown as Record<string, unknown>);
+		}
 		if (shouldAttachContinuousEyeForDesktop(params.action)) {
 			const eye = getContinuousEyeSession(this.session);
 			if (eye?.isActive) {
@@ -7410,6 +7422,128 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				return {
 					content: [{ type: "text", text: `Open Applications (${apps.length}):\n\n${formatted}` }],
 					details: { windows: apps, apps },
+				};
+			}
+
+			case "record_macro": {
+				const mode = params.mode ?? "status";
+				if (mode === "start") {
+					const macroName = params.name ?? params.query;
+					if (!macroName) {
+						return {
+							content: [{ type: "text", text: "Error: 'name' is required for record_macro mode='start'." }],
+							details: { error: "missing_name" },
+						};
+					}
+					const started = macroRecorder.start(macroName);
+					if (!started.ok) {
+						return {
+							content: [{ type: "text", text: `Error: ${started.error}` }],
+							details: { error: "invalid_name" },
+						};
+					}
+					return {
+						content: [{ type: "text", text: `Macro recording started: "${started.name}".` }],
+						details: { recording: true, name: started.name },
+					};
+				}
+				if (mode === "stop") {
+					const saved = await macroRecorder.stopAndSave();
+					if (!saved.ok) {
+						return {
+							content: [{ type: "text", text: `Error: ${saved.error}` }],
+							details: { error: "not_recording" },
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Saved macro "${saved.macro.name}" (${saved.macro.steps.length} step(s)) → ${saved.filePath}`,
+							},
+						],
+						details: { recording: false, macro: saved.macro, filePath: saved.filePath },
+					};
+				}
+				const st = macroRecorder.status;
+				return {
+					content: [
+						{
+							type: "text",
+							text: st.recording
+								? `Recording macro "${st.name}" (${st.stepCount} step(s) captured).`
+								: "Macro recorder is idle.",
+						},
+					],
+					details: st,
+				};
+			}
+
+			case "list_macros": {
+				const macros = await macroRecorder.listMacros();
+				return {
+					content: [
+						{
+							type: "text",
+							text: macros.length > 0
+								? `Saved desktop macros (${macros.length}):\n${macros.map(m => `- ${m.name} (${m.stepCount} steps)`).join("\n")}`
+								: "No saved desktop macros found.",
+						},
+					],
+					details: { macros },
+				};
+			}
+
+			case "replay_macro": {
+				const macroName = params.name ?? params.query;
+				if (!macroName) {
+					return {
+						content: [{ type: "text", text: "Error: 'name' is required for replay_macro." }],
+						details: { error: "missing_name" },
+					};
+				}
+				const macro = await macroRecorder.loadMacro(macroName);
+				if (!macro) {
+					return {
+						content: [{ type: "text", text: `Macro "${macroName}" not found.` }],
+						details: { error: "macro_not_found", name: macroName },
+					};
+				}
+				const stepSummaries: string[] = [];
+				for (let i = 0; i < macro.steps.length; i++) {
+					const step = macro.steps[i];
+					const res = await this.execute(
+						`${_id}-macro-${i}`,
+						step.params as unknown as DesktopControlParams,
+						signal,
+						onUpdate,
+					);
+					if (!res || (res.details?.error && res.details.error !== "none")) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Macro "${macro.name}" stopped at step ${i + 1}/${macro.steps.length} (${step.action}): ${String(res?.details?.error ?? "failed")}`,
+								},
+							],
+							details: {
+								error: "macro_step_failed",
+								failedStep: i,
+								action: step.action,
+								completedSteps: stepSummaries,
+							},
+						};
+					}
+					stepSummaries.push(step.action);
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Replayed macro "${macro.name}" (${macro.steps.length} step(s)): ${stepSummaries.join(" -> ")}`,
+						},
+					],
+					details: { macro: macro.name, stepsExecuted: stepSummaries.length, steps: stepSummaries },
 				};
 			}
 

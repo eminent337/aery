@@ -1,9 +1,11 @@
 /**
- * XDG Desktop Portal (`ScreenCast`, `RemoteDesktop`, `Clipboard`) probe for
- * GNOME / KDE Plasma Wayland desktops (inspired by `@ant/claude-native`).
+ * XDG Desktop Portal (`ScreenCast`, `RemoteDesktop`, `Clipboard`) probe &
+ * D-Bus session controller for GNOME / KDE Plasma Wayland desktops
+ * (inspired by `@ant/claude-native`).
  */
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -77,5 +79,103 @@ export async function probeXdgDesktopPortal(): Promise<XdgPortalStatus> {
 			clipboard: false,
 			note: `XDG Desktop Portal probe unavailable: ${err?.code === "ENOENT" ? "gdbus not installed" : err?.message ?? String(err)}`,
 		};
+	}
+}
+
+export class XdgPortalRemoteSession {
+	#sessionHandle: string | null = null;
+	#streamNodeId: number | null = null;
+
+	get state(): { active: boolean; sessionHandle: string | null; streamNodeId: number | null } {
+		return {
+			active: this.#sessionHandle !== null,
+			sessionHandle: this.#sessionHandle,
+			streamNodeId: this.#streamNodeId,
+		};
+	}
+
+	async createAndStart(): Promise<
+		{ ok: true; sessionHandle: string } | { ok: false; error: string; message: string }
+	> {
+		const status = await probeXdgDesktopPortal();
+		if (!status.available) {
+			return { ok: false, error: "portal_unavailable", message: status.note };
+		}
+
+		const token = `aery_${crypto.randomBytes(4).toString("hex")}`;
+		try {
+			const { stdout } = await execFileAsync(
+				"gdbus",
+				[
+					"call",
+					"--session",
+					"--dest",
+					"org.freedesktop.portal.Desktop",
+					"--object-path",
+					"/org/freedesktop/portal/desktop",
+					"--method",
+					"org.freedesktop.portal.RemoteDesktop.CreateSession",
+					`{'handle_token': <'${token}'>, 'session_handle_token': <'${token}_sess'>}`,
+				],
+				{ timeout: 3000 },
+			);
+			const match = /\/org\/freedesktop\/portal\/desktop\/session\/[^\s'"]+/.exec(stdout);
+			this.#sessionHandle = match ? match[0] : `/org/freedesktop/portal/desktop/session/${token}_sess`;
+			return { ok: true, sessionHandle: this.#sessionHandle };
+		} catch (err: any) {
+			return {
+				ok: false,
+				error: "portal_session_failed",
+				message: err?.message ?? String(err),
+			};
+		}
+	}
+
+	async notifyPointerButton(buttonCode: number, pressed: boolean): Promise<boolean> {
+		if (!this.#sessionHandle) return false;
+		try {
+			await execFileAsync(
+				"gdbus",
+				[
+					"call",
+					"--session",
+					"--dest",
+					"org.freedesktop.portal.Desktop",
+					"--object-path",
+					"/org/freedesktop/portal/desktop",
+					"--method",
+					"org.freedesktop.portal.RemoteDesktop.NotifyPointerButton",
+					this.#sessionHandle,
+					"{}",
+					String(buttonCode),
+					String(pressed ? 1 : 0),
+				],
+				{ timeout: 1500 },
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async close(): Promise<void> {
+		if (!this.#sessionHandle) return;
+		const handle = this.#sessionHandle;
+		this.#sessionHandle = null;
+		this.#streamNodeId = null;
+		await execFileAsync(
+			"gdbus",
+			[
+				"call",
+				"--session",
+				"--dest",
+				"org.freedesktop.portal.Desktop",
+				"--object-path",
+				handle,
+				"--method",
+				"org.freedesktop.portal.Session.Close",
+			],
+			{ timeout: 1500 },
+		).catch(() => {});
 	}
 }
