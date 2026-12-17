@@ -10,6 +10,7 @@ export * from "./countdown-timer";
 export * from "./custom-editor";
 export * from "./custom-message";
 export * from "./diff";
+export * from "./diff-overlay";
 export * from "./dynamic-border";
 export * from "./footer";
 export * from "./header-bar";

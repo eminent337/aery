@@ -3197,6 +3197,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showMediaStudio();
 	}
 
+	showDiffOverlay(args?: string): void {
+		this.#selectorController.showDiffOverlay(args);
+	}
+
 	resetObserverRegistry(): void {
 		this.#observerRegistry.resetSessions();
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);

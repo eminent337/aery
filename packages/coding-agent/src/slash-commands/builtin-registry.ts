@@ -1825,6 +1825,15 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "diff",
+		description: "Inspect git diff interactively with f: / -f: glob path filters",
+		inlineHint: "[--staged | ref] [f:glob] [-f:glob]",
+		handleTui: (command, runtime) => {
+			runtime.ctx.editor.setText("");
+			runtime.ctx.showDiffOverlay(command.args);
+		},
+	},
+	{
 		name: "exit",
 		description: "Exit the application",
 		handleTui: shutdownHandlerTui,
@@ -2504,6 +2513,7 @@ export const DEFAULT_VISIBLE_USER_SLASH_COMMANDS: ReadonlySet<string> = new Set(
 	"resume",
 	"drop",
 	"compact",
+	"diff",
 	"btw",
 	"exit",
 	"quit",

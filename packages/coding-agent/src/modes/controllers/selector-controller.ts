@@ -61,6 +61,7 @@ import { SessionSelectorComponent } from "../components/session-selector";
 import { SettingsSelectorComponent } from "../components/settings-selector";
 import { SkillsHub } from "../components/skills/skills-hub";
 import { MediaStateManager } from "../components/studio/media-state";
+import { DiffOverlayComponent } from "../components/diff-overlay";
 import { AeryMediaStudioOverlay } from "../components/studio/media-studio-overlay";
 import { AeryStudioOverlay } from "../components/studio/studio-overlay";
 import { ToolExecutionComponent } from "../components/tool-execution";
@@ -1572,6 +1573,31 @@ export class SelectorController {
 			margin: 0,
 		});
 		this.ctx.ui.setFocus(studio);
+		this.ctx.ui.requestRender();
+	}
+
+	showDiffOverlay(args?: string): void {
+		let overlayHandle: OverlayHandle | undefined;
+
+		const done = () => {
+			overlayHandle?.hide();
+			this.ctx.ui.requestRender();
+		};
+
+		const overlay = new DiffOverlayComponent(
+			this.ctx.sessionManager.getCwd(),
+			args,
+			done,
+			() => this.ctx.ui.requestRender(),
+		);
+
+		overlayHandle = this.ctx.ui.showOverlay(overlay, {
+			anchor: "bottom-center",
+			width: "100%",
+			maxHeight: "100%",
+			margin: 0,
+		});
+		this.ctx.ui.setFocus(overlay);
 		this.ctx.ui.requestRender();
 	}
 }

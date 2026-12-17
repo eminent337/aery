@@ -4,6 +4,7 @@ import type { SymbolTheme } from "../symbols";
 import { TERMINAL } from "../terminal-capabilities";
 import type { Component } from "../tui";
 import { applyStrokeToLine, padding, replaceTabs, STROKE_WIDTH, visibleWidth, wrapTextWithAnsi } from "../utils";
+import { isLikelyInlineLatex, renderLatexUnicode } from "../utils/latex-unicode";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -27,6 +28,81 @@ class StrictStrikethroughTokenizer extends Tokenizer {
 const markdownParser = new Marked();
 markdownParser.setOptions({
 	tokenizer: new StrictStrikethroughTokenizer(),
+});
+markdownParser.use({
+	extensions: [
+		{
+			name: "blockMath",
+			level: "block",
+			start(src: string) {
+				const idxDollar = src.indexOf("$$");
+				const idxBracket = src.indexOf("\\[");
+				if (idxDollar === -1) return idxBracket;
+				if (idxBracket === -1) return idxDollar;
+				return Math.min(idxDollar, idxBracket);
+			},
+			tokenizer(src: string) {
+				const dollarMatch = /^\$\$([\s\S]+?)\$\$(?:\n+|$)/.exec(src);
+				if (dollarMatch) {
+					return {
+						type: "blockMath",
+						raw: dollarMatch[0],
+						text: dollarMatch[1].trim(),
+					};
+				}
+				const bracketMatch = /^\\\[([\s\S]+?)\\\](?:\n+|$)/.exec(src);
+				if (bracketMatch) {
+					return {
+						type: "blockMath",
+						raw: bracketMatch[0],
+						text: bracketMatch[1].trim(),
+					};
+				}
+				return undefined;
+			},
+		},
+		{
+			name: "inlineMath",
+			level: "inline",
+			start(src: string) {
+				const idxDollar = src.indexOf("$");
+				const idxParen = src.indexOf("\\(");
+				if (idxDollar === -1) return idxParen;
+				if (idxParen === -1) return idxDollar;
+				return Math.min(idxDollar, idxParen);
+			},
+			tokenizer(src: string) {
+				// Inline display math $$...$$
+				const doubleDollar = /^\$\$([^\n$]+?)\$\$/.exec(src);
+				if (doubleDollar && doubleDollar[1].trim().length > 0) {
+					return {
+						type: "inlineMath",
+						raw: doubleDollar[0],
+						text: doubleDollar[1].trim(),
+					};
+				}
+				// Inline \(...\)
+				const parenMatch = /^\\\(([^\n]+?)\\\)/.exec(src);
+				if (parenMatch && parenMatch[1].trim().length > 0) {
+					return {
+						type: "inlineMath",
+						raw: parenMatch[0],
+						text: parenMatch[1].trim(),
+					};
+				}
+				// Inline $...$ (guarded against currency like "$10 to $20")
+				const singleDollar = /^\$([^\n$]+?)\$(?!\d)/.exec(src);
+				if (singleDollar && isLikelyInlineLatex(singleDollar[1])) {
+					return {
+						type: "inlineMath",
+						raw: singleDollar[0],
+						text: singleDollar[1].trim(),
+					};
+				}
+				return undefined;
+			},
+		},
+	],
 });
 
 // ---------------------------------------------------------------------------
@@ -510,6 +586,18 @@ export class Markdown implements Component {
 					}
 				}
 
+				// Handle LaTeX / math fenced blocks with Unicode math rendering
+				if (token.lang === "latex" || token.lang === "math" || token.lang === "tex") {
+					const mathLines = renderLatexUnicode(token.text).split("\n");
+					for (const mathLine of mathLines) {
+						lines.push(`  ${this.#theme.italic(this.#theme.code(mathLine))}`);
+					}
+					if (nextTokenType && nextTokenType !== "space") {
+						lines.push("");
+					}
+					break;
+				}
+
 				const codeIndent = padding(this.#codeBlockIndent);
 				lines.push(this.#theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
 				if (this.#theme.highlightCode) {
@@ -606,6 +694,18 @@ export class Markdown implements Component {
 				}
 				break;
 
+			case "blockMath": {
+				const rawText = "text" in token && typeof token.text === "string" ? token.text : "";
+				const mathLines = renderLatexUnicode(rawText).split("\n");
+				for (const mathLine of mathLines) {
+					lines.push(`  ${this.#theme.italic(this.#theme.code(mathLine))}`);
+				}
+				if (nextTokenType && nextTokenType !== "space") {
+					lines.push("");
+				}
+				break;
+			}
+
 			case "space":
 				// Space tokens represent blank lines in markdown
 				lines.push("");
@@ -661,6 +761,13 @@ export class Markdown implements Component {
 
 				case "codespan": {
 					result += codespanSwatch(token.text, swatchGlyph) + this.#theme.code(token.text) + stylePrefix;
+					break;
+				}
+
+				case "inlineMath": {
+					const rawMath = "text" in token && typeof token.text === "string" ? token.text : "";
+					const rendered = renderLatexUnicode(rawMath);
+					result += this.#theme.italic(this.#theme.code(rendered)) + stylePrefix;
 					break;
 				}
 

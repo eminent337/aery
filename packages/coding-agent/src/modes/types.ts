@@ -278,6 +278,7 @@ export interface InteractiveModeContext {
 	showSkillsHub(): void;
 	showStudio(): void;
 	showMediaStudio(): void;
+	showDiffOverlay(args?: string): void;
 	resetObserverRegistry(): void;
 
 	// Input handling
