@@ -336,26 +336,38 @@ function parseHyprActive(stdout: string): DesktopWindowQuery | undefined {
 	}
 }
 
-/** Window title/class listing for pure-X11 via xdotool (no geometry — XQueryTree is out of scope). */
+/** Window listing for pure-X11 via xdotool using real X11 window IDs. */
 async function xdotoolWindows(displayEnv?: NodeJS.ProcessEnv): Promise<DesktopWindowQuery[]> {
-	const res = await runCmd("xdotool", ["search", "--onlyvisible", "--name", ".", "getwindowname", "%@"], {
+	const searchRes = await runCmd("xdotool", ["search", "--onlyvisible", "--name", "."], {
 		env: displayEnv,
 	});
-	if (res.code !== 0) return [];
-	return res.stdout
+	if (searchRes.code !== 0) return [];
+	const wids = searchRes.stdout
 		.split("\n")
 		.map(s => s.trim())
-		.filter(Boolean)
-		.map((title, i) => ({
-			address: `x11:${i}`,
-			title: title || "(untitled)",
-			class: "(unknown)",
-			workspace: 1,
-			at: [0, 0] as [number, number],
-			size: [0, 0] as [number, number],
-			focused: false,
-			xwayland: true,
-		}));
+		.filter(id => /^\d+$/.test(id));
+	if (wids.length === 0) return [];
+
+	const activeRes = await runCmd("xdotool", ["getactivewindow"], { env: displayEnv });
+	const activeWid = activeRes.code === 0 ? activeRes.stdout.trim() : "";
+
+	const windows = await Promise.all(
+		wids.slice(0, 32).map(async wid => {
+			const nameRes = await runCmd("xdotool", ["getwindowname", wid], { env: displayEnv });
+			const title = nameRes.code === 0 ? nameRes.stdout.trim() : "";
+			return {
+				address: `x11:${wid}`,
+				title: title || "(untitled)",
+				class: "(unknown)",
+				workspace: 1,
+				at: [0, 0] as [number, number],
+				size: [0, 0] as [number, number],
+				focused: wid === activeWid,
+				xwayland: true,
+			};
+		}),
+	);
+	return windows;
 }
 
 /**
