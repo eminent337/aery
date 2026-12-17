@@ -1834,6 +1834,14 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "transcript",
+		description: "Open scrollable, searchable transcript copy mode",
+		handleTui: (_command, runtime) => {
+			runtime.ctx.editor.setText("");
+			runtime.ctx.showTranscriptOverlay();
+		},
+	},
+	{
 		name: "exit",
 		description: "Exit the application",
 		handleTui: shutdownHandlerTui,
@@ -2514,6 +2522,7 @@ export const DEFAULT_VISIBLE_USER_SLASH_COMMANDS: ReadonlySet<string> = new Set(
 	"drop",
 	"compact",
 	"diff",
+	"transcript",
 	"btw",
 	"exit",
 	"quit",
