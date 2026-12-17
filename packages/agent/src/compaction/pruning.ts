@@ -30,6 +30,68 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	protectedTools: ["skill", isSkillReadToolResult],
 };
 
+/**
+ * Lighter pruning budget for proactive pre-compaction microCompact (inspired by
+ * Claude Code's microcompact and AGY's StepCompactionConfig). Reclaims stale
+ * large tool outputs before full compaction is ever needed while keeping the
+ * latest ~12K tokens of tool results intact.
+ */
+export const MICROCOMPACT_PRUNE_CONFIG: PruneConfig = {
+	protectTokens: 12_000,
+	minimumSavings: 4_000,
+	protectedTools: ["skill", isSkillReadToolResult],
+};
+
+const ESTIMATED_TOKENS_PER_INLINE_IMAGE = 1_600;
+
+/**
+ * Prune older inline `{ type: "image" }` blocks from tool results while keeping
+ * the most recent `keepRecentImages` images intact (mirroring AGY's
+ * `StepCompactionConfig.maxInlineFrames`). Preserves any text/OCR blocks in the
+ * same tool result so context is never lost.
+ */
+export function pruneOldInlineImages(entries: SessionEntry[], keepRecentImages = 2): PruneResult {
+	let imagesKept = 0;
+	let prunedCount = 0;
+	let tokensSaved = 0;
+	const keepLimit = Math.max(0, keepRecentImages);
+
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const message = getToolResultMessage(entries[i]);
+		if (!message || !Array.isArray(message.content)) continue;
+
+		let modified = false;
+		const nextContent: typeof message.content = [];
+		// Walk blocks in reverse order inside the message to keep newest first
+		const keptFlags = new Array<boolean>(message.content.length).fill(true);
+		for (let b = message.content.length - 1; b >= 0; b--) {
+			const block = message.content[b];
+			if (block && typeof block === "object" && block.type === "image") {
+				if (imagesKept < keepLimit) {
+					imagesKept++;
+				} else {
+					keptFlags[b] = false;
+					modified = true;
+					prunedCount++;
+					tokensSaved += ESTIMATED_TOKENS_PER_INLINE_IMAGE;
+				}
+			}
+		}
+
+		if (!modified) continue;
+		for (let b = 0; b < message.content.length; b++) {
+			if (keptFlags[b]) {
+				nextContent.push(message.content[b]);
+			} else {
+				nextContent.push({ type: "text", text: "[Earlier image pruned to save context]" });
+			}
+		}
+		message.content = nextContent;
+	}
+
+	return { prunedCount, tokensSaved };
+}
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;

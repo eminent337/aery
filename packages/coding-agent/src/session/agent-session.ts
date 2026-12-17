@@ -93,7 +93,13 @@ import {
 	shouldCompact,
 } from "@aryee337/aery-core/compaction";
 import { type ProactivePruneConfig, shouldProactivePrune } from "@aryee337/aery-core/compaction/proactive-prune";
-import { DEFAULT_PRUNE_CONFIG, pruneToolOutputs } from "@aryee337/aery-core/compaction/pruning";
+import {
+	DEFAULT_PRUNE_CONFIG,
+	MICROCOMPACT_PRUNE_CONFIG,
+	type PruneConfig,
+	pruneOldInlineImages,
+	pruneToolOutputs,
+} from "@aryee337/aery-core/compaction/pruning";
 import { pruneSupersededReads } from "@aryee337/aery-core/compaction/superseded-reads";
 import { collectToolCallsById, type ProtectedToolMatcher } from "@aryee337/aery-core/compaction/tool-protection";
 import { countTokens, MacOSPowerAssertion } from "@aryee337/aery-engine";
@@ -6720,10 +6726,19 @@ export class AgentSession {
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
 
-	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
+	async #pruneToolOutputs(
+		config: PruneConfig = DEFAULT_PRUNE_CONFIG,
+		options?: { keepRecentImages?: number },
+	): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.sessionManager.getBranch();
-		const result = pruneToolOutputs(branchEntries, this.#withPlanProtection(DEFAULT_PRUNE_CONFIG));
-		if (result.prunedCount === 0) {
+		const imageResult =
+			options?.keepRecentImages !== undefined
+				? pruneOldInlineImages(branchEntries, options.keepRecentImages)
+				: { prunedCount: 0, tokensSaved: 0 };
+		const textResult = pruneToolOutputs(branchEntries, this.#withPlanProtection(config));
+		const prunedCount = imageResult.prunedCount + textResult.prunedCount;
+		const tokensSaved = imageResult.tokensSaved + textResult.tokensSaved;
+		if (prunedCount === 0) {
 			return undefined;
 		}
 
@@ -6733,7 +6748,7 @@ export class AgentSession {
 		this.#advisorRuntime?.reset();
 		this.#syncTodoPhasesFromBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
-		return result;
+		return { prunedCount, tokensSaved };
 	}
 
 	/**
@@ -7744,9 +7759,12 @@ export class AgentSession {
 		const model = this.model;
 		const contextWindow = model?.contextWindow ?? 0;
 		const configuredThreshold = this.settings.get("compaction.thresholdPercent");
+		const baseThreshold = typeof configuredThreshold === "number" && configuredThreshold > 0 ? configuredThreshold : 55;
+		// Run microCompact proactively at ~75% of the full compaction threshold (e.g. ~41%
+		// when compaction is 55%) so stale screenshots & old tool outputs are pruned before
+		// full compaction needs to trigger. Explicit caller overrides are honored verbatim.
 		const thresholdPercent =
-			options?.thresholdPercent ??
-			(typeof configuredThreshold === "number" && configuredThreshold > 0 ? configuredThreshold : 45);
+			options?.thresholdPercent ?? Math.max(25, Math.round(baseThreshold * 0.75));
 		const cacheExpiryMs = options?.cacheExpiryMs ?? 5 * 60 * 1000;
 		const nowMs = options?.nowMs ?? Date.now();
 
@@ -7790,7 +7808,7 @@ export class AgentSession {
 
 		logger.debug("microCompact triggered", { reason, contextTokens, contextWindow });
 		const shakeResult = await this.shake("elide", { config: DEFAULT_SHAKE_CONFIG });
-		const pruneResult = await this.#pruneToolOutputs();
+		const pruneResult = await this.#pruneToolOutputs(MICROCOMPACT_PRUNE_CONFIG, { keepRecentImages: 2 });
 		return {
 			ran: true,
 			reason,
@@ -7806,9 +7824,12 @@ export class AgentSession {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.settings.getGroup("compaction");
-		const contextTokens = this.#estimatePendingPromptTokens(messages);
 
-		await this.runMicroCompact({ messages });
+		const microResult = await this.runMicroCompact({ messages });
+		// Re-estimate tokens after microCompact so freed tool outputs & images can
+		// actually prevent unnecessary full compaction.
+		const effectiveMessages = microResult.ran ? this.agent.state.messages : messages;
+		const contextTokens = this.#estimatePendingPromptTokens(effectiveMessages);
 
 		const envCompactOverride = process.env.AERY_AUTO_COMPACT_OVERRIDE ?? process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
 		if (
