@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { AgentToolResult } from "@aryee337/aery-core";
+import { runLinuxAtspiFallback } from "./linux-atspi-fallback";
 
 const execFileAsync = promisify(execFile);
 
@@ -435,6 +436,9 @@ export async function executeAccessibilityBridgeAction(
 			details: envelope.data,
 		};
 	} catch (err: any) {
+		if (err?.code === "ENOENT" || String(err?.message ?? "").includes("ENOENT")) {
+			return runLinuxAtspiFallback(params, signal);
+		}
 		return {
 			content: [{ type: "text", text: `Failed to execute agent-desktop: ${err.message}` }],
 			details: { error: "execution_error", message: err.message },

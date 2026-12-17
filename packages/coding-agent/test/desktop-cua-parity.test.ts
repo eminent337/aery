@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { invokeMenuPath, parseMenuPath } from "../src/desktop/accessibility-bridge";
+import { parseXinputMasterIds } from "../src/desktop/mpx-cursor";
 import {
 	CaptureTargetRegistry,
 	evaluateVerifyPredicates,
@@ -167,5 +168,30 @@ describe("Cua-inspired Desktop Control upgrades", () => {
 
 		const badFrame = await tool.execute("f1", { action: "set_window_frame", query: "Brave" });
 		expect(["invalid_frame", "unsupported_platform"]).toContain((badFrame.details as any)?.error);
+	});
+
+	it("parses xinput MPX master IDs and handles mpx_cursor status/start cleanly", async () => {
+		const sampleXinput = [
+			"⎡ Virtual core pointer                    \tid=2\t[master pointer  (3)]",
+			"⎣ Virtual core keyboard                   \tid=3\t[master keyboard (2)]",
+			"⎡ AeryAgent pointer                       \tid=14\t[master pointer  (15)]",
+			"⎣ AeryAgent keyboard                      \tid=15\t[master keyboard (14)]",
+		].join("\n");
+
+		expect(parseXinputMasterIds(sampleXinput, "AeryAgent")).toEqual({
+			name: "AeryAgent",
+			pointerId: 14,
+			keyboardId: 15,
+		});
+
+		const tool = new DesktopControlTool({
+			cwd: process.cwd(),
+			hasUI: false,
+		} as any);
+		const statusRes = await tool.execute("mpx1", { action: "mpx_cursor", mode: "status" });
+		expect((statusRes.details as any)?.active).toBe(false);
+
+		const startRes = await tool.execute("mpx2", { action: "mpx_cursor", mode: "start" });
+		expect(["no_x11_display", "xinput_missing", "unsupported_platform"]).toContain((startRes.details as any)?.error);
 	});
 });

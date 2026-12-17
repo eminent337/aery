@@ -54,6 +54,7 @@ import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolApprovalD
 import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
 import { executeAccessibilityBridgeAction, invokeMenuPath } from "../desktop/accessibility-bridge";
+import { MpxCursorManager } from "../desktop/mpx-cursor";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
 import {
@@ -142,6 +143,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const captureTargetRegistry = new CaptureTargetRegistry();
+const mpxCursorManager = new MpxCursorManager();
 export interface DesktopWindowInfo {
 	address: string;
 	title: string;
@@ -211,6 +213,7 @@ export const desktopControlSchema = z
 				"switch_workspace",
 				"launch_app",
 				"invoke_menu",
+				"mpx_cursor",
 				// System Control
 				"system_control",
 				// Headless GUI Testing (xvfb)
@@ -7390,6 +7393,47 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				return {
 					content: [{ type: "text", text: `Open Applications (${apps.length}):\n\n${formatted}` }],
 					details: { windows: apps, apps },
+				};
+			}
+
+			case "mpx_cursor": {
+				const mode = params.mode ?? "status";
+				if (mode === "start") {
+					const started = await mpxCursorManager.start();
+					if (!started.ok) {
+						return {
+							content: [{ type: "text", text: `MPX dual-cursor unavailable (${started.error}): ${started.message}` }],
+							details: { error: started.error, message: started.message },
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: `MPX agent cursor active: "${started.master.name}" (pointer id=${started.master.pointerId}${started.master.keyboardId ? `, keyboard id=${started.master.keyboardId}` : ""}).`,
+							},
+						],
+						details: { active: true, master: started.master },
+					};
+				}
+				if (mode === "stop") {
+					const stopped = await mpxCursorManager.stop();
+					return {
+						content: [{ type: "text", text: stopped.message }],
+						details: { active: false, ok: stopped.ok, removed: stopped.removed },
+					};
+				}
+				const st = mpxCursorManager.status;
+				return {
+					content: [
+						{
+							type: "text",
+							text: st.active && st.master
+								? `MPX agent cursor active: "${st.master.name}" (pointer id=${st.master.pointerId}).`
+								: "MPX agent cursor is inactive.",
+						},
+					],
+					details: st,
 				};
 			}
 
