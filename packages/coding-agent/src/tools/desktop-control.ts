@@ -56,6 +56,11 @@ import desktopControlDescription from "../prompts/tools/desktop-control.md" with
 import { executeAccessibilityBridgeAction } from "../desktop/accessibility-bridge";
 import { executeBatch, type BatchStep } from "../desktop/batch-runner";
 import { resolveDriverChain } from "../desktop/drivers/detector";
+import {
+	CaptureTargetRegistry,
+	runVerifyStateLoop,
+	type VerifyStatePredicate,
+} from "../desktop/exact-target";
 import { assertDesktopActionSafe } from "../desktop/safety-guards";
 import { execFileNiced, setGlideCaptureNice } from "./capture-priority";
 import type { ToolSession } from "./index";
@@ -136,6 +141,7 @@ import {
 } from "./mouse-motion";
 
 const execFileAsync = promisify(execFile);
+const captureTargetRegistry = new CaptureTargetRegistry();
 export interface DesktopWindowInfo {
 	address: string;
 	title: string;
@@ -177,6 +183,7 @@ export const desktopControlSchema = z
 				"live_eye",
 				"snapshot",
 				"find_element",
+				"verify_state",
 				"click_mark",
 				"type_mark",
 				"screenshot",
@@ -560,6 +567,59 @@ export const desktopControlSchema = z
 			.describe("Force physical mouse pointer/focus if semantic headless execution is not available."),
 		window_id: z.string().optional().describe("Target window ID for accessibility snapshot or actions."),
 		timeout_ms: z.number().optional().describe("Timeout in milliseconds for accessibility actions (default: 10000)."),
+		capture_id: z
+			.string()
+			.optional()
+			.describe("One-use capture_id from live_eye/screenshot to enforce exact-window target safety before acting."),
+		delivery: z
+			.enum(["auto", "background", "foreground"])
+			.optional()
+			.describe("Input delivery mode: 'auto' (default), 'background' (semantic accessibility only, fail-closed without stealing focus), or 'foreground'."),
+		stable_samples: z
+			.number()
+			.int()
+			.min(1)
+			.max(5)
+			.optional()
+			.describe("For 'verify_state': consecutive matching samples required (1-5, default: 1)."),
+		expect: z
+			.array(
+				z.object({
+					window: z
+						.object({
+							title_contains: z.string().optional(),
+							title_equals: z.string().optional(),
+							app_contains: z.string().optional(),
+							focused: z.boolean().optional(),
+							visible: z.boolean().optional(),
+							pid: z.number().int().optional(),
+						})
+						.optional(),
+					element: z
+						.object({
+							role: z.string().optional(),
+							name: z.string().optional(),
+							name_contains: z.string().optional(),
+							exists: z.boolean().optional(),
+							enabled: z.boolean().optional(),
+							focused: z.boolean().optional(),
+							checked: z.boolean().optional(),
+							value_contains: z.string().optional(),
+						})
+						.optional(),
+					text: z
+						.object({
+							contains: z.string().optional(),
+							not_contains: z.string().optional(),
+							case_sensitive: z.boolean().optional(),
+						})
+						.optional(),
+				}),
+			)
+			.min(1)
+			.max(8)
+			.optional()
+			.describe("For 'verify_state': 1-8 deterministic predicates (window, element, text) combined with logical AND."),
 	})
 	.superRefine((params, ctx) => {
 		if (params.action !== "live_drag" && params.modifiers !== undefined) {
@@ -7043,8 +7103,42 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			case "triple_click":
 			case "middle_click_at":
 			case "right_click_at":
-			case "left_click_drag":
+			case "left_click_drag": {
+				if (params.delivery === "background" && !params.ref) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Refused: delivery='background' requires a semantic accessibility 'ref' (from snapshot/find_element) so the physical cursor and focus are not stolen.",
+							},
+						],
+						details: { error: "background_route_unavailable" },
+					};
+				}
+				if (params.capture_id) {
+					const activeWin = await detectPlatformDriver()
+						.windows.activeWindow()
+						.catch(() => null);
+					const consumed = captureTargetRegistry.consumeCapture(
+						params.capture_id,
+						activeWin
+							? {
+									windowAddress: activeWin.address,
+									windowTitle: activeWin.title,
+									appName: activeWin.class,
+									pid: activeWin.pid,
+								}
+							: undefined,
+					);
+					if (!consumed.ok) {
+						return {
+							content: [{ type: "text", text: `Refused (${consumed.reason}): ${consumed.message}` }],
+							details: { error: consumed.reason, captureId: params.capture_id },
+						};
+					}
+				}
 				return executeLiveAction(params.action, params, this.session, signal, onUpdate);
+			}
 			case "run":
 			case "batch": {
 				const paramsRecord = params as unknown as Record<string, unknown>;
@@ -7161,6 +7255,103 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					details: resultDetails,
 				};
 			}
+			case "verify_state": {
+				const predicates = (params.expect ?? []) as VerifyStatePredicate[];
+				if (predicates.length === 0) {
+					return {
+						content: [{ type: "text", text: "Error: verify_state requires 1-8 predicates in 'expect'." }],
+						details: { error: "invalid_predicates" },
+					};
+				}
+				const needsElement = predicates.some(p => p.element !== undefined);
+				const needsText = predicates.some(p => p.text !== undefined);
+				const result = await runVerifyStateLoop({
+					expect: predicates,
+					timeoutMs: params.timeout_ms ?? 2500,
+					stableSamples: params.stable_samples ?? 1,
+					sampleFn: async () => {
+						const driver = detectPlatformDriver();
+						const windows = await driver.windows.listWindows().catch(() => []);
+						const targetQuery = (params.window_id ?? params.query ?? params.app ?? "").toLowerCase();
+						const matchedWin = targetQuery
+							? windows.find(
+									w =>
+										w.address.toLowerCase() === targetQuery ||
+										w.title.toLowerCase().includes(targetQuery) ||
+										w.class.toLowerCase().includes(targetQuery),
+								)
+							: windows.find(w => w.focused) ?? windows[0];
+
+						let accessibilityRoot: any = null;
+						let accessibilityAvailable = false;
+						if (needsElement) {
+							try {
+								const snap = await executeAccessibilityBridgeAction(
+									{
+										action: "snapshot",
+										window_id: params.window_id ?? matchedWin?.address,
+										app: params.app ?? matchedWin?.class,
+										interactive_only: false,
+										compact: true,
+									} as any,
+									signal,
+								);
+								const data = snap.details as Record<string, unknown> | undefined;
+								if (data && !data.error && (data.tree || data.root || data.elements)) {
+									accessibilityRoot = (data.tree ?? data.root ?? { role: "window", children: data.elements }) as any;
+									accessibilityAvailable = true;
+								}
+							} catch {
+								accessibilityAvailable = false;
+							}
+						}
+
+						let ocrText: string | null = null;
+						if (needsText) {
+							try {
+								const tmpVerify = path.join(os.tmpdir(), `aery-verify-${Date.now()}.png`);
+								const geom =
+									matchedWin && matchedWin.size[0] > 0 && matchedWin.size[1] > 0
+										? `${matchedWin.at[0]},${matchedWin.at[1]} ${matchedWin.size[0]}x${matchedWin.size[1]}`
+										: undefined;
+								await driver.capture.capture(tmpVerify, geom);
+								const ocr = await ocrFrame(tmpVerify, { lang: params.ocrLang ?? "eng" }).catch(() => null);
+								fs.promises.unlink(tmpVerify).catch(() => {});
+								if (ocr && typeof ocr.text === "string") {
+									ocrText = ocr.text;
+								}
+							} catch {
+								ocrText = null;
+							}
+						}
+
+						return {
+							window: matchedWin
+								? {
+										title: matchedWin.title,
+										app: matchedWin.class,
+										pid: matchedWin.pid,
+										focused: matchedWin.focused,
+										visible: matchedWin.size[0] > 0 && matchedWin.size[1] > 0,
+									}
+								: null,
+							accessibilityRoot,
+							accessibilityAvailable,
+							ocrText,
+						};
+					},
+				});
+
+				const summaryLines = [
+					`verify_state: ${result.status} (${result.samplesChecked} sample(s), ${result.consecutiveSatisfied} consecutive, ${result.elapsedMs}ms)`,
+					...result.predicates.map(p => `  [${p.index}] ${p.status}: ${p.detail}`),
+				];
+				return {
+					content: [{ type: "text", text: summaryLines.join("\n") }],
+					details: { ...result, error: result.satisfied ? undefined : result.status },
+				};
+			}
+
 			case "list_windows":
 			case "list_apps": {
 				const listDriver = detectPlatformDriver();
@@ -8824,6 +9015,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						): Promise<{
 							label: string;
 							desc: string;
+							window?: { address: string; title: string; class: string; pid?: number };
 							text: string;
 							ocrError?: string;
 							ocrMode?: "native" | "upscaled";
@@ -8903,6 +9095,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							return {
 								label: c.spec.label,
 								desc: c.spec.desc,
+								window: wOk,
 								text: ocrText,
 								ocrError,
 								ocrMode,
@@ -8966,6 +9159,14 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 				// model immediately sees the pixels and OCR text on THIS turn (instead of queuing
 				// a deferred nextTurn custom message). `details.liveEye` still marks the result
 				// ephemeral so AgentSession.sweepLiveEyeImages() prunes older eye frames.
+				const primaryWin = readings[0]?.window;
+				const captureId = captureTargetRegistry.registerCapture({
+					windowAddress: primaryWin?.address,
+					windowTitle: primaryWin?.title,
+					appName: primaryWin?.class,
+					pid: primaryWin?.pid,
+				});
+
 				return {
 					content:
 						steerContent.length > 0
@@ -8978,6 +9179,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 								],
 					details: {
 						action: "live_eye",
+						captureId,
 						liveEye: { at: timestamp },
 						filePath: readings.find(r => r.filePath)?.filePath,
 						targetDesc: multi ? `${readings.length} views` : readings[0]?.desc,
