@@ -374,7 +374,7 @@ export class TUI extends Container {
 	#renderRequested = false;
 	#renderTimer: NodeJS.Timeout | undefined;
 	#lastRenderAt = 0;
-	static readonly #MIN_RENDER_INTERVAL_MS = 16;
+	static readonly #MIN_RENDER_INTERVAL_MS = 33;
 	#cursorRow = 0; // Logical cursor row (end of rendered content)
 	#hardwareCursorRow = 0; // Actual terminal cursor row (may differ due to IME positioning)
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
@@ -2161,12 +2161,19 @@ export class TUI extends Container {
 		}
 
 		// Position cursor at the row we need to start writing from.
+		// For non-scrolling in-viewport diffs, use absolute CUP (\x1b[row;1H) so
+		// cursor drift (floating UI) is mathematically impossible even if an image,
+		// wide glyph, or external write shifted the hardware cursor on a prior frame.
 		const currentScreenRow = hardwareCursorRow - activeViewportTop;
 		const targetScreenRow = moveTargetRow - viewportTop;
 		const lineDiff = targetScreenRow - currentScreenRow;
-		if (lineDiff > 0) buffer += `\x1b[${lineDiff}B`;
-		else if (lineDiff < 0) buffer += `\x1b[${-lineDiff}A`;
-		buffer += appendStart ? "\r\n" : "\r";
+		if (!appendStart && targetScreenRow >= 0 && targetScreenRow < height) {
+			buffer += `\x1b[${targetScreenRow + 1};1H`;
+		} else {
+			if (lineDiff > 0) buffer += `\x1b[${lineDiff}B`;
+			else if (lineDiff < 0) buffer += `\x1b[${-lineDiff}A`;
+			buffer += appendStart ? "\r\n" : "\r";
+		}
 
 		// Repaint only firstChanged..lastChanged, not all rows to the end.
 		// This bounds flicker for single-row updates (e.g. spinner ticks).

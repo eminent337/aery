@@ -107,9 +107,28 @@ describe("terminal image rendering", () => {
 		const lines = image.render(20);
 
 		expect(lines).toHaveLength(2);
+		expect(lines[1]).toContain("\x1b7");
 		expect(lines[1]).toContain("\x1b[1A");
+		expect(lines[1]).toContain("C=1");
 		expect(lines[1]).toContain("c=2");
 		expect(lines[1]).toContain("r=2");
+		expect(lines[1]).toEndWith("\x1b8");
+	});
+
+	it("falls back cleanly when non-PNG image is passed to Kitty f=100 protocol", () => {
+		terminal.imageProtocol = ImageProtocol.Kitty;
+		const image = new Image(
+			BASE64_DUMMY,
+			"image/jpeg",
+			{ fallbackColor: text => text },
+			{ filename: "photo.jpg" },
+			SQUARE_DIMENSIONS,
+		);
+
+		const lines = image.render(40);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("[Image: photo.jpg [image/jpeg] 100x100]");
+		expect(lines[0]).not.toContain("\x1b_G");
 	});
 });
 

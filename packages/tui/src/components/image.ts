@@ -68,13 +68,24 @@ export class Image implements Component {
 
 		const cap = this.#options.maxWidthCells;
 		const maxWidth = cap != null && cap > 0 ? Math.min(width - 2, cap) : width - 2;
+		// Cap default image height to ~55% of viewport rows (6..20 cells) so tall
+		// screenshots never overflow the terminal and clamp \x1b[NA at row 1.
+		const defaultMaxHeight = Math.max(6, Math.min(20, Math.floor((process.stdout.rows || 30) * 0.55)));
+		const effectiveMaxHeight =
+			this.#options.maxHeightCells != null && this.#options.maxHeightCells > 0
+				? this.#options.maxHeightCells
+				: defaultMaxHeight;
 
 		let lines: string[];
 
-		if (TERMINAL.imageProtocol) {
+		// Kitty's f=100 protocol strictly expects PNG bytes; sending raw JPEG/WebP/GIF
+		// produces corrupt/blank renders and desyncs cursor placement.
+		const kittyFormatUnsupported = TERMINAL.imageProtocol === "\x1b_G" && this.#mimeType !== "image/png";
+
+		if (TERMINAL.imageProtocol && !kittyFormatUnsupported) {
 			const result = renderImage(this.#base64Data, this.#dimensions, {
 				maxWidthCells: maxWidth,
-				maxHeightCells: this.#options.maxHeightCells,
+				maxHeightCells: effectiveMaxHeight,
 				imageId: this.#imageId,
 				includeTransmit: this.#imageId != null,
 			});
@@ -90,14 +101,15 @@ export class Image implements Component {
 				} else {
 					// Legacy anonymous transmit-display path (non-placeholder terminals).
 					// Return `rows` lines so TUI accounts for image height. First
-					// (rows-1) lines are empty (TUI clears them). Last line: move cursor
-					// back up, then output image sequence.
+					// (rows-1) lines are empty (TUI clears them). Last line: save cursor
+					// (\x1b7), move up to top of image, emit sequence, and restore cursor
+					// (\x1b8) so hardware cursor position NEVER drifts even if moveUp clamps.
 					lines = [];
 					for (let i = 0; i < result.rows - 1; i++) {
 						lines.push("");
 					}
 					const moveUp = result.rows > 1 ? `\x1b[${result.rows - 1}A` : "";
-					lines.push(moveUp + result.sequence);
+					lines.push(`\x1b7${moveUp}${result.sequence}\x1b8`);
 				}
 			} else {
 				const fallback = imageFallback(this.#mimeType, this.#dimensions, this.#options.filename);

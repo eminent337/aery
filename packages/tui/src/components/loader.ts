@@ -15,7 +15,7 @@ import { Text } from "./text";
  *     frame index. Decoupled from the render cadence so the spinner keeps
  *     its classic ~12.5fps step pace regardless of shimmer state.
  */
-const RENDER_INTERVAL_MS = 16;
+const RENDER_INTERVAL_MS = 80;
 const SPINNER_ADVANCE_MS = 80;
 
 export class Loader extends Text {
