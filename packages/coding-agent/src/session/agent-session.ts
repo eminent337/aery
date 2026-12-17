@@ -199,6 +199,7 @@ import type { HindsightSessionState } from "../hindsight/state";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls";
 import type { IrcMessage } from "../irc/bus";
 import { ProgressiveMemoryCoordinator, runAutoDream, type ToolExecutionRecord } from "../memory";
+import { saveCompactSessionState } from "./session-state-oneliner";
 import { resolveMemoryBackend } from "../memory-backend";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { containsOrchestrate, ORCHESTRATE_NOTICE } from "../modes/orchestrate";
@@ -3582,6 +3583,27 @@ export class AgentSession {
 
 		const cwd = this.sessionManager.getCwd();
 		const sessionFile = this.sessionManager.getSessionFile();
+		const lastUserMsg = [...this.agent.state.messages]
+			.reverse()
+			.find(m => m.role === "user");
+		if (lastUserMsg) {
+			const rawContent =
+				typeof lastUserMsg.content === "string"
+					? lastUserMsg.content
+					: Array.isArray(lastUserMsg.content)
+						? lastUserMsg.content
+								.filter((b): b is { type: "text"; text: string } => b?.type === "text" && typeof b.text === "string")
+								.map(b => b.text)
+								.join(" ")
+						: "";
+			if (rawContent.trim()) {
+				const sessionTitle = this.sessionManager.getSessionName()?.trim();
+				await saveCompactSessionState(cwd, {
+					lastTask: sessionTitle || rawContent,
+					oneLiner: rawContent,
+				}).catch(() => {});
+			}
+		}
 		if (this.settings.get("memory.autoDream") === true && sessionFile) {
 			await runAutoDream({ cwd, sessionFiles: [sessionFile] }).catch(err => {
 				logger.debug("autoDream consolidation on dispose skipped/failed", { error: String(err) });

@@ -15,6 +15,7 @@ import { formatBytes } from "@aryee337/aery-utils";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt, matchesSelectDown, matchesSelectUp } from "../../modes/utils/keybinding-matchers";
 import type { SessionInfo } from "../../session/session-manager";
+import { formatCompactSessionBanner, loadCompactSessionState } from "../../session/session-state-oneliner";
 import { shortenPath } from "../../tools/render-utils";
 import { DynamicBorder } from "./dynamic-border";
 import { HookSelectorComponent } from "./hook-selector";
@@ -369,6 +370,12 @@ export class SessionSelectorComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.#headerText = new Text(this.#headerLabel(), 1, 0);
 		this.addChild(this.#headerText);
+		void loadCompactSessionState(process.cwd()).then(state => {
+			if (!state) return;
+			this.#messageContainer.clear();
+			this.#messageContainer.addChild(new Text(theme.fg("muted", formatCompactSessionBanner(state)), 1, 0));
+			this.#messageContainer.addChild(new Spacer(1));
+		});
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
