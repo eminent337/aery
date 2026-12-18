@@ -376,9 +376,9 @@ describe("generate_video", () => {
 		const agnesRegistry = makeRegistry(agnesModel, "test-agnes-key");
 		const agnesCandidates = await enumerateVideoCandidates(agnesRegistry);
 		expect(agnesCandidates.map(c => c.label)).toEqual([
-			"agnes — agnes-video-2.5",
 			"agnes — agnes-video-2.5-flash",
-			"agnes — agnes-video-v2.0",
+			"agnes — agnes-video-2.5",
+			"agnes — agnes-video-3.0-preview",
 		]);
 
 		delete Bun.env.FAL_KEY;
@@ -396,9 +396,9 @@ describe("generate_video", () => {
 		expect(tools).toHaveLength(1);
 		expect(tools[0].description).toContain("<available-models>");
 		expect(tools[0].description).toContain("Available video models:");
-		expect(tools[0].description).toContain("- agnes — agnes-video-2.5");
 		expect(tools[0].description).toContain("- agnes — agnes-video-2.5-flash");
-		expect(tools[0].description).toContain("- agnes — agnes-video-v2.0");
+		expect(tools[0].description).toContain("- agnes — agnes-video-2.5");
+		expect(tools[0].description).toContain("- agnes — agnes-video-3.0-preview");
 	});
 
 	it("forwards ratio and resolution in both Agnes and fal video submissions", async () => {
@@ -443,6 +443,14 @@ describe("generate_video", () => {
 			);
 			generatedVideoPaths.push(...(agnesRes.details?.videoPaths ?? []));
 
+			const agnesV3Res = await videoGenTool.execute(
+				"call-agnes-v3",
+				{ subject: "ocean", model: "agnes-video-3.0-preview", ratio: "16:9", duration: 5 },
+				undefined,
+				makeContext(makeRegistry(agnesModel, "test-agnes-key")),
+			);
+			generatedVideoPaths.push(...(agnesV3Res.details?.videoPaths ?? []));
+
 			Bun.env.FAL_KEY = "test-key:test-secret";
 			const falRes = await videoGenTool.execute(
 				"call-fal-ratio",
@@ -452,9 +460,16 @@ describe("generate_video", () => {
 			);
 			generatedVideoPaths.push(...(falRes.details?.videoPaths ?? []));
 
-			expect(submitBodies).toHaveLength(2);
-			expect(submitBodies[0]?.body).toMatchObject({ aspect_ratio: "9:16", resolution: "1080P", seconds: "5" });
-			expect(submitBodies[1]?.body).toMatchObject({ aspect_ratio: "21:9", resolution: "768P", duration: 8 });
+			expect(submitBodies).toHaveLength(3);
+			expect(submitBodies[0]?.body).toMatchObject({ aspect_ratio: "9:16", seconds: "5" });
+			expect(submitBodies[0]?.body.resolution).toBeUndefined();
+			expect(submitBodies[1]?.body).toMatchObject({
+				model: "agnes-video-3.0-preview",
+				aspect_ratio: "16:9",
+				size: "1080P",
+				seconds: "5",
+			});
+			expect(submitBodies[2]?.body).toMatchObject({ aspect_ratio: "21:9", resolution: "768P", duration: 8 });
 		} finally {
 			if (oldPoll === undefined) delete process.env.AERY_VIDEO_POLL_INTERVAL_MS;
 			else process.env.AERY_VIDEO_POLL_INTERVAL_MS = oldPoll;

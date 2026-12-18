@@ -869,4 +869,21 @@ describe("enumerateImageCandidates", () => {
 
 		expect(sizes).toEqual(["1536x1024", "1024x1536"]);
 	});
+
+	it("lists both gemini-nano-banana-3 and gemini-3.1-flash-image for antigravity", async () => {
+		const registry = {
+			getApiKey: async () => undefined,
+			getApiKeyForProvider: async (provider: string) =>
+				provider === "google-antigravity"
+					? JSON.stringify({ token: "test-ag-token", projectId: "test-project" })
+					: undefined,
+			getProviderBaseUrl: () => undefined,
+			getAll: () => [],
+			authStorage: { hasNonEnvCredential: (p: string) => p === "google-antigravity" },
+		} as unknown as ModelRegistry;
+
+		const candidates = await enumerateImageCandidates(registry, undefined);
+		const ag = candidates.filter(c => c.provider === "antigravity").map(c => c.modelId);
+		expect(ag).toEqual(["gemini-nano-banana-3", "gemini-3.1-flash-image"]);
+	});
 });

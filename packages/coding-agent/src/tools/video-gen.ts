@@ -210,8 +210,9 @@ async function submitAgnesJob(
 	signal?: AbortSignal,
 ): Promise<string> {
 	const baseUrl = credentials.baseUrl?.replace(/\/+$/, "") ?? "";
+	const modelId = String(params.model ?? credentials.model ?? "");
 	const body: Record<string, unknown> = {
-		model: params.model ?? credentials.model,
+		model: modelId,
 		prompt: assembleVideoPrompt(params),
 		mode: "text",
 	};
@@ -221,8 +222,8 @@ async function submitAgnesJob(
 	if (params.ratio) {
 		body.aspect_ratio = params.ratio;
 	}
-	if (params.resolution) {
-		body.resolution = params.resolution;
+	if (/^agnes-video-3/i.test(modelId)) {
+		body.size = "1080P";
 	}
 	const response = await fetch(`${baseUrl}/videos`, {
 		method: "POST",
@@ -483,8 +484,8 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 		"saves the MP4 and returns its path.",
 		"",
 		"Available video models:",
-		"- agnes — agnes-video-2.5-flash (default), agnes-video-2.5, agnes-video-v2.0",
-		"  (free, uses the configured Agnes key)",
+		"- agnes — agnes-video-2.5-flash (default), agnes-video-2.5, agnes-video-3.0-preview",
+		"  (uses the configured Agnes key)",
 		"- fal — fal-ai/wan-t2v and other fal-ai/* video models",
 		"  (requires FAL_KEY; fal.ai account → API keys)",
 	].join("\n"),
@@ -705,7 +706,7 @@ export async function enumerateVideoCandidates(
 		if (agnesModel) {
 			const apiKey = await modelRegistry.getApiKey(agnesModel, sessionId);
 			if (isAuthenticated(apiKey) && typeof apiKey === "string") {
-				for (const model of ["agnes-video-2.5", "agnes-video-2.5-flash", "agnes-video-v2.0"]) {
+				for (const model of ["agnes-video-2.5-flash", "agnes-video-2.5", "agnes-video-3.0-preview"]) {
 					pushUnique("agnes", model);
 				}
 			}

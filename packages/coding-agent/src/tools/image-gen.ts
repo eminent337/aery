@@ -29,6 +29,7 @@ import { resolveReadPath } from "./path-utils";
 const DEFAULT_MODEL = "gemini-3-pro-image-preview";
 const DEFAULT_OPENROUTER_MODEL = "google/gemini-3-pro-image-preview";
 const DEFAULT_ANTIGRAVITY_MODEL = "gemini-3.1-flash-image";
+const ANTIGRAVITY_IMAGE_MODELS = ["gemini-nano-banana-3", DEFAULT_ANTIGRAVITY_MODEL] as const;
 const DEFAULT_XAI_IMAGE_MODEL = "grok-imagine-image";
 const DEFAULT_POLLINATIONS_MODEL = "flux";
 const POLLINATIONS_IMAGE_BASE_URL = "https://image.pollinations.ai";
@@ -737,7 +738,7 @@ export async function enumerateImageCandidates(
 				: provider === "custom"
 					? (apiKey.model?.id ?? "agnes-image")
 					: provider === "antigravity"
-						? DEFAULT_ANTIGRAVITY_MODEL
+						? (apiKey.model?.id ?? DEFAULT_ANTIGRAVITY_MODEL)
 						: provider === "openrouter"
 							? DEFAULT_OPENROUTER_MODEL
 							: provider === "xai"
@@ -758,7 +759,14 @@ export async function enumerateImageCandidates(
 
 	push(await findOpenAIHostedImageCredentials(modelRegistry, activeModel, sessionId));
 	pushAll(await enumerateCustomImageCredentials(modelRegistry, activeModel, sessionId));
-	if (modelRegistry) push(await findAntigravityCredentials(modelRegistry));
+	if (modelRegistry) {
+		const antigravity = await findAntigravityCredentials(modelRegistry);
+		if (antigravity) {
+			for (const modelId of ANTIGRAVITY_IMAGE_MODELS) {
+				push({ ...antigravity, model: { id: modelId } as Model });
+			}
+		}
+	}
 	push(await findXAIImageCredentials(modelRegistry));
 	push(await findOpenRouterImageCredentials(modelRegistry));
 	push(await findGeminiImageCredentials(modelRegistry));
