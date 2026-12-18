@@ -453,13 +453,316 @@ export async function sendLinkedInMessage(options: {
 	});
 }
 
+export const LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+export const LINKEDIN_MAX_POST_IMAGES = 20;
+
+/**
+ * Validate, deduplicate, and resolve image paths for LinkedIn post attachments.
+ */
+export function validateLinkedInImagePaths(paths: string[], cwd?: string): string[] {
+	const baseDir = cwd ?? process.cwd();
+	const resolved: string[] = [];
+	const seen = new Set<string>();
+
+	for (const entry of paths) {
+		const raw = entry.trim();
+		if (!raw) continue;
+		const abs = path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw);
+		if (!seen.has(abs)) {
+			seen.add(abs);
+			resolved.push(abs);
+		}
+	}
+
+	if (resolved.length > LINKEDIN_MAX_POST_IMAGES) {
+		throw new Error(
+			`LinkedIn posts support at most ${LINKEDIN_MAX_POST_IMAGES} images per post (got ${resolved.length}).`,
+		);
+	}
+
+	for (const abs of resolved) {
+		if (!fs.existsSync(abs)) {
+			throw new Error(`LinkedIn image file does not exist: ${abs}`);
+		}
+		const stat = fs.statSync(abs);
+		if (!stat.isFile()) {
+			throw new Error(`LinkedIn image path is not a file: ${abs}`);
+		}
+		if (stat.size <= 0) {
+			throw new Error(`LinkedIn image file is empty (0 bytes): ${abs}`);
+		}
+		const ext = path.extname(abs).toLowerCase();
+		if (!LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
+			throw new Error(
+				`Unsupported LinkedIn image format "${ext || "(none)"}" for ${abs}. Supported formats: ${Array.from(LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS).join(", ")}.`,
+			);
+		}
+	}
+
+	return resolved;
+}
+
+const sleepMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+const LINKEDIN_MEDIA_BTN_SELECTORS = [
+	'button[aria-label*="Add media" i]',
+	'button[aria-label*="Add a photo" i]',
+	'button[aria-label*="Add image" i]',
+] as const;
+
+const LINKEDIN_FILE_INPUT_SELECTORS = [
+	'input[type="file"][accept*="image" i]',
+	'input[type="file"][id*="media" i]',
+	'input[type="file"]',
+] as const;
+
+const LINKEDIN_DIALOG_SELECTOR = 'div[role="dialog"], .share-box-modal, .artdeco-modal';
+const LINKEDIN_EDITOR_SELECTOR =
+	'div.ql-editor[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"], div[role="textbox"][contenteditable="true"], div[role="textbox"]';
+const LINKEDIN_PREVIEW_SELECTOR =
+	'img[src^="blob:"], .share-creation-state__media-preview img, .image-sharing-detour-container img, .share-creation-state__preview img, .update-components-image img, [data-test-media-preview], .media-editor-image';
+
+async function findFirstElement(page: Page, selectors: readonly string[]) {
+	for (const sel of selectors) {
+		const el = await page.$(sel);
+		if (el) return el;
+	}
+	return null;
+}
+
+async function applyLinkedInAltTextsBestEffort(page: Page, altTexts: string[]): Promise<void> {
+	const cleaned = altTexts.map(t => t.trim()).filter(Boolean);
+	if (cleaned.length === 0) return;
+	try {
+		for (const alt of cleaned) {
+			const clickedAlt = await page.evaluate((dialogSel: string) => {
+				const root = document.querySelector(dialogSel) ?? document;
+				const btns = Array.from(root.querySelectorAll("button"));
+				const altBtn = btns.find(btn => {
+					const label = (btn.getAttribute("aria-label") ?? "").trim();
+					const text = (btn.textContent ?? "").trim();
+					return /\balt\b/i.test(label) || /^alt$/i.test(text);
+				});
+				if (!altBtn) return false;
+				(altBtn as HTMLElement).click();
+				return true;
+			}, LINKEDIN_DIALOG_SELECTOR);
+			if (!clickedAlt) break;
+			await sleepMs(300);
+			const filled = await fillModalField(page, ['textarea[id*="alt" i]', "textarea", 'input[type="text"]'], alt, [
+				"Alt text",
+			]);
+			if (filled) {
+				await page.evaluate((dialogSel: string) => {
+					const root = document.querySelector(dialogSel) ?? document;
+					const btns = Array.from(root.querySelectorAll("button"));
+					const saveBtn = btns.find(btn => /^(save|add|done)$/i.test((btn.textContent ?? "").trim()));
+					if (saveBtn) (saveBtn as HTMLElement).click();
+				}, LINKEDIN_DIALOG_SELECTOR);
+				await sleepMs(300);
+			}
+			break;
+		}
+	} catch {
+		// Best-effort only: LinkedIn's ALT modal selectors can vary across A/B builds.
+	}
+}
+
+/**
+ * Attach one or more local images inside an already-open LinkedIn post composer
+ * dialog and verify that LinkedIn rendered a media preview before returning.
+ */
+export async function attachImagesToLinkedInComposer(
+	page: Page,
+	imagePaths: string[],
+	altTexts?: string[],
+	timeouts?: { inputPollMs?: number; uploadTimeoutMs?: number; previewTimeoutMs?: number },
+): Promise<{ attachedCount: number }> {
+	if (imagePaths.length === 0) {
+		return { attachedCount: 0 };
+	}
+
+	let uploadTriggered = false;
+	const mediaBtn = await findFirstElement(page, LINKEDIN_MEDIA_BTN_SELECTORS);
+
+	let chooserPromise = page.waitForFileChooser({ timeout: 3_500 }).catch(() => null);
+	if (mediaBtn) {
+		await mediaBtn.click();
+		uploadTriggered = true;
+	} else {
+		const clickedViaDom = await page.evaluate((dialogSel: string) => {
+			const root = document.querySelector(dialogSel) ?? document;
+			const buttons = Array.from(root.querySelectorAll("button"));
+			const match = buttons.find(btn => {
+				const rect = btn.getBoundingClientRect();
+				if (rect.width <= 0 && rect.height <= 0) return false;
+				const label = `${btn.getAttribute("aria-label") ?? ""} ${btn.textContent ?? ""}`;
+				return /add\s*(a\s*)?(media|photo|image)/i.test(label);
+			});
+			if (!match) return false;
+			(match as HTMLElement).click();
+			return true;
+		}, LINKEDIN_DIALOG_SELECTOR);
+		if (clickedViaDom) {
+			uploadTriggered = true;
+		}
+	}
+
+	const chooser = uploadTriggered ? await chooserPromise : null;
+	if (chooser) {
+		await chooser.accept(imagePaths);
+	} else {
+		// Path B: LinkedIn opened an intermediate media modal with a file input or "Upload from computer" button.
+		let uploadedViaInput = false;
+		const inputDeadline = Date.now() + (timeouts?.inputPollMs ?? 4_000);
+		while (Date.now() <= inputDeadline) {
+			const fileInput = await findFirstElement(page, LINKEDIN_FILE_INPUT_SELECTORS);
+			if (fileInput) {
+				await (fileInput as unknown as { uploadFile: (...paths: string[]) => Promise<void> }).uploadFile(
+					...imagePaths,
+				);
+				uploadedViaInput = true;
+				break;
+			}
+			if (Date.now() >= inputDeadline) break;
+			await sleepMs(200);
+		}
+
+		if (!uploadedViaInput) {
+			const detourChooserPromise = page.waitForFileChooser({ timeout: 5_000 }).catch(() => null);
+			const clickedUploadTrigger = await page.evaluate((dialogSel: string) => {
+				const root = document.querySelector(dialogSel) ?? document;
+				const candidates = Array.from(root.querySelectorAll("button, label, a"));
+				const trigger = candidates.find(el => {
+					const rect = el.getBoundingClientRect();
+					if (rect.width <= 0 && rect.height <= 0) return false;
+					const text = `${el.getAttribute("aria-label") ?? ""} ${el.textContent ?? ""}`;
+					return /upload from computer|select images to share|choose files/i.test(text);
+				});
+				if (!trigger) return false;
+				(trigger as HTMLElement).click();
+				return true;
+			}, LINKEDIN_DIALOG_SELECTOR);
+
+			if (clickedUploadTrigger) {
+				const detourChooser = await detourChooserPromise;
+				if (detourChooser) {
+					await detourChooser.accept(imagePaths);
+					uploadedViaInput = true;
+				}
+			}
+
+			if (!uploadedViaInput) {
+				throw new Error("Could not locate LinkedIn media upload button or file input in post composer.");
+			}
+		}
+	}
+
+	// Wait for upload processing: either a Next/Done editor step or preview + Post button.
+	let editorState: "next" | "ready" | "waiting" = "waiting";
+	const uploadDeadline = Date.now() + (timeouts?.uploadTimeoutMs ?? 20_000);
+	while (Date.now() <= uploadDeadline) {
+		editorState = await page.evaluate(
+			(dialogSel: string, previewSel: string) => {
+				const root = document.querySelector(dialogSel) ?? document;
+				const buttons = Array.from(root.querySelectorAll("button"));
+				const isEnabled = (btn: HTMLButtonElement) =>
+					!btn.disabled && btn.getAttribute("aria-disabled") !== "true";
+				const nextBtn = buttons.find(btn => {
+					const text = (btn.textContent ?? "").trim();
+					return /^(next|done)$/i.test(text) && !/^post$/i.test(text) && isEnabled(btn);
+				});
+				if (nextBtn) return "next";
+
+				const previews = root.querySelectorAll(previewSel).length;
+				const postBtn =
+					(root.querySelector("button.share-actions__primary-action") as HTMLButtonElement | null) ??
+					buttons.find(btn => /^post$/i.test((btn.textContent ?? "").trim()));
+				if (previews > 0 && postBtn) return "ready";
+				return "waiting";
+			},
+			LINKEDIN_DIALOG_SELECTOR,
+			LINKEDIN_PREVIEW_SELECTOR,
+		);
+		if (editorState !== "waiting" || Date.now() >= uploadDeadline) break;
+		await sleepMs(300);
+	}
+
+	if (altTexts && altTexts.length > 0) {
+		await applyLinkedInAltTextsBestEffort(page, altTexts);
+	}
+
+	if (editorState === "next") {
+		await page.evaluate((dialogSel: string) => {
+			const root = document.querySelector(dialogSel) ?? document;
+			const buttons = Array.from(root.querySelectorAll("button"));
+			const nextBtn = buttons.find(btn => {
+				const text = (btn.textContent ?? "").trim();
+				return (
+					/^(next|done)$/i.test(text) &&
+					!/^post$/i.test(text) &&
+					!btn.disabled &&
+					btn.getAttribute("aria-disabled") !== "true"
+				);
+			});
+			if (nextBtn) (nextBtn as HTMLElement).click();
+		}, LINKEDIN_DIALOG_SELECTOR);
+
+		const editorDeadline = Date.now() + 10_000;
+		while (Date.now() <= editorDeadline) {
+			const editorVisible = await page.evaluate((editorSel: string) => {
+				const el = document.querySelector(editorSel);
+				if (!el) return false;
+				const rect = el.getBoundingClientRect();
+				return rect.width > 0 && rect.height > 0;
+			}, LINKEDIN_EDITOR_SELECTOR);
+			if (editorVisible || Date.now() >= editorDeadline) break;
+			await sleepMs(200);
+		}
+	}
+
+	// Fail-closed preview verification inside the composer dialog before ever submitting.
+	let previewCount = 0;
+	const previewDeadline = Date.now() + (timeouts?.previewTimeoutMs ?? 8_000);
+	while (Date.now() <= previewDeadline) {
+		previewCount = await page.evaluate(
+			(dialogSel: string, previewSel: string) => {
+				const dialog = document.querySelector(dialogSel);
+				if (!dialog) return 0;
+				return dialog.querySelectorAll(previewSel).length;
+			},
+			LINKEDIN_DIALOG_SELECTOR,
+			LINKEDIN_PREVIEW_SELECTOR,
+		);
+		if (previewCount > 0 || Date.now() >= previewDeadline) break;
+		await sleepMs(200);
+	}
+
+	if (previewCount === 0) {
+		throw new Error(
+			"LinkedIn image upload did not produce a preview in the post composer; aborting instead of publishing text-only.",
+		);
+	}
+
+	return { attachedCount: Math.max(previewCount, imagePaths.length) };
+}
+
 export async function createLinkedInPost(options: {
 	profileDir: string;
-	text: string;
-}): Promise<{ posted: boolean }> {
+	text?: string;
+	images?: string[];
+	altTexts?: string[];
+	cwd?: string;
+}): Promise<{ posted: boolean; imageCount: number }> {
+	const resolvedImages = validateLinkedInImagePaths(options.images ?? [], options.cwd);
+	const trimmedText = options.text?.trim() ?? "";
+	if (!trimmedText && resolvedImages.length === 0) {
+		throw new Error("LinkedIn post requires text or at least one image.");
+	}
+
 	return withLinkedInPage(options.profileDir, async page => {
 		await page.goto(LINKEDIN_FEED_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-		await new Promise(r => setTimeout(r, 2_500));
+		await sleepMs(2_500);
 		await assertLinkedInReady(page);
 
 		const startBtn = await page.$('button.share-box-feed-entry__trigger, button[aria-label*="Start a post"]');
@@ -467,23 +770,83 @@ export async function createLinkedInPost(options: {
 			throw new Error("Could not find 'Start a post' button on LinkedIn feed.");
 		}
 		await startBtn.click();
-		await new Promise(r => setTimeout(r, 1_500));
 
-		const editor = await page.$('div.ql-editor[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"]');
-		if (!editor) {
-			throw new Error("Could not find LinkedIn post editor.");
+		// Wait up to 8s for the post composer dialog or text editor to appear.
+		const composerDeadline = Date.now() + 8_000;
+		while (Date.now() <= composerDeadline) {
+			const ready = await page.evaluate(
+				(dialogSel: string, editorSel: string) => Boolean(document.querySelector(dialogSel) || document.querySelector(editorSel)),
+				LINKEDIN_DIALOG_SELECTOR,
+				LINKEDIN_EDITOR_SELECTOR,
+			);
+			if (ready || Date.now() >= composerDeadline) break;
+			await sleepMs(200);
 		}
-		await editor.click();
-		await editor.type(options.text, { delay: 10 });
-		await new Promise(r => setTimeout(r, 500));
 
-		const postBtn = await page.$('button.share-actions__primary-action');
-		if (!postBtn) {
-			throw new Error("Could not find LinkedIn 'Post' submit button.");
+		if (resolvedImages.length > 0) {
+			await attachImagesToLinkedInComposer(page, resolvedImages, options.altTexts);
 		}
-		await postBtn.click();
-		await new Promise(r => setTimeout(r, 2_000));
-		return { posted: true };
+
+		if (trimmedText) {
+			const editor = await findFirstElement(page, [
+				'div.ql-editor[contenteditable="true"]',
+				'div[role="textbox"][aria-label*="Text editor"]',
+				'div[role="textbox"][contenteditable="true"]',
+			]);
+			if (!editor) {
+				throw new Error("Could not find LinkedIn post editor.");
+			}
+			await editor.click();
+			await editor.type(options.text ?? trimmedText, { delay: 10 });
+			await sleepMs(400);
+		}
+
+		// Wait up to 15s for the 'Post' button to become present and enabled.
+		let postReady = false;
+		const postBtnDeadline = Date.now() + 15_000;
+		while (Date.now() <= postBtnDeadline) {
+			postReady = await page.evaluate((dialogSel: string) => {
+				const root = document.querySelector(dialogSel) ?? document;
+				const primary = root.querySelector("button.share-actions__primary-action") as HTMLButtonElement | null;
+				const postBtn =
+					primary ??
+					(Array.from(root.querySelectorAll("button")).find(btn => /^post$/i.test((btn.textContent ?? "").trim())) as
+						| HTMLButtonElement
+						| undefined) ??
+					null;
+				if (!postBtn) return false;
+				return !postBtn.disabled && postBtn.getAttribute("aria-disabled") !== "true";
+			}, LINKEDIN_DIALOG_SELECTOR);
+			if (postReady || Date.now() >= postBtnDeadline) break;
+			await sleepMs(250);
+		}
+		if (!postReady) {
+			throw new Error("Could not find enabled LinkedIn 'Post' submit button.");
+		}
+
+		const primaryPostBtn = await page.$("button.share-actions__primary-action");
+		if (primaryPostBtn) {
+			await primaryPostBtn.click();
+		} else {
+			await page.evaluate((dialogSel: string) => {
+				const root = document.querySelector(dialogSel) ?? document;
+				const postBtn = Array.from(root.querySelectorAll("button")).find(btn =>
+					/^post$/i.test((btn.textContent ?? "").trim()),
+				);
+				if (postBtn) (postBtn as HTMLElement).click();
+			}, LINKEDIN_DIALOG_SELECTOR);
+		}
+
+		// Wait up to 10s for the composer dialog to close so media upload completes cleanly.
+		const closeDeadline = Date.now() + 10_000;
+		while (Date.now() <= closeDeadline) {
+			const dialogOpen = await page.evaluate((dialogSel: string) => Boolean(document.querySelector(dialogSel)), LINKEDIN_DIALOG_SELECTOR);
+			if (!dialogOpen) break;
+			if (Date.now() >= closeDeadline) break;
+			await sleepMs(300);
+		}
+		await sleepMs(1_500);
+		return { posted: true, imageCount: resolvedImages.length };
 	});
 }
 

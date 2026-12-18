@@ -3,10 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	attachImagesToLinkedInComposer,
 	buildDateCandidateValues,
 	clearLinkedInAuth,
 	clearStaleLinkedInLock,
 	getLinkedInAuthStatus,
+	LINKEDIN_MAX_POST_IMAGES,
+	validateLinkedInImagePaths,
 } from "@aryee337/aery/connectors/linkedin-browser";
 import { LinkedInTool } from "@aryee337/aery/tools/linkedin";
 
@@ -337,5 +340,244 @@ describe("LinkedInTool & connector auth", () => {
 		expect(prompts[2]).toContain('Add LinkedIn Project: "aery_qgis"?');
 		expect(prompts[3]).toContain('Add LinkedIn Certification: "ArcGIS Pro" by "Esri"?');
 		expect(prompts[4]).toContain('Delete LinkedIn projects entry "99"?');
+	});
+
+	it("validates, resolves relative paths, deduplicates, and enforces limits in validateLinkedInImagePaths", () => {
+		const subDir = path.join(tmpDir, "output");
+		fs.mkdirSync(subDir, { recursive: true });
+		const pngPath = path.join(subDir, "chart.png");
+		const jpgPath = path.join(subDir, "photo.jpg");
+		const webpPath = path.join(subDir, "shot.webp");
+		const gifPath = path.join(subDir, "anim.gif");
+		const emptyPath = path.join(subDir, "empty.png");
+		const txtPath = path.join(subDir, "notes.txt");
+
+		fs.writeFileSync(pngPath, "fake-png");
+		fs.writeFileSync(jpgPath, "fake-jpg");
+		fs.writeFileSync(webpPath, "fake-webp");
+		fs.writeFileSync(gifPath, "fake-gif");
+		fs.writeFileSync(emptyPath, "");
+		fs.writeFileSync(txtPath, "hello");
+
+		// Resolves relative paths against cwd and deduplicates preserving order
+		const resolved = validateLinkedInImagePaths(
+			["output/chart.png", pngPath, "output/photo.jpg", "output/shot.webp", "output/anim.gif"],
+			tmpDir,
+		);
+		expect(resolved).toEqual([pngPath, jpgPath, webpPath, gifPath]);
+
+		// Missing file
+		expect(() => validateLinkedInImagePaths(["output/missing.png"], tmpDir)).toThrow(/does not exist/);
+		// Directory
+		expect(() => validateLinkedInImagePaths(["output"], tmpDir)).toThrow(/not a file/);
+		// Empty 0-byte file
+		expect(() => validateLinkedInImagePaths([emptyPath], tmpDir)).toThrow(/empty \(0 bytes\)/);
+		// Unsupported extension
+		expect(() => validateLinkedInImagePaths([txtPath], tmpDir)).toThrow(/Unsupported LinkedIn image format/);
+
+		// > 20 images limit
+		const tooMany: string[] = [];
+		for (let i = 0; i <= LINKEDIN_MAX_POST_IMAGES; i++) {
+			const p = path.join(subDir, `img_${i}.png`);
+			fs.writeFileSync(p, "data");
+			tooMany.push(p);
+		}
+		expect(() => validateLinkedInImagePaths(tooMany, tmpDir)).toThrow(/at most 20 images/);
+	});
+
+	it("validates image paths before approval and formats approval prompts for single, multi, and image-only posts", async () => {
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const outputDir = path.join(tmpDir, "output");
+		fs.mkdirSync(outputDir, { recursive: true });
+		fs.writeFileSync(path.join(outputDir, "web_benchmark_comparison.png"), "png-bytes");
+		fs.writeFileSync(path.join(outputDir, "latency_chart.jpg"), "jpg-bytes");
+
+		const tool = new LinkedInTool({ cwd: tmpDir, hasUI: true } as any, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		// Rejects empty post (neither text nor image) before prompting
+		await expect(tool.execute("img0", { action: "create_post" }, undefined, undefined, denyContext)).rejects.toThrow(
+			/requires 'text' or at least one image/,
+		);
+		expect(prompts).toHaveLength(0);
+
+		// Rejects missing image path BEFORE triggering approval prompt
+		await expect(
+			tool.execute(
+				"img1",
+				{ action: "create_post", text: "Benchmark results", image_path: "output/does_not_exist.png" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow(/does not exist/);
+		expect(prompts).toHaveLength(0);
+
+		// Single relative image_path shows count + basename in approval prompt
+		await expect(
+			tool.execute(
+				"img2",
+				{
+					action: "create_post",
+					text: "Benchmark results!",
+					image_path: "output/web_benchmark_comparison.png",
+				},
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+		expect(prompts[0]).toContain("Publish this LinkedIn post with 1 image(s) (web_benchmark_comparison.png)?");
+		expect(prompts[0]).toContain('"Benchmark results!"');
+
+		// Multi-image + image-only (no text) is allowed and shows all basenames
+		await expect(
+			tool.execute(
+				"img3",
+				{
+					action: "create_post",
+					images: ["output/web_benchmark_comparison.png", "output/latency_chart.jpg"],
+				},
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+		expect(prompts[1]).toContain(
+			"Publish this LinkedIn post with 2 image(s) (web_benchmark_comparison.png, latency_chart.jpg)?",
+		);
+	});
+
+	it("attaches images via FileChooser or input[type=file] and fails closed when upload controls or preview are missing", async () => {
+		const imgA = path.join(tmpDir, "a.png");
+		const imgB = path.join(tmpDir, "b.jpg");
+		fs.writeFileSync(imgA, "a");
+		fs.writeFileSync(imgB, "b");
+
+		// Case 1: Direct FileChooser flow (Add media -> FileChooser -> Next -> preview)
+		let acceptedPaths: string[] = [];
+		let mediaClicked = false;
+		let nextClicked = false;
+		const chooserPage = {
+			$: async (sel: string) => {
+				if (sel.includes("Add media")) {
+					return {
+						click: async () => {
+							mediaClicked = true;
+						},
+					};
+				}
+				return null;
+			},
+			waitForFileChooser: async () => ({
+				accept: async (paths: string[]) => {
+					acceptedPaths = paths;
+				},
+			}),
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) {
+					return nextClicked ? "ready" : "next";
+				}
+				if (src.includes("nextBtn")) {
+					nextClicked = true;
+					return undefined;
+				}
+				if (typeof args[0] === "string" && args[0].includes("ql-editor")) {
+					return true;
+				}
+				if (args.length === 2) {
+					return acceptedPaths.length;
+				}
+				return false;
+			},
+		} as any;
+
+		const res1 = await attachImagesToLinkedInComposer(chooserPage, [imgA, imgB]);
+		expect(mediaClicked).toBe(true);
+		expect(acceptedPaths).toEqual([imgA, imgB]);
+		expect(nextClicked).toBe(true);
+		expect(res1.attachedCount).toBe(2);
+
+		// Case 2: Path B input[type="file"] fallback when waitForFileChooser rejects/returns null
+		let uploadedFiles: string[] = [];
+		const inputPage = {
+			$: async (sel: string) => {
+				if (sel.includes("Add media")) {
+					return { click: async () => {} };
+				}
+				if (sel.includes('input[type="file"]')) {
+					return {
+						uploadFile: async (...files: string[]) => {
+							uploadedFiles = files;
+						},
+					};
+				}
+				return null;
+			},
+			waitForFileChooser: async () => {
+				throw new Error("no native chooser");
+			},
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) return "ready";
+				if (args.length === 2) return uploadedFiles.length;
+				return false;
+			},
+		} as any;
+
+		const res2 = await attachImagesToLinkedInComposer(inputPage, [imgA]);
+		expect(uploadedFiles).toEqual([imgA]);
+		expect(res2.attachedCount).toBe(1);
+
+		// Case 3: Missing upload controls throws descriptive error
+		const brokenPage = {
+			$: async () => null,
+			waitForFileChooser: async () => {
+				throw new Error("timeout");
+			},
+			evaluate: async () => false,
+		} as any;
+		await expect(
+			attachImagesToLinkedInComposer(brokenPage, [imgA], undefined, {
+				inputPollMs: 30,
+				uploadTimeoutMs: 50,
+				previewTimeoutMs: 50,
+			}),
+		).rejects.toThrow(/Could not locate LinkedIn media upload button or file input/);
+
+		// Case 4: Fail-closed when upload succeeds but no preview ever renders in dialog
+		const noPreviewPage = {
+			$: async (sel: string) => {
+				if (sel.includes("Add media")) return { click: async () => {} };
+				return null;
+			},
+			waitForFileChooser: async () => ({
+				accept: async () => {},
+			}),
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) return "ready";
+				if (args.length === 2) return 0;
+				return false;
+			},
+		} as any;
+		await expect(
+			attachImagesToLinkedInComposer(noPreviewPage, [imgA], undefined, {
+				inputPollMs: 30,
+				uploadTimeoutMs: 50,
+				previewTimeoutMs: 50,
+			}),
+		).rejects.toThrow(/did not produce a preview in the post composer/);
 	});
 });

@@ -9,7 +9,7 @@
  * - `search_jobs`: search LinkedIn Jobs by keyword and optional location.
  * - `read_messages`: read recent LinkedIn inbox threads and active conversation messages.
  * - `send_message`: send a LinkedIn message (gated by 1-click TUI approval / TrustGate).
- * - `create_post`: publish a LinkedIn feed post (gated by 1-click TUI approval / TrustGate).
+ * - `create_post`: publish a LinkedIn feed post with optional single or multiple image attachments via `images` / `image_path` (gated by 1-click TUI approval / TrustGate).
  */
 
 import * as path from "node:path";
@@ -46,6 +46,7 @@ import {
 	sendLinkedInMessage,
 	updateLinkedInAbout,
 	updateLinkedInHeadline,
+	validateLinkedInImagePaths,
 } from "../connectors/linkedin-browser";
 import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
@@ -107,6 +108,20 @@ const linkedinSchema = z.object({
 	location: z.string().optional().describe("Optional location filter for action='search_jobs' or 'add_experience'"),
 	recipient: z.string().optional().describe("Recipient name or profile URL for action='send_message'"),
 	text: z.string().optional().describe("Body text for send_message, create_post, update_headline, update_about, or description for add_experience"),
+	images: z
+		.array(z.string())
+		.max(20)
+		.optional()
+		.describe("Local image file path(s) to attach to action='create_post' (PNG, JPG, JPEG, WEBP, GIF; up to 20 images)."),
+	image_path: z
+		.string()
+		.optional()
+		.describe("Single local image file path to attach to action='create_post' (shorthand for images: [image_path])."),
+	alt_texts: z
+		.array(z.string())
+		.max(20)
+		.optional()
+		.describe("Optional alt text for each image attached in action='create_post' (matched by index)."),
 	skill: z.string().optional().describe("Skill name for action='add_skill'"),
 	title: z.string().optional().describe("Job title for action='add_experience'"),
 	company: z.string().optional().describe("Company name for action='add_experience'"),
@@ -124,14 +139,16 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly name = "linkedin";
 	readonly label = "LinkedIn";
 	readonly loadMode = "discoverable";
-	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post/comment/react/connect/edit with approval";
+	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post (text + images)/comment/react/connect/edit with approval";
 	readonly description =
 		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, delete_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, list_skills, delete_skill, add_experience, list_experience, edit_experience, delete_experience, add_education, add_publication, add_project, add_certification, list_section, delete_section_item). " +
+		"create_post supports single and multi-image uploads via 'images' or 'image_path' (plus optional 'alt_texts'). " +
 		"External writes require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
 
 	readonly #profileDir: string;
+	readonly #cwd: string;
 	#sessionProfileEditsApproved = false;
 
 	static readonly #PROFILE_EDIT_ACTIONS = new Set([
@@ -149,8 +166,9 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 		"delete_section_item",
 	]);
 
-	constructor(_session?: ToolSession, profileDir?: string) {
+	constructor(session?: ToolSession, profileDir?: string) {
 		this.#profileDir = profileDir ?? getLinkedInProfileDir(getAgentDir());
+		this.#cwd = session?.cwd ?? process.cwd();
 	}
 
 	async #confirmExternalWrite(
@@ -324,23 +342,47 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 		}
 
 		if (params.action === "create_post") {
-			if (!params.text?.trim()) {
-				throw new ToolError("Action 'create_post' requires 'text'.");
+			const rawImages = [...(params.image_path ? [params.image_path] : []), ...(params.images ?? [])];
+			let resolvedImages: string[];
+			try {
+				resolvedImages = validateLinkedInImagePaths(rawImages, this.#cwd);
+			} catch (err) {
+				throw new ToolError(err instanceof Error ? err.message : String(err));
 			}
+			const trimmedText = params.text?.trim() ?? "";
+			if (!trimmedText && resolvedImages.length === 0) {
+				throw new ToolError("Action 'create_post' requires 'text' or at least one image ('images' / 'image_path').");
+			}
+			const textPreview = trimmedText.slice(0, 160);
+			const imageNames = resolvedImages.map(p => path.basename(p)).join(", ");
+			const promptTitle =
+				resolvedImages.length > 0
+					? `Publish this LinkedIn post with ${resolvedImages.length} image(s) (${imageNames})?${textPreview ? `\n"${textPreview}"` : ""}`
+					: `Publish this LinkedIn post?\n"${textPreview}"`;
 			await this.#confirmExternalWrite(
 				"create_post",
-				`Publish this LinkedIn post?\n"${params.text.trim().slice(0, 160)}"`,
+				promptTitle,
 				params.confirm_token,
 				context,
 				signal,
 			);
-			await createLinkedInPost({
+			const postRes = await createLinkedInPost({
 				profileDir: this.#profileDir,
-				text: params.text,
+				text: params.text ?? "",
+				images: resolvedImages,
+				altTexts: params.alt_texts,
+				cwd: this.#cwd,
 			});
-			return toolResult<Record<string, unknown>>({ posted: true })
-				.text("Published LinkedIn post.")
-				.done();
+			const details: Record<string, unknown> = {
+				posted: postRes.posted,
+				imageCount: resolvedImages.length,
+				...(resolvedImages.length > 0 ? { images: resolvedImages } : {}),
+			};
+			const summaryText =
+				resolvedImages.length > 0
+					? `Published LinkedIn post with ${resolvedImages.length} image(s) (${imageNames}).`
+					: "Published LinkedIn post.";
+			return toolResult<Record<string, unknown>>(details).text(summaryText).done();
 		}
 
 		if (params.action === "update_headline") {
