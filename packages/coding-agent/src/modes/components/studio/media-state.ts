@@ -124,8 +124,8 @@ export class MediaStateManager {
 	static readonly IMAGE_RATIOS = ["1:1", "3:4", "4:3", "9:16", "16:9"] as const;
 	/** Video aspect ratios supported by the video providers. */
 	static readonly VIDEO_RATIOS = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] as const;
-	/** Video length steps in seconds (tool allows 3–15). */
-	static readonly VIDEO_DURATIONS = [3, 5, 8, 10, 15] as const;
+	/** Video length steps in seconds (Agnes accepts 4–12). */
+	static readonly VIDEO_DURATIONS = [4, 5, 8, 10, 12] as const;
 	/** Video resolution tiers. */
 	static readonly VIDEO_RESOLUTIONS = ["480P", "768P", "1080P", "2K"] as const;
 
@@ -178,7 +178,7 @@ export class MediaStateManager {
 		this.#notify();
 	}
 
-	/** Cycle video length: default → 3 → 5 → 8 → 10 → 15 → default. */
+	/** Cycle video length: default → 4 → 5 → 8 → 10 → 12 → default. */
 	cycleVideoDuration(): void {
 		const opts: (number | undefined)[] = [...MediaStateManager.VIDEO_DURATIONS, undefined];
 		const idx = opts.indexOf(this.#videoDuration);

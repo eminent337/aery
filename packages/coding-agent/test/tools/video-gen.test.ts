@@ -460,7 +460,23 @@ describe("generate_video", () => {
 			);
 			generatedVideoPaths.push(...(falRes.details?.videoPaths ?? []));
 
-			expect(submitBodies).toHaveLength(3);
+			const agnesMinClamp = await videoGenTool.execute(
+				"call-agnes-min",
+				{ subject: "ocean", duration: 3 },
+				undefined,
+				makeContext(makeRegistry(agnesModel, "test-agnes-key")),
+			);
+			generatedVideoPaths.push(...(agnesMinClamp.details?.videoPaths ?? []));
+
+			const agnesMaxClamp = await videoGenTool.execute(
+				"call-agnes-max",
+				{ subject: "ocean", duration: 15 },
+				undefined,
+				makeContext(makeRegistry(agnesModel, "test-agnes-key")),
+			);
+			generatedVideoPaths.push(...(agnesMaxClamp.details?.videoPaths ?? []));
+
+			expect(submitBodies).toHaveLength(5);
 			expect(submitBodies[0]?.body).toMatchObject({ aspect_ratio: "9:16", seconds: "5" });
 			expect(submitBodies[0]?.body.resolution).toBeUndefined();
 			expect(submitBodies[1]?.body).toMatchObject({
@@ -470,6 +486,8 @@ describe("generate_video", () => {
 				seconds: "5",
 			});
 			expect(submitBodies[2]?.body).toMatchObject({ aspect_ratio: "21:9", resolution: "768P", duration: 8 });
+			expect(submitBodies[3]?.body).toMatchObject({ seconds: "4" });
+			expect(submitBodies[4]?.body).toMatchObject({ seconds: "12" });
 		} finally {
 			if (oldPoll === undefined) delete process.env.AERY_VIDEO_POLL_INTERVAL_MS;
 			else process.env.AERY_VIDEO_POLL_INTERVAL_MS = oldPoll;

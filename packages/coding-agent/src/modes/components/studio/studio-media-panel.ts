@@ -25,7 +25,7 @@ const KIND_LABEL: Record<MediaKind, string> = {
 /** Static cycle lists (first entry = provider default). */
 const IMAGE_RATIOS = [undefined, "1:1", "3:4", "4:3", "9:16", "16:9"] as const;
 const VIDEO_RATIOS = [undefined, "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] as const;
-const VIDEO_DURATIONS = [undefined, 3, 5, 8, 10, 15] as const;
+const VIDEO_DURATIONS = [undefined, 4, 5, 8, 10, 12] as const;
 const VIDEO_RESOLUTIONS = [undefined, "480P", "768P", "1080P", "2K"] as const;
 
 /** Compute the next entry in a cycle list (wraps past the end). */

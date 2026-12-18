@@ -217,7 +217,8 @@ async function submitAgnesJob(
 		mode: "text",
 	};
 	if (params.duration !== undefined) {
-		body.seconds = String(params.duration);
+		const clamped = Math.min(12, Math.max(4, Math.round(params.duration)));
+		body.seconds = String(clamped);
 	}
 	if (params.ratio) {
 		body.aspect_ratio = params.ratio;
