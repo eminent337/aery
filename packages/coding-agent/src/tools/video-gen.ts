@@ -4,6 +4,12 @@ import { $env, $envpos, ptree, Snowflake, untilAborted } from "@aryee337/aery-ut
 import * as z from "zod/v4";
 import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import {
+	COLAB_VIDEO_MODELS,
+	DEFAULT_COLAB_VIDEO_MODEL,
+	isColabVideoAvailable,
+	runColabVideoGeneration,
+} from "./colab-video";
 
 /**
  * Video generation tool. Mirrors `image-gen.ts` but targets async queue
@@ -65,7 +71,7 @@ const AGNES_FAILED_STATUSES: Record<string, true> = { failed: true, error: true,
 const VIDEO_DURATION_MIN = 3;
 const VIDEO_DURATION_MAX = 15;
 
-export type VideoProvider = "agnes" | "google" | "pollinations" | "huggingface" | "fal";
+export type VideoProvider = "agnes" | "colab" | "google" | "pollinations" | "huggingface" | "fal";
 
 const videoGenSchema = z
 	.object({
@@ -97,9 +103,9 @@ const videoGenSchema = z
 			)
 			.optional(),
 		provider: z
-			.enum(["auto", "agnes", "google", "pollinations", "huggingface", "fal"])
+			.enum(["auto", "agnes", "colab", "google", "pollinations", "huggingface", "fal"])
 			.describe(
-				"video provider to use. 'auto' or omitted prefers Agnes, then Google Veo, Pollinations, Hugging Face, then fal.",
+				"video provider to use. 'auto' or omitted prefers Agnes, then Google Colab GPU, Google Veo, Pollinations, Hugging Face, then fal.",
 			)
 			.optional(),
 	})
@@ -194,6 +200,12 @@ async function findVideoCredentials(
 					baseUrl: agnesModel.baseUrl,
 				};
 			}
+		}
+	}
+
+	if (isAuto || preferred === "colab") {
+		if (isColabVideoAvailable()) {
+			return { provider: "colab", apiKey: "colab-session", model: DEFAULT_COLAB_VIDEO_MODEL };
 		}
 	}
 
@@ -682,6 +694,8 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 		"Available video models:",
 		"- agnes — agnes-video-2.5-flash (default), agnes-video-2.5, agnes-video-3.0-preview",
 		"  (uses the configured Agnes key)",
+		"- colab — ltx-video (default), wan2.1-1.3b",
+		"  (free Google Colab T4 GPU via linked Colab profile; no extra API key)",
 		"- google — veo-3.1-fast-generate-preview, veo-3.1-generate-preview, veo-2.0-generate-001",
 		"  (requires a billing-enabled GEMINI_API_KEY / GOOGLE_API_KEY)",
 		"- pollinations — lightricks/ltx-2.5-fast, meta/muse-video-2, alibaba/happywan, bytedance/seedance-2.5-flash, google/veo-3.1-fast",
@@ -786,6 +800,42 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 						});
 					}
 				}
+			}
+
+			if (credentials.provider === "colab") {
+				const localOutputPath = path.join(os.tmpdir(), `aery-video-${Snowflake.next()}.mp4`);
+				const colabRes = await runColabVideoGeneration({
+					model,
+					prompt: assembleVideoPrompt(params),
+					ratio: params.ratio,
+					duration: params.duration,
+					localOutputPath,
+					signal,
+					onProgress: note => {
+						onUpdate?.({
+							content: [{ type: "text", text: note }],
+							details: { provider: credentials.provider, model, videoCount: 0, videoPaths: [], videoUrls: [] },
+						});
+					},
+				});
+				const elapsedSeconds = (Date.now() - startedAt) / 1000;
+				return {
+					content: [
+						{
+							type: "text",
+							text: buildVideoSummary(credentials.provider, model, [colabRes.videoPath], elapsedSeconds),
+						},
+					],
+					details: {
+						provider: credentials.provider,
+						model,
+						videoCount: 1,
+						videoPaths: [colabRes.videoPath],
+						videoUrls: [],
+						resolution: params.resolution,
+						durationSeconds: params.duration,
+					},
+				};
 			}
 
 			if (credentials.provider === "google") {
@@ -1081,6 +1131,12 @@ export async function enumerateVideoCandidates(
 					pushUnique("agnes", model);
 				}
 			}
+		}
+	}
+
+	if (isColabVideoAvailable()) {
+		for (const model of COLAB_VIDEO_MODELS) {
+			pushUnique("colab", model);
 		}
 	}
 
