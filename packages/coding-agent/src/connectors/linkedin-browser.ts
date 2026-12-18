@@ -505,22 +505,27 @@ export function validateLinkedInImagePaths(paths: string[], cwd?: string): strin
 const sleepMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const LINKEDIN_MEDIA_BTN_SELECTORS = [
+	'dialog[open] button[aria-label="Media"]',
+	'button[aria-label="Media"]',
 	'button[aria-label*="Add media" i]',
 	'button[aria-label*="Add a photo" i]',
 	'button[aria-label*="Add image" i]',
+	'dialog[open] [role="button"][aria-label*="media" i]',
 ] as const;
 
 const LINKEDIN_FILE_INPUT_SELECTORS = [
+	'dialog[open] input[type="file"]',
 	'input[type="file"][accept*="image" i]',
 	'input[type="file"][id*="media" i]',
 	'input[type="file"]',
 ] as const;
 
-const LINKEDIN_DIALOG_SELECTOR = 'div[role="dialog"], .share-box-modal, .artdeco-modal';
+const LINKEDIN_DIALOG_SELECTOR =
+	'div[role="dialog"]:not(.vjs-modal-dialog):not(.vjs-hidden), .share-box-modal, .artdeco-modal';
 const LINKEDIN_EDITOR_SELECTOR =
-	'div.ql-editor[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"], div[role="textbox"][contenteditable="true"], div[role="textbox"]';
+	'div.ql-editor[contenteditable="true"], div.tiptap.ProseMirror[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"], div[role="textbox"][contenteditable="true"], div[role="textbox"]';
 const LINKEDIN_PREVIEW_SELECTOR =
-	'img[src^="blob:"], .share-creation-state__media-preview img, .image-sharing-detour-container img, .share-creation-state__preview img, .update-components-image img, [data-test-media-preview], .media-editor-image';
+	'img[src^="blob:"], img[src^="data:image/"], .share-creation-state__media-preview img, .image-sharing-detour-container img, .share-creation-state__preview img, .update-components-image img, [data-test-media-preview], .media-editor-image';
 
 async function findFirstElement(page: Page, selectors: readonly string[]) {
 	for (const sel of selectors) {
@@ -541,7 +546,7 @@ async function applyLinkedInAltTextsBestEffort(page: Page, altTexts: string[]): 
 				const altBtn = btns.find(btn => {
 					const label = (btn.getAttribute("aria-label") ?? "").trim();
 					const text = (btn.textContent ?? "").trim();
-					return /\balt\b/i.test(label) || /^alt$/i.test(text);
+					return /\balt\b|alternative text/i.test(label) || /^alt$/i.test(text);
 				});
 				if (!altBtn) return false;
 				(altBtn as HTMLElement).click();
@@ -591,13 +596,22 @@ export async function attachImagesToLinkedInComposer(
 		uploadTriggered = true;
 	} else {
 		const clickedViaDom = await page.evaluate((dialogSel: string) => {
-			const root = document.querySelector(dialogSel) ?? document;
-			const buttons = Array.from(root.querySelectorAll("button"));
+			const dialogs = Array.from(document.querySelectorAll(dialogSel));
+			const root =
+				dialogs.find(d =>
+					Boolean(
+						d.querySelector(
+							'[role="textbox"], div.ql-editor, div.tiptap.ProseMirror, button[aria-label="Media"], button[aria-label*="Add media" i]',
+						),
+					),
+				) ?? document;
+			const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
 			const match = buttons.find(btn => {
 				const rect = btn.getBoundingClientRect();
 				if (rect.width <= 0 && rect.height <= 0) return false;
-				const label = `${btn.getAttribute("aria-label") ?? ""} ${btn.textContent ?? ""}`;
-				return /add\s*(a\s*)?(media|photo|image)/i.test(label);
+				const aria = (btn.getAttribute("aria-label") ?? "").trim();
+				const txt = (btn.textContent ?? "").trim();
+				return /^(media|photo|image)$/i.test(aria) || /^(media|photo|image)$/i.test(txt) || /add\s*(a\s*)?(media|photo|image)/i.test(`${aria} ${txt}`);
 			});
 			if (!match) return false;
 			(match as HTMLElement).click();
@@ -664,13 +678,21 @@ export async function attachImagesToLinkedInComposer(
 	while (Date.now() <= uploadDeadline) {
 		editorState = await page.evaluate(
 			(dialogSel: string, previewSel: string) => {
-				const root = document.querySelector(dialogSel) ?? document;
+				const dialogs = Array.from(document.querySelectorAll(dialogSel));
+				const root =
+					dialogs.find(d =>
+						Boolean(
+							d.querySelector(
+								`${previewSel}, button.share-actions__primary-action, [role="textbox"], div.tiptap.ProseMirror`,
+							) || Array.from(d.querySelectorAll("button")).some(b => /^(next|done|post)$/i.test((b.textContent ?? "").trim())),
+						),
+					) ?? document;
 				const buttons = Array.from(root.querySelectorAll("button"));
 				const isEnabled = (btn: HTMLButtonElement) =>
 					!btn.disabled && btn.getAttribute("aria-disabled") !== "true";
 				const nextBtn = buttons.find(btn => {
 					const text = (btn.textContent ?? "").trim();
-					return /^(next|done)$/i.test(text) && !/^post$/i.test(text) && isEnabled(btn);
+					return /^(next|done)$/i.test(text) && !/^post$/i.test(text) && !btn.className.includes("vjs-") && isEnabled(btn);
 				});
 				if (nextBtn) return "next";
 
@@ -694,13 +716,18 @@ export async function attachImagesToLinkedInComposer(
 
 	if (editorState === "next") {
 		await page.evaluate((dialogSel: string) => {
-			const root = document.querySelector(dialogSel) ?? document;
+			const dialogs = Array.from(document.querySelectorAll(dialogSel));
+			const root =
+				dialogs.find(d =>
+					Array.from(d.querySelectorAll("button")).some(b => /^(next|done)$/i.test((b.textContent ?? "").trim())),
+				) ?? document;
 			const buttons = Array.from(root.querySelectorAll("button"));
 			const nextBtn = buttons.find(btn => {
 				const text = (btn.textContent ?? "").trim();
 				return (
 					/^(next|done)$/i.test(text) &&
 					!/^post$/i.test(text) &&
+					!btn.className.includes("vjs-") &&
 					!btn.disabled &&
 					btn.getAttribute("aria-disabled") !== "true"
 				);
@@ -721,15 +748,16 @@ export async function attachImagesToLinkedInComposer(
 		}
 	}
 
-	// Fail-closed preview verification inside the composer dialog before ever submitting.
+	// Fail-closed preview verification inside the composer before ever submitting.
 	let previewCount = 0;
 	const previewDeadline = Date.now() + (timeouts?.previewTimeoutMs ?? 8_000);
 	while (Date.now() <= previewDeadline) {
 		previewCount = await page.evaluate(
 			(dialogSel: string, previewSel: string) => {
-				const dialog = document.querySelector(dialogSel);
-				if (!dialog) return 0;
-				return dialog.querySelectorAll(previewSel).length;
+				const dialogs = Array.from(document.querySelectorAll(dialogSel));
+				const composerDialog = dialogs.find(d => Boolean(d.querySelector(previewSel)));
+				const target = composerDialog ?? document;
+				return target.querySelectorAll(previewSel).length;
 			},
 			LINKEDIN_DIALOG_SELECTOR,
 			LINKEDIN_PREVIEW_SELECTOR,
@@ -765,22 +793,55 @@ export async function createLinkedInPost(options: {
 		await sleepMs(2_500);
 		await assertLinkedInReady(page);
 
-		const startBtn = await page.$('button.share-box-feed-entry__trigger, button[aria-label*="Start a post"]');
+		// Poll up to 8s for 'Start a post' (LinkedIn may hydrate feed asynchronously).
+		let startBtn = await findFirstElement(page, [
+			'button.share-box-feed-entry__trigger',
+			'button[aria-label*="Start a post"]',
+			'[role="button"][aria-label*="Start a post"]',
+		]);
 		if (!startBtn) {
-			throw new Error("Could not find 'Start a post' button on LinkedIn feed.");
+			const startDeadline = Date.now() + 8_000;
+			while (Date.now() <= startDeadline) {
+				startBtn = await findFirstElement(page, [
+					'button.share-box-feed-entry__trigger',
+					'button[aria-label*="Start a post"]',
+					'[role="button"][aria-label*="Start a post"]',
+				]);
+				if (startBtn || Date.now() >= startDeadline) break;
+				await sleepMs(300);
+			}
 		}
-		await startBtn.click();
+		if (!startBtn) {
+			const clickedStartFallback = await page.evaluate(() => {
+				const els = Array.from(document.querySelectorAll('button, [role="button"]'));
+				const match = els.find(el => {
+					const r = el.getBoundingClientRect();
+					if (r.width <= 0 || r.height <= 0) return false;
+					const txt = (el.getAttribute("aria-label") ?? el.textContent ?? "").trim();
+					return /^start a post$/i.test(txt);
+				});
+				if (!match) return false;
+				(match as HTMLElement).click();
+				return true;
+			});
+			if (!clickedStartFallback) {
+				throw new Error("Could not find 'Start a post' button on LinkedIn feed.");
+			}
+		} else {
+			await startBtn.click();
+		}
 
-		// Wait up to 8s for the post composer dialog or text editor to appear.
-		const composerDeadline = Date.now() + 8_000;
+		// Wait up to 12s for the post composer media button or text editor to hydrate.
+		const composerDeadline = Date.now() + 12_000;
 		while (Date.now() <= composerDeadline) {
-			const ready = await page.evaluate(
-				(dialogSel: string, editorSel: string) => Boolean(document.querySelector(dialogSel) || document.querySelector(editorSel)),
-				LINKEDIN_DIALOG_SELECTOR,
-				LINKEDIN_EDITOR_SELECTOR,
-			);
+			const ready = await page.evaluate((editorSel: string) => {
+				return Boolean(
+					document.querySelector('button[aria-label="Media"], button[aria-label*="Add media" i]') ||
+						document.querySelector(editorSel),
+				);
+			}, LINKEDIN_EDITOR_SELECTOR);
 			if (ready || Date.now() >= composerDeadline) break;
-			await sleepMs(200);
+			await sleepMs(250);
 		}
 
 		if (resolvedImages.length > 0) {
@@ -789,9 +850,11 @@ export async function createLinkedInPost(options: {
 
 		if (trimmedText) {
 			const editor = await findFirstElement(page, [
+				'dialog[open] div[role="textbox"]',
 				'div.ql-editor[contenteditable="true"]',
 				'div[role="textbox"][aria-label*="Text editor"]',
 				'div[role="textbox"][contenteditable="true"]',
+				'div.tiptap.ProseMirror[contenteditable="true"]',
 			]);
 			if (!editor) {
 				throw new Error("Could not find LinkedIn post editor.");
@@ -806,7 +869,14 @@ export async function createLinkedInPost(options: {
 		const postBtnDeadline = Date.now() + 15_000;
 		while (Date.now() <= postBtnDeadline) {
 			postReady = await page.evaluate((dialogSel: string) => {
-				const root = document.querySelector(dialogSel) ?? document;
+				const dialogs = Array.from(document.querySelectorAll(dialogSel));
+				const root =
+					dialogs.find(d =>
+						Boolean(
+							d.querySelector("button.share-actions__primary-action") ||
+								Array.from(d.querySelectorAll("button")).some(b => /^post$/i.test((b.textContent ?? "").trim())),
+						),
+					) ?? document;
 				const primary = root.querySelector("button.share-actions__primary-action") as HTMLButtonElement | null;
 				const postBtn =
 					primary ??
@@ -829,7 +899,11 @@ export async function createLinkedInPost(options: {
 			await primaryPostBtn.click();
 		} else {
 			await page.evaluate((dialogSel: string) => {
-				const root = document.querySelector(dialogSel) ?? document;
+				const dialogs = Array.from(document.querySelectorAll(dialogSel));
+				const root =
+					dialogs.find(d =>
+						Array.from(d.querySelectorAll("button")).some(b => /^post$/i.test((b.textContent ?? "").trim())),
+					) ?? document;
 				const postBtn = Array.from(root.querySelectorAll("button")).find(btn =>
 					/^post$/i.test((btn.textContent ?? "").trim()),
 				);
@@ -837,11 +911,18 @@ export async function createLinkedInPost(options: {
 			}, LINKEDIN_DIALOG_SELECTOR);
 		}
 
-		// Wait up to 10s for the composer dialog to close so media upload completes cleanly.
+		// Wait up to 10s for the composer route/dialog to close so media upload completes cleanly.
 		const closeDeadline = Date.now() + 10_000;
 		while (Date.now() <= closeDeadline) {
-			const dialogOpen = await page.evaluate((dialogSel: string) => Boolean(document.querySelector(dialogSel)), LINKEDIN_DIALOG_SELECTOR);
-			if (!dialogOpen) break;
+			const composerOpen = await page.evaluate(
+				(dialogSel: string, editorSel: string) =>
+					window.location.href.includes("/sharing/compose") ||
+					Boolean(document.querySelector(dialogSel)?.querySelector(editorSel)) ||
+					Boolean(document.querySelector('button[aria-label="Media"]')),
+				LINKEDIN_DIALOG_SELECTOR,
+				LINKEDIN_EDITOR_SELECTOR,
+			);
+			if (!composerOpen) break;
 			if (Date.now() >= closeDeadline) break;
 			await sleepMs(300);
 		}
