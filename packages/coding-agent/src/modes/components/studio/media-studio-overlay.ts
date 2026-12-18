@@ -907,6 +907,32 @@ export class AeryMediaStudioOverlay extends Container {
 			} else if (selected && this.#previewLoading) {
 				heroLabel = boxRow(` ${theme.bold(theme.fg("accent", "🖼 Loading Preview…"))}`);
 				contentLines.push(boxRow(theme.fg("muted", `       ⏳ Scaling ${path.basename(selected.path)}…`)));
+			} else if (activeJob) {
+				contentLines.push(
+					boxRow(
+						theme.bold(
+							theme.fg(
+								"warning",
+								`        ⚡ Generating ${activeJob.kind}: "${activeJob.subject.slice(0, 48)}"`,
+							),
+						),
+					),
+				);
+				contentLines.push(boxRow(theme.fg("muted", `        Status: ${activeJob.note ?? activeJob.status}`)));
+			} else if (
+				latestFailed &&
+				(!latestDone || (latestFailed.finishedAt ?? 0) >= (latestDone.finishedAt ?? 0)) &&
+				!snap.statusMessage
+			) {
+				contentLines.push(
+					boxRow(theme.bold(theme.fg("error", `        ✗ ${latestFailed.kind} generation failed`))),
+				);
+				contentLines.push(boxRow(theme.fg("error", `        ${latestFailed.error ?? "unknown error"}`)));
+				contentLines.push(
+					boxRow(
+						theme.fg("muted", "        Press [alt+m] to pick another model, or type a new prompt below"),
+					),
+				);
 			} else {
 				contentLines.push(boxRow(theme.bold(theme.fg("accent", "                 ✦ AERY TERMINAL MEDIA STUDIO ✦"))));
 				contentLines.push(boxRow(theme.fg("muted", "      Next-generation AI image & video generation in your terminal")));

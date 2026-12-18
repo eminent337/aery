@@ -239,6 +239,7 @@ export class MediaStateManager {
 		};
 		this.#jobs.push(job);
 		if (this.#jobs.length > 50) this.#jobs.shift();
+		this.#statusMessage = undefined;
 		this.#notify();
 		this.#drain();
 	}
@@ -395,6 +396,7 @@ export class MediaStateManager {
 	async #runJob(job: MediaJob): Promise<void> {
 		job.status = "running";
 		job.startedAt = Date.now();
+		this.#statusMessage = undefined;
 		this.#notify();
 
 		const spec = this.#contextSpec;
@@ -478,6 +480,7 @@ export class MediaStateManager {
 			job.finishedAt = Date.now();
 		}
 
+		this.#statusMessage = undefined;
 		this.#notify();
 		this.#archiveToGallery(job);
 	}

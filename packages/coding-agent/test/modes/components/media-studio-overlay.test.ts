@@ -6,6 +6,7 @@ import { MediaStateManager } from "@aryee337/aery/modes/components/studio/media-
 import { AeryMediaStudioOverlay } from "@aryee337/aery/modes/components/studio/media-studio-overlay";
 import { initTheme } from "@aryee337/aery/modes/theme/theme";
 import { ImageProtocol, TERMINAL, TUI, visibleWidth } from "@aryee337/aery-tui";
+import { isKittyProtocolActive, setKittyProtocolActive } from "@aryee337/aery-tui/keys";
 
 /** Strip ANSI colors so assertions don't depend on terminal styling. */
 function plain(rendered: string[]): string {
@@ -500,6 +501,36 @@ describe("AeryMediaStudioOverlay", () => {
 			studio.handleInput("\x1bOS"); // F4 (SS3)
 			expect(mgr.videoSettings.ratio).not.toBe(beforeF4);
 		} finally {
+			mgr.setStatusMessage(undefined);
+			studio.dispose();
+		}
+	});
+
+	it("submits via Kitty Enter after alt+n, clears Started new canvas, and displays failure on Studio Canvas", async () => {
+		const prevKitty = isKittyProtocolActive();
+		const mgr = MediaStateManager.instance();
+		const prevSpec = mgr.getContextSpec();
+		const studio = new AeryMediaStudioOverlay();
+		try {
+			setKittyProtocolActive(true);
+			mgr.setContext(undefined);
+
+			studio.handleInput("\t"); // Video mode
+			studio.handleInput("\x1bn"); // alt+n -> Started new canvas
+			expect(plain(studio.render(100))).toContain("Started new canvas");
+
+			for (const ch of "ocean waves") studio.handleInput(ch);
+			studio.handleInput("\x1b[13u"); // Kitty Enter
+			await Bun.sleep(20);
+
+			const out = plain(studio.render(100));
+			expect(out).not.toContain("Started new canvas");
+			expect(out).toContain("video generation failed");
+			expect(out).toContain("studio not attached to a session");
+			expect(out).toContain("video failed: studio not attached to a session");
+		} finally {
+			setKittyProtocolActive(prevKitty);
+			mgr.setContext(prevSpec);
 			mgr.setStatusMessage(undefined);
 			studio.dispose();
 		}

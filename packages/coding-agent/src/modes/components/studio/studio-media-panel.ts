@@ -280,7 +280,7 @@ export class StudioMediaPanel extends Container {
 				this.movePicker(1);
 				return true;
 			}
-			if (data === "\r" || data === "\n") {
+			if (data === "\r" || data === "\n" || matchesKey(data, "enter")) {
 				this.#callbacks.onPickModel?.(this.pickerSelection);
 				this.closePicker();
 				return true;
@@ -300,7 +300,7 @@ export class StudioMediaPanel extends Container {
 			return true;
 		}
 
-		if (data === "\r" || data === "\n") {
+		if (data === "\r" || data === "\n" || matchesKey(data, "enter")) {
 			const prompt = promptValue.trim();
 			if (prompt.length === 0) {
 				const selected = this.#snapshot.gallery[this.#snapshot.selectedIndex];
