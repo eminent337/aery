@@ -64,7 +64,6 @@ import { MediaStateManager } from "../components/studio/media-state";
 import { DiffOverlayComponent } from "../components/diff-overlay";
 import { TranscriptOverlayComponent } from "../components/transcript-overlay";
 import { AeryMediaStudioOverlay } from "../components/studio/media-studio-overlay";
-import { AeryStudioOverlay } from "../components/studio/studio-overlay";
 import { ToolExecutionComponent } from "../components/tool-execution";
 import { TreeSelectorComponent } from "../components/tree-selector";
 import { UserMessageSelectorComponent } from "../components/user-message-selector";
@@ -1522,28 +1521,6 @@ export class SelectorController {
 			margin: 0,
 		});
 		this.ctx.ui.setFocus(hub);
-		this.ctx.ui.requestRender();
-	}
-
-	showStudio(): void {
-		let overlayHandle: OverlayHandle | undefined;
-
-		const done = () => {
-			overlayHandle?.hide();
-			this.ctx.ui.requestRender();
-		};
-
-		const studio = new AeryStudioOverlay();
-		studio.onClose = done;
-		studio.onRequestRender = () => this.ctx.ui.requestRender();
-
-		overlayHandle = this.ctx.ui.showOverlay(studio, {
-			anchor: "bottom-center",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
-		});
-		this.ctx.ui.setFocus(studio);
 		this.ctx.ui.requestRender();
 	}
 

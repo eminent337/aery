@@ -108,7 +108,6 @@ import type { HookEditorComponent } from "./components/hook-editor";
 import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent, HookSelectorSlider } from "./components/hook-selector";
 import { StatusLineComponent } from "./components/status-line";
-import { StudioStateManager } from "./components/studio/state.js";
 import { SubagentActivityHudComponent } from "./components/subagent-hud";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import { WelcomeComponent, type LspServerInfo as WelcomeLspServerInfo } from "./components/welcome";
@@ -669,9 +668,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Load initial todos
 		await this.#loadTodoList();
-
-		// Eagerly initialize StudioStateManager so IRC bus traffic is captured immediately
-		StudioStateManager.instance();
 
 		// Resume WhatsApp live listener automatically if the user enabled it previously
 		maybeAutoStartWhatsAppListener(path.join(getAgentDir(), "whatsapp-auth"));
@@ -3187,10 +3183,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showSkillsHub(): void {
 		this.#selectorController.showSkillsHub();
-	}
-
-	showStudio(): void {
-		this.#selectorController.showStudio();
 	}
 
 	showMediaStudio(): void {

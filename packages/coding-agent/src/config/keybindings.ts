@@ -210,8 +210,8 @@ export const KEYBINDINGS = {
 		description: "Background task or run tangential work (/tan)",
 	},
 	"app.studio.toggle": {
-		defaultKeys: ["f2", "ctrl+w"],
-		description: "Toggle Aery Studio visual multi-agent war-room overlay",
+		defaultKeys: "f2",
+		description: "Toggle Aery Media Studio (image & video generation)",
 	},
 	"app.stt.toggle": {
 		defaultKeys: "alt+h",

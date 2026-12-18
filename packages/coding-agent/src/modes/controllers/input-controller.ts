@@ -295,7 +295,7 @@ export class InputController {
 			this.ctx.editor.setCustomKeyHandler(key, () => this.ctx.showSessionObserver());
 		}
 		for (const key of this.ctx.keybindings.getKeys("app.studio.toggle")) {
-			this.ctx.editor.setCustomKeyHandler(key, () => this.ctx.showStudio());
+			this.ctx.editor.setCustomKeyHandler(key, () => this.ctx.showMediaStudio());
 		}
 
 		this.ctx.editor.onChange = (text: string) => {

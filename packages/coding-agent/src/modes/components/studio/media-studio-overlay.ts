@@ -7,8 +7,7 @@
  * StudioMediaPanel + MediaStateManager so providers/retries/rate-limits stay
  * in exactly one place; the chat tool cards are untouched.
  *
- * Contrast with AeryStudioOverlay (F2): that is the multi-agent war-room; this
- * is the media Hub the user asked for ("like settings / hub").
+ * Unified media hub surface for image and video generation (opened via `/studio` or `F2`).
  */
 
 import { spawnSync } from "node:child_process";

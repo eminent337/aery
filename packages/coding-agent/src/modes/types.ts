@@ -276,7 +276,6 @@ export interface InteractiveModeContext {
 	showPluginMarketplaceHub(initialTab?: "marketplace" | "installed" | "updates"): void;
 	showConnectHub(): void;
 	showSkillsHub(): void;
-	showStudio(): void;
 	showMediaStudio(): void;
 	showDiffOverlay(args?: string): void;
 	showTranscriptOverlay(): void;
