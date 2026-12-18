@@ -1302,7 +1302,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				}
 
 				const prompt = assemblePrompt(params);
-				const size = params.image_size ?? "1024x1024";
+				const size = resolveOpenAIImageSize(params.aspect_ratio, params.image_size) ?? "1024x1024";
 				// Request URL output: Agnes's image workers stall indefinitely when
 				// asked for base64 output (top-level response_format "b64_json" and
 				// return_base64/extra_body variants all hang; live-verified), while
@@ -1788,6 +1788,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				const requestBody = {
 					model: resolvedModel,
 					messages: [{ role: "user" as const, content: contentParts }],
+					...(params.aspect_ratio ? { image_config: { aspect_ratio: params.aspect_ratio } } : {}),
 				};
 
 				const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {

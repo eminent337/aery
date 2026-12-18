@@ -823,4 +823,50 @@ describe("enumerateImageCandidates", () => {
 		if (!savedPath) throw new Error("Expected generated image path");
 		expect(await Bun.file(savedPath).bytes()).toEqual(Buffer.from("fallback-ag-image"));
 	}, 60_000);
+
+	it("maps aspect_ratio onto pixel size for custom (Agnes) image generation", async () => {
+		const sizes: Array<unknown> = [];
+		const fetchMock: typeof fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			sizes.push(parsed.size);
+			return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("custom-ratio").toString("base64") }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const model = {
+			api: "openai-completions",
+			provider: "custom-api-apihub-agnes-ai-com-v1",
+			id: "agnes-image-2.5-flash",
+			name: "Agnes Image 2.5 Flash",
+			baseUrl: "https://apihub.agnes-ai.com/v1",
+		} as Model;
+		const ctx: CustomToolContext = {
+			sessionManager: {
+				getCwd: () => "/tmp",
+				getSessionId: () => "test-session",
+			} as unknown as ReadonlySessionManager,
+			modelRegistry: {
+				getApiKey: async () => "test-agnes-key",
+				getApiKeyForProvider: async () => undefined,
+				getProviderBaseUrl: () => undefined,
+				getAll: () => [],
+				authStorage: { hasNonEnvCredential: () => false },
+			} as unknown as ModelRegistry,
+			model,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+
+		const wide = await imageGenTool.execute("call-16x9", { subject: "landscape", aspect_ratio: "16:9" }, undefined, ctx);
+		generatedImagePaths.push(...(wide.details?.imagePaths ?? []));
+		const tall = await imageGenTool.execute("call-9x16", { subject: "portrait", aspect_ratio: "9:16" }, undefined, ctx);
+		generatedImagePaths.push(...(tall.details?.imagePaths ?? []));
+
+		expect(sizes).toEqual(["1536x1024", "1024x1536"]);
+	});
 });

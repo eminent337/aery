@@ -160,3 +160,14 @@ describe("extractPrintableText", () => {
 		expect(extractPrintableText("\x1b[97;1;229u")).toBe("å");
 	});
 });
+
+describe("matchesKey modifyOtherKeys lock bits", () => {
+	it("matches alt+letter when NumLock (131) or CapsLock (67) lock bits are set", () => {
+		setKittyProtocolActive(false);
+		expect(matchesKey("\x1b[27;131;97~", "alt+a")).toBe(true);
+		expect(matchesKey("\x1b[27;67;97~", "alt+a")).toBe(true);
+		expect(matchesKey("\x1b[27;131;100~", "alt+d")).toBe(true);
+		expect(matchesKey("\x1b[27;67;114~", "alt+r")).toBe(true);
+		expect(matchesKey("\x1b[27;131;109~", "alt+m")).toBe(true);
+	});
+});

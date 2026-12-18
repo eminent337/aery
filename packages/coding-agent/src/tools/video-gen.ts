@@ -218,6 +218,12 @@ async function submitAgnesJob(
 	if (params.duration !== undefined) {
 		body.seconds = String(params.duration);
 	}
+	if (params.ratio) {
+		body.aspect_ratio = params.ratio;
+	}
+	if (params.resolution) {
+		body.resolution = params.resolution;
+	}
 	const response = await fetch(`${baseUrl}/videos`, {
 		method: "POST",
 		headers: {
@@ -323,6 +329,12 @@ async function submitFalJob(
 	const body: Record<string, unknown> = { prompt: assembleVideoPrompt(params) };
 	if (params.duration !== undefined) {
 		body.duration = params.duration;
+	}
+	if (params.ratio) {
+		body.aspect_ratio = params.ratio;
+	}
+	if (params.resolution) {
+		body.resolution = params.resolution;
 	}
 	const response = await fetch(`${FAL_QUEUE_BASE_URL}/${model}`, {
 		method: "POST",

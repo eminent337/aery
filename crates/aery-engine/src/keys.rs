@@ -647,8 +647,9 @@ fn matches_key_inner(bytes: &[u8], key_id: &str, kitty_protocol_active: bool) ->
 
 	// Parse modifyOtherKeys once.
 	let mok = parse_modify_other_keys(bytes);
-	let mok_matches =
-		|keycode: i32, m: u32| -> bool { mok.is_some_and(|(mm, kk)| kk == keycode && mm == m) };
+	let mok_matches = |keycode: i32, m: u32| -> bool {
+		mok.is_some_and(|(mm, kk)| kk == keycode && (mm & !LOCK_MASK) == (m & !LOCK_MASK))
+	};
 
 	// Named keys (case-insensitive)
 	if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc") {

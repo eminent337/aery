@@ -464,4 +464,44 @@ describe("AeryMediaStudioOverlay", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("handles NumLock modifyOtherKeys alt+a/d/r/m + F3-F6 shortcuts and keeps ratio visible at 80 cols", () => {
+		const studio = new AeryMediaStudioOverlay();
+		const mgr = MediaStateManager.instance();
+		const prevImgRatio = mgr.imageSettings.aspectRatio;
+		const prevVidDur = mgr.videoSettings.duration;
+		const prevVidRes = mgr.videoSettings.resolution;
+
+		try {
+			// NumLock + Alt modifyOtherKeys sequences
+			studio.handleInput("\x1b[27;131;97~"); // alt+a (NumLock) -> image ratio
+			expect(mgr.imageSettings.aspectRatio).not.toBe(prevImgRatio);
+			const out80 = plain(studio.render(80));
+			expect(out80).toContain(`ratio ${mgr.imageSettings.aspectRatio}`);
+			expect(out80).toContain(`Aspect ratio: ${mgr.imageSettings.aspectRatio}`);
+
+			studio.handleInput("\t"); // switch to video mode
+			studio.handleInput("\x1b[27;131;100~"); // alt+d (NumLock) -> duration
+			studio.handleInput("\x1b[27;131;114~"); // alt+r (NumLock) -> resolution
+			expect(mgr.videoSettings.duration).not.toBe(prevVidDur);
+			expect(mgr.videoSettings.resolution).not.toBe(prevVidRes);
+			const vidOut80 = plain(studio.render(80));
+			expect(vidOut80).toContain(`len ${mgr.videoSettings.duration}s`);
+			expect(vidOut80).toContain(`res ${mgr.videoSettings.resolution}`);
+
+			// alt+m (NumLock) opens model picker, Esc closes it
+			studio.handleInput("\x1b[27;131;109~");
+			expect(studio.isPickerOpen).toBe(true);
+			studio.handleInput("\x1b");
+			expect(studio.isPickerOpen).toBe(false);
+
+			// Function key alias F4 cycles video ratio
+			const beforeF4 = mgr.videoSettings.ratio;
+			studio.handleInput("\x1bOS"); // F4 (SS3)
+			expect(mgr.videoSettings.ratio).not.toBe(beforeF4);
+		} finally {
+			mgr.setStatusMessage(undefined);
+			studio.dispose();
+		}
+	});
 });

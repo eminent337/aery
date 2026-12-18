@@ -18,7 +18,9 @@ import {
 	Image,
 	ImageProtocol,
 	Input,
+	type KeyId,
 	matchesKey,
+	parseKey,
 	TERMINAL,
 	truncateToWidth,
 	visibleWidth,
@@ -337,16 +339,36 @@ export class AeryMediaStudioOverlay extends Container {
 		}
 	}
 
-	/** alt+m: enumerate live candidates and open the in-panel model picker. */
+	#matchesAlt(data: string, letter: string): boolean {
+		const lower = letter.toLowerCase();
+		const upper = letter.toUpperCase();
+		if (data === `\x1b${lower}` || data === `\x1b${upper}`) {
+			return true;
+		}
+		if (matchesKey(data, `alt+${lower}` as KeyId) || matchesKey(data, `alt+shift+${lower}` as KeyId)) {
+			return true;
+		}
+		const parsed = parseKey(data)?.toLowerCase();
+		return parsed === `alt+${lower}` || parsed === `alt+shift+${lower}`;
+	}
+
+	/** alt+m / F3: enumerate live candidates and open the in-panel model picker. */
 	async #openModelPicker(): Promise<void> {
 		if (this.#enumerating) return;
 		if (this.#mediaPanel.isPickerOpen) {
 			this.#mediaPanel.closePicker();
+			const snap = MediaStateManager.instance().getSnapshot();
+			const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
+			if (this.#viewMode === "create" && !this.#videoPlayer) {
+				this.#loadPreview(selected);
+			}
 			this.onRequestRender?.();
 			return;
 		}
+		this.#deleteHeroKittyPlacement();
 		const kind = this.#mediaPanel.getMode();
-		const spec = MediaStateManager.instance().getContextSpec();
+		const mgr = MediaStateManager.instance();
+		const spec = mgr.getContextSpec();
 		if (!spec) {
 			this.#mediaPanel.openPicker(["auto (best free)"]);
 			this.onRequestRender?.();
@@ -366,8 +388,11 @@ export class AeryMediaStudioOverlay extends Container {
 			];
 			this.#mediaPanel.openPicker(items);
 			this.onRequestRender?.();
-		} catch {
-			// Enumeration is best-effort; keep the studio usable without a picker.
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			mgr.setStatusMessage(`Model list failed: ${msg}`);
+			this.#mediaPanel.openPicker(["auto (best free)"]);
+			this.onRequestRender?.();
 		} finally {
 			this.#enumerating = false;
 		}
@@ -589,14 +614,14 @@ export class AeryMediaStudioOverlay extends Container {
 			const s = mgr.imageSettings;
 			const model = s.model ?? "auto (best free)";
 			const ratio = s.aspectRatio ?? "default";
-			return `model: ${model} · ratio ${ratio}`;
+			return `ratio ${ratio} · model: ${model}`;
 		}
 		const s = mgr.videoSettings;
 		const model = s.model ?? "auto (best free)";
 		const ratio = s.ratio ?? "default";
 		const len = s.duration === undefined ? "—" : `${s.duration}s`;
 		const res = s.resolution ?? "—";
-		return `model: ${model} · ratio ${ratio} · len ${len} · res ${res}`;
+		return `ratio ${ratio} · len ${len} · res ${res} · model: ${model}`;
 	}
 
 	/**
@@ -637,16 +662,24 @@ export class AeryMediaStudioOverlay extends Container {
 		const imageTab = this.#viewMode === "create" && mode === "image" ? "[● Image]" : "(  Image )";
 		const videoTab = this.#viewMode === "create" && mode === "video" ? "[● Video]" : "(  Video )";
 		const historyTab =
-			this.#viewMode === "history" ? `[● History · ${gallery.length}]` : `( History · ${gallery.length} )`;
+			this.#viewMode === "history" ? `[● History · ${gallery.length}]` : `(History · ${gallery.length})`;
 		const settingsText =
 			this.#viewMode === "history"
 				? `filter: ${this.#historyFilter} · sort: ${this.#historySort}`
 				: this.#headerSettingsSummary(mode);
 		const titleStr = `╭─ ${theme.bold(theme.fg("accent", "✦ Aery Media Studio"))} `;
-		const titleFill = Math.max(0, w - visibleWidth(titleStr) - 1);
+		const rightTag = ` ${historyTab} ─╮`;
+		const dashCount = w - visibleWidth(titleStr) - visibleWidth(rightTag);
+		const topBorder =
+			dashCount >= 1
+				? theme.fg("border", `${titleStr}${"─".repeat(dashCount)}${rightTag}`)
+				: theme.fg(
+						"border",
+						`${titleStr}${"─".repeat(Math.max(1, w - visibleWidth(titleStr) - 1))}╮`,
+					);
 		const headerRows = [
-			theme.fg("border", `${titleStr}${theme.fg("border", "─".repeat(titleFill))}╮`),
-			boxRow(`  ${theme.bold(theme.fg("accent", "✦ Generate"))}   ${imageTab}  ${videoTab}  ${historyTab}   ${settingsText}`),
+			topBorder,
+			boxRow(`  ${imageTab}  ${videoTab}   ${settingsText}`),
 			dividerRow(),
 		];
 
@@ -748,7 +781,9 @@ export class AeryMediaStudioOverlay extends Container {
 						? "  [↑/↓] move · [enter] preview · [f] filter · [t] sort · [s] save dir · [d] delete · [n] new · [esc] back"
 						: this.#videoPlayer
 							? "  [space/alt+p] play/pause · [[/]] seek · [alt+s] save · [alt+o] mpv · [alt+x] stop · [esc] close"
-							: "  [tab] mode · [alt+h] history · [alt+n] new · [alt+s] save · [alt+m] model · [enter] render · [esc] close";
+							: mode === "video"
+								? "  [tab] mode · [alt+a] ratio · [alt+d] len · [alt+r] res · [alt+m] model · [enter] render · [esc] close"
+								: "  [tab] mode · [alt+a] aspect · [alt+m] model · [alt+h] history · [alt+n] new · [enter] render · [esc] close";
 		bottomRows.push(boxRow(theme.fg("muted", helpBar)));
 		bottomRows.push(theme.fg("border", `╰${"─".repeat(w - 2)}╯`));
 
@@ -971,10 +1006,19 @@ export class AeryMediaStudioOverlay extends Container {
 		if (this.#mediaPanel.isPickerOpen) {
 			if (matchesKey(data, "escape") || data === "\x1b" || data === "\x1b\x1b") {
 				this.#mediaPanel.closePicker();
+				const snap = mediaManager.getSnapshot();
+				const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
+				if (this.#viewMode === "create" && !this.#videoPlayer) {
+					this.#loadPreview(selected);
+				}
 				this.onRequestRender?.();
 				return;
 			}
 			this.#mediaPanel.handleMediaKey(data);
+			if (!this.#mediaPanel.isPickerOpen && this.#viewMode === "create" && !this.#videoPlayer) {
+				const snap = mediaManager.getSnapshot();
+				this.#loadPreview(snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined);
+			}
 			this.onRequestRender?.();
 			return;
 		}
@@ -985,7 +1029,14 @@ export class AeryMediaStudioOverlay extends Container {
 				this.onClose?.();
 				return;
 			}
-			if (matchesKey(data, "escape") || data === "\x1b" || data === "\x1b\x1b" || matchesKey(data, "alt+h") || data === "h") {
+			if (
+				matchesKey(data, "escape") ||
+				data === "\x1b" ||
+				data === "\x1b\x1b" ||
+				this.#matchesAlt(data, "h") ||
+				matchesKey(data, "f7") ||
+				data === "h"
+			) {
 				this.#closeHistoryView();
 				this.onRequestRender?.();
 				return;
@@ -1053,7 +1104,7 @@ export class AeryMediaStudioOverlay extends Container {
 				}
 				return;
 			}
-			if (data === "s" || matchesKey(data, "alt+s")) {
+			if (data === "s" || this.#matchesAlt(data, "s")) {
 				this.#openSaveDock(target);
 				this.onRequestRender?.();
 				return;
@@ -1063,11 +1114,11 @@ export class AeryMediaStudioOverlay extends Container {
 				this.onRequestRender?.();
 				return;
 			}
-			if (data === "o" || matchesKey(data, "alt+o")) {
+			if (data === "o" || this.#matchesAlt(data, "o")) {
 				this.#openExternal(target);
 				return;
 			}
-			if (data === "g" || matchesKey(data, "alt+g")) {
+			if (data === "g" || this.#matchesAlt(data, "g")) {
 				if (target) {
 					this.#mediaPanel.setMode(target.kind);
 					this.#mediaPanel.setPrompt(target.prompt);
@@ -1076,7 +1127,7 @@ export class AeryMediaStudioOverlay extends Container {
 				}
 				return;
 			}
-			if (data === "n" || matchesKey(data, "alt+n")) {
+			if (data === "n" || this.#matchesAlt(data, "n")) {
 				this.#startNewCreation();
 				this.onRequestRender?.();
 				return;
@@ -1100,7 +1151,7 @@ export class AeryMediaStudioOverlay extends Container {
 		// Inline video player shortcuts when mounted.
 		const player = this.#videoPlayer;
 		if (player) {
-			if (matchesKey(data, "alt+x")) {
+			if (this.#matchesAlt(data, "x")) {
 				this.#closeVideoPlayer();
 				const snap = mediaManager.getSnapshot();
 				this.#loadPreview(snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined);
@@ -1135,17 +1186,17 @@ export class AeryMediaStudioOverlay extends Container {
 		}
 
 		// Workspace actions (History, New, Save, Delete).
-		if (matchesKey(data, "alt+h")) {
+		if (this.#matchesAlt(data, "h") || matchesKey(data, "f7")) {
 			this.#openHistoryView();
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+n")) {
+		if (this.#matchesAlt(data, "n") || matchesKey(data, "f9")) {
 			this.#startNewCreation();
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+s")) {
+		if (this.#matchesAlt(data, "s") || matchesKey(data, "f8")) {
 			this.#openSaveDock(this.#resolveActionTarget());
 			this.onRequestRender?.();
 			return;
@@ -1156,36 +1207,51 @@ export class AeryMediaStudioOverlay extends Container {
 			return;
 		}
 
-		// Studio settings alt-chords (mutates MediaStateManager directly).
-		if (matchesKey(data, "alt+a")) {
+		// Studio settings alt-chords + function key aliases (mutates MediaStateManager directly).
+		if (this.#matchesAlt(data, "a") || matchesKey(data, "f4")) {
 			if (this.#mediaPanel.getMode() === "image") {
 				this.#mediaPanel.cycleImageRatio();
 				mediaManager.cycleImageRatio();
+				mediaManager.setStatusMessage(`Aspect ratio: ${mediaManager.imageSettings.aspectRatio ?? "default"}`);
 			} else {
 				this.#mediaPanel.cycleVideoRatio();
 				mediaManager.cycleVideoRatio();
+				mediaManager.setStatusMessage(`Aspect ratio: ${mediaManager.videoSettings.ratio ?? "default"}`);
 			}
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+d")) {
+		if (this.#matchesAlt(data, "d") || matchesKey(data, "f5")) {
 			this.#mediaPanel.cycleVideoDuration();
 			mediaManager.cycleVideoDuration();
+			const dur = mediaManager.videoSettings.duration;
+			const lenText = dur === undefined ? "default" : `${dur}s`;
+			mediaManager.setStatusMessage(
+				this.#mediaPanel.getMode() === "image"
+					? `Video length: ${lenText} (press [Tab] for Video)`
+					: `Video length: ${lenText}`,
+			);
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+r")) {
+		if (this.#matchesAlt(data, "r") || matchesKey(data, "f6")) {
 			this.#mediaPanel.cycleVideoResolution();
 			mediaManager.cycleVideoResolution();
+			const res = mediaManager.videoSettings.resolution ?? "default";
+			mediaManager.setStatusMessage(
+				this.#mediaPanel.getMode() === "image"
+					? `Video resolution: ${res} (press [Tab] for Video)`
+					: `Video resolution: ${res}`,
+			);
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+m")) {
+		if (this.#matchesAlt(data, "m") || matchesKey(data, "f3")) {
 			void this.#openModelPicker();
 			this.onRequestRender?.();
 			return;
 		}
-		if (matchesKey(data, "alt+g")) {
+		if (this.#matchesAlt(data, "g")) {
 			const snap = mediaManager.getSnapshot();
 			const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
 			if (selected) {
@@ -1195,7 +1261,7 @@ export class AeryMediaStudioOverlay extends Container {
 			}
 			return;
 		}
-		if (matchesKey(data, "alt+o")) {
+		if (this.#matchesAlt(data, "o")) {
 			const snap = mediaManager.getSnapshot();
 			this.#openExternal(snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined);
 			return;

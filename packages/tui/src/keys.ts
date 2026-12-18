@@ -524,7 +524,23 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 	if ((keyId === "ctrl+enter" || keyId === "ctrl+return") && data === "\x1b[13;5~") {
 		return true;
 	}
-	return matchesKeyNative(data, keyId, kittyProtocolActive);
+	if (matchesKeyNative(data, keyId, kittyProtocolActive)) {
+		return true;
+	}
+	if (data.startsWith("\x1b[27;") && data.endsWith("~")) {
+		const parsed = parseKeyNative(data, kittyProtocolActive);
+		if (parsed) {
+			if (parsed === keyId) return true;
+			if (!keyId.toLowerCase().includes("shift+") && parsed.toLowerCase() === keyId.toLowerCase()) {
+				const modMatch = data.match(/^\x1b\[27;(\d+);/);
+				const rawMod = modMatch ? Number.parseInt(modMatch[1]!, 10) : 0;
+				if (rawMod > 0 && (((rawMod - 1) & 64) !== 0)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
 }
 
 /**

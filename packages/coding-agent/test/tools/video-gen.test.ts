@@ -400,4 +400,64 @@ describe("generate_video", () => {
 		expect(tools[0].description).toContain("- agnes — agnes-video-2.5-flash");
 		expect(tools[0].description).toContain("- agnes — agnes-video-v2.0");
 	});
+
+	it("forwards ratio and resolution in both Agnes and fal video submissions", async () => {
+		const submitBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = input.toString();
+			const method = init?.method ?? "GET";
+			if (method === "POST") {
+				submitBodies.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+				if (url.startsWith("https://apihub.agnes-ai.com")) {
+					return jsonResponse({ id: "vid_ratio_agnes" });
+				}
+				return jsonResponse({
+					request_id: "req-ratio-fal",
+					status_url: "https://queue.fal.run/fal-ai/wan-t2v/requests/req-ratio-fal/status",
+					response_url: "https://queue.fal.run/fal-ai/wan-t2v/requests/req-ratio-fal",
+				});
+			}
+			if (url.includes("/videos/vid_ratio_agnes")) {
+				return jsonResponse({ status: "completed", metadata: { url: "https://platform-outputs.agnes-ai.space/v.mp4" } });
+			}
+			if (url.endsWith("/status")) {
+				return jsonResponse({ status: "OK", response_url: "https://queue.fal.run/fal-ai/wan-t2v/requests/req-ratio-fal" });
+			}
+			if (url.endsWith("/requests/req-ratio-fal")) {
+				return jsonResponse({ video: { url: "https://v3.fal.media/files/fake/ratio.mp4" } });
+			}
+			return new Response(Buffer.from("mp4"), { status: 200, headers: { "content-type": "video/mp4" } });
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const oldPoll = process.env.AERY_VIDEO_POLL_INTERVAL_MS;
+		process.env.AERY_VIDEO_POLL_INTERVAL_MS = "10";
+		try {
+			delete Bun.env.FAL_KEY;
+			const agnesRes = await videoGenTool.execute(
+				"call-agnes-ratio",
+				{ subject: "ocean", ratio: "9:16", resolution: "1080P", duration: 5 },
+				undefined,
+				makeContext(makeRegistry(agnesModel, "test-agnes-key")),
+			);
+			generatedVideoPaths.push(...(agnesRes.details?.videoPaths ?? []));
+
+			Bun.env.FAL_KEY = "test-key:test-secret";
+			const falRes = await videoGenTool.execute(
+				"call-fal-ratio",
+				{ subject: "ocean", provider: "fal", ratio: "21:9", resolution: "768P", duration: 8 },
+				undefined,
+				makeContext(undefined),
+			);
+			generatedVideoPaths.push(...(falRes.details?.videoPaths ?? []));
+
+			expect(submitBodies).toHaveLength(2);
+			expect(submitBodies[0]?.body).toMatchObject({ aspect_ratio: "9:16", resolution: "1080P", seconds: "5" });
+			expect(submitBodies[1]?.body).toMatchObject({ aspect_ratio: "21:9", resolution: "768P", duration: 8 });
+		} finally {
+			if (oldPoll === undefined) delete process.env.AERY_VIDEO_POLL_INTERVAL_MS;
+			else process.env.AERY_VIDEO_POLL_INTERVAL_MS = oldPoll;
+		}
+	});
 });
