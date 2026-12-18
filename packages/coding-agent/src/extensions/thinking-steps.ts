@@ -190,7 +190,9 @@ function renderExpandedSteps(steps: ThinkingStep[], theme: Theme): string {
 // ──────────────────────────────────────────────────────────────────────────
 
 export function createThinkingStepsExtension(options?: ThinkingStepsExtensionOptions) {
-	const defaultMode = options?.defaultMode ?? "collapsed";
+	// Default to "off" so visible thinking blocks are never duplicated with 💭 summaries;
+	// users can still toggle anytime via `/thinking-steps [collapsed|expanded|off]`.
+	const defaultMode = options?.defaultMode ?? "off";
 
 	return function thinkingStepsExtension(api: ExtensionAPI): void {
 		let currentMode: ThinkingStepsMode = defaultMode;
