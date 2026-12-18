@@ -296,4 +296,172 @@ describe("AeryMediaStudioOverlay", () => {
 			} catch {}
 		}
 	});
+
+	it("opens History view with alt+h, filters/sorts, respects narrow width, and returns on Escape without closing studio", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-studio-hist-ui-"));
+		const mgr = MediaStateManager.instance();
+		const loadedPaths: string[] = [];
+		try {
+			const imgDir = path.join(tmpDir, "images");
+			const vidDir = path.join(tmpDir, "videos");
+			fs.mkdirSync(imgDir, { recursive: true });
+			fs.mkdirSync(vidDir, { recursive: true });
+
+			const imgPath = path.join(imgDir, "sunset.png");
+			const vidPath = path.join(vidDir, "waves.mp4");
+			fs.writeFileSync(imgPath, Buffer.alloc(2048, 3));
+			fs.writeFileSync(
+				`${imgPath}.meta.json`,
+				JSON.stringify({ prompt: "golden sunset compass", provider: "antigravity", model: "flash", timestamp: 2000 }),
+			);
+			fs.writeFileSync(vidPath, Buffer.alloc(4096, 5));
+			fs.writeFileSync(
+				`${vidPath}.meta.json`,
+				JSON.stringify({ prompt: "calm ocean clip", provider: "agnes", model: "v2.5", timestamp: 3000 }),
+			);
+			loadedPaths.push(imgPath, vidPath);
+
+			await mgr.loadGalleryFromDisk(tmpDir);
+
+			const studio = new AeryMediaStudioOverlay();
+			let closed = 0;
+			studio.onClose = () => {
+				closed++;
+			};
+
+			// Open History view via alt+h
+			studio.handleInput("\x1bh");
+			let out = plain(studio.render(110));
+			expect(out).toContain("[● History ·");
+			expect(out).toContain("[All] (Images) (Videos)");
+			expect(out).toContain("calm ocean clip");
+			expect(out).toContain("golden sunset compass");
+
+			// Narrow terminal (60 cols) never overflows and keeps exact height
+			const narrowLines = studio.render(60);
+			expect(narrowLines.length).toBe(process.stdout.rows || 40);
+			for (const l of narrowLines) {
+				expect(visibleWidth(l)).toBeLessThanOrEqual(60);
+			}
+
+			// Filter 'f' -> Images only
+			studio.handleInput("f");
+			out = plain(studio.render(110));
+			expect(out).toContain("(All) [Images] (Videos)");
+			expect(out).toContain("golden sunset compass");
+			expect(out).not.toContain("calm ocean clip");
+
+			// Sort 't' cycles newest -> oldest -> size
+			studio.handleInput("t");
+			out = plain(studio.render(110));
+			expect(out).toContain("sort: oldest");
+
+			// Escape returns to Create view without closing Studio
+			studio.handleInput("\x1b");
+			expect(closed).toBe(0);
+			expect(plain(studio.render(110))).toContain("[● Image]");
+
+			// Pressing alt+h then Enter selects item back in Create view
+			studio.handleInput("\x1bh");
+			studio.handleInput("\r");
+			expect(closed).toBe(0);
+			expect(plain(studio.render(110))).toContain("[● Image]");
+
+			studio.dispose();
+		} finally {
+			for (const p of loadedPaths) {
+				await mgr.deleteGalleryItem(p);
+			}
+			mgr.setStatusMessage(undefined);
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("supports Save-to-Dir dock, Delete confirmation dock, and Open New canvas cleanly", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-studio-ops-ui-"));
+		const exportDir = path.join(tmpDir, "saved-output");
+		const mgr = MediaStateManager.instance();
+		const loadedPaths: string[] = [];
+		try {
+			const imgDir = path.join(tmpDir, "studio", "images");
+			fs.mkdirSync(imgDir, { recursive: true });
+			const imgPath = path.join(imgDir, "hero.png");
+			const onePixelPng = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+				"base64",
+			);
+			// Pad PNG comment/trailing bytes slightly or keep > 1024 bytes so loadGalleryFromDisk loads it.
+			fs.writeFileSync(imgPath, Buffer.concat([onePixelPng, Buffer.alloc(1100, 0)]));
+			fs.writeFileSync(
+				`${imgPath}.meta.json`,
+				JSON.stringify({ prompt: "nebula lighthouse", provider: "antigravity", model: "flash", timestamp: 5000 }),
+			);
+			loadedPaths.push(imgPath);
+
+			await mgr.loadGalleryFromDisk(path.join(tmpDir, "studio"));
+			const idx = mgr.getSnapshot().gallery.findIndex(g => g.path === imgPath);
+			expect(idx).toBeGreaterThanOrEqual(0);
+			mgr.selectIndex(idx);
+
+			const studio = new AeryMediaStudioOverlay();
+			let closed = 0;
+			studio.onClose = () => {
+				closed++;
+			};
+
+			// Open Save-to-Dir dock via alt+s, cancel once with Esc, then re-open and confirm Enter
+			studio.handleInput("\x1bs");
+			expect(plain(studio.render(110))).toContain("Save Copy to Directory");
+			studio.handleInput("\x1b");
+			expect(closed).toBe(0);
+			expect(plain(studio.render(110))).not.toContain("Save Copy to Directory");
+
+			// Clear prompt and test alt+n (Open New canvas)
+			for (const ch of "draft prompt") studio.handleInput(ch);
+			expect(plain(studio.render(110))).toContain("prompt > draft prompt");
+			studio.handleInput("\x1bn");
+			const newOut = plain(studio.render(110));
+			expect(newOut).toContain("prompt > ▊");
+			expect(newOut).toContain("Started new canvas");
+			expect(closed).toBe(0);
+
+			// Jump back to History, save item to exportDir, then test Delete confirm (n cancels, y deletes)
+			studio.handleInput("\x1bh");
+			const histLines = plain(studio.render(110));
+			expect(histLines).toContain("nebula lighthouse");
+
+			// Open Save dock in History view ('s'), replace path with exportDir using ctrl+u then typing
+			studio.handleInput("s");
+			expect(plain(studio.render(110))).toContain("Save Copy to Directory");
+			studio.handleInput("\x15"); // ctrl+u clears prefilled input
+			for (const ch of exportDir) studio.handleInput(ch);
+			studio.handleInput("\r");
+			await Bun.sleep(60);
+
+			const exportedFile = path.join(exportDir, "nebula-lighthouse.png");
+			expect(fs.existsSync(exportedFile)).toBe(true);
+			expect(plain(studio.render(110))).toContain("Saved →");
+
+			// Open Delete confirm ('d'), cancel with 'n' (file stays on disk)
+			studio.handleInput("d");
+			expect(plain(studio.render(110))).toContain("Confirm Delete");
+			studio.handleInput("n");
+			expect(fs.existsSync(imgPath)).toBe(true);
+
+			// Open Delete confirm ('d'), confirm with 'y' (file unlinked from disk)
+			studio.handleInput("d");
+			studio.handleInput("y");
+			await Bun.sleep(60);
+			expect(fs.existsSync(imgPath)).toBe(false);
+			expect(mgr.getSnapshot().gallery.some(g => g.path === imgPath)).toBe(false);
+
+			studio.dispose();
+		} finally {
+			for (const p of loadedPaths) {
+				await mgr.deleteGalleryItem(p);
+			}
+			mgr.setStatusMessage(undefined);
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

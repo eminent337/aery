@@ -48,4 +48,6 @@ export interface MediaGalleryItem {
 	model: string;
 	prompt: string;
 	timestamp: number;
+	/** File size in bytes when read from or written to disk. */
+	sizeBytes?: number;
 }

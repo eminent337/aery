@@ -10,6 +10,7 @@ const { MediaStateManager } = await import("@aryee337/aery/modes/components/stud
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { ModelRegistry } from "@aryee337/aery/config/model-registry";
 import type { Model } from "@aryee337/aery-ai";
 
@@ -275,4 +276,99 @@ describe("MediaStateManager", () => {
 
 		await fs.rm(entry.path, { force: true });
 	}, 10_000);
+
+	it("saveGalleryItemToDir exports clean slug filename, avoids overwrite, and remembers lastExportDir", async () => {
+		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "aery-studio-save-"));
+		try {
+			const studioDir = path.join(tmpRoot, "studio");
+			const imgDir = path.join(studioDir, "images");
+			const exportDir = path.join(tmpRoot, "exports", "nested");
+			await fs.mkdir(imgDir, { recursive: true });
+
+			const srcImg = path.join(imgDir, "2026-12-18T12-00-00Z.png");
+			await fs.writeFile(srcImg, Buffer.alloc(2048, 42));
+			await fs.writeFile(
+				`${srcImg}.meta.json`,
+				JSON.stringify({ prompt: "Golden Compass!!", provider: "antigravity", model: "flash", timestamp: 1000 }),
+			);
+
+			await manager.loadGalleryFromDisk(studioDir);
+			const item = manager.getSnapshot().gallery[0];
+			expect(item).toBeDefined();
+
+			const first = await manager.saveGalleryItemToDir(item.id, exportDir);
+			expect(first.error).toBeUndefined();
+			expect(first.savedPath).toBe(path.join(exportDir, "golden-compass.png"));
+			expect(manager.lastExportDir).toBe(exportDir);
+			expect(manager.getSnapshot().statusMessage).toContain("Saved →");
+			expect(await Bun.file(first.savedPath!).bytes()).toEqual(Buffer.alloc(2048, 42));
+
+			const second = await manager.saveGalleryItemToDir(item.id, exportDir);
+			expect(second.savedPath).toBe(path.join(exportDir, "golden-compass-2.png"));
+		} finally {
+			await fs.rm(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("deleteGalleryItem removes file, sidecar, and adjusts selectedIndex", async () => {
+		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "aery-studio-del-"));
+		try {
+			const imgDir = path.join(tmpRoot, "images");
+			await fs.mkdir(imgDir, { recursive: true });
+
+			const firstImg = path.join(imgDir, "a.png");
+			const secondImg = path.join(imgDir, "b.png");
+			await fs.writeFile(firstImg, Buffer.alloc(2048, 1));
+			await fs.writeFile(`${firstImg}.meta.json`, JSON.stringify({ prompt: "older", timestamp: 1000 }));
+			await fs.writeFile(secondImg, Buffer.alloc(2048, 2));
+			await fs.writeFile(`${secondImg}.meta.json`, JSON.stringify({ prompt: "newer", timestamp: 2000 }));
+
+			await manager.loadGalleryFromDisk(tmpRoot);
+			expect(manager.getSnapshot().gallery).toHaveLength(2);
+			expect(manager.getSnapshot().selectedIndex).toBe(0);
+
+			const newest = manager.getSnapshot().gallery[0];
+			const res = await manager.deleteGalleryItem(newest.id);
+			expect(res.deleted).toBe(true);
+			expect(manager.getSnapshot().gallery).toHaveLength(1);
+			expect(manager.getSnapshot().selectedIndex).toBe(0);
+			expect(await fs.stat(secondImg).catch(() => null)).toBeNull();
+			expect(await fs.stat(`${secondImg}.meta.json`).catch(() => null)).toBeNull();
+
+			const remaining = manager.getSnapshot().gallery[0];
+			await manager.deleteGalleryItem(remaining.id);
+			expect(manager.getSnapshot().gallery).toHaveLength(0);
+			expect(manager.getSnapshot().selectedIndex).toBe(-1);
+		} finally {
+			await fs.rm(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("startNew clears selectedIndex to -1 and moveSelection resumes from bounds", async () => {
+		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "aery-studio-new-"));
+		try {
+			const imgDir = path.join(tmpRoot, "images");
+			await fs.mkdir(imgDir, { recursive: true });
+			const imgA = path.join(imgDir, "a.png");
+			const imgB = path.join(imgDir, "b.png");
+			await fs.writeFile(imgA, Buffer.alloc(2048, 1));
+			await fs.writeFile(imgB, Buffer.alloc(2048, 2));
+			await fs.writeFile(`${imgA}.meta.json`, JSON.stringify({ prompt: "one", timestamp: 1000 }));
+			await fs.writeFile(`${imgB}.meta.json`, JSON.stringify({ prompt: "two", timestamp: 2000 }));
+
+			await manager.loadGalleryFromDisk(tmpRoot);
+			expect(manager.getSnapshot().selectedIndex).toBe(0);
+
+			manager.startNew();
+			expect(manager.getSnapshot().selectedIndex).toBe(-1);
+			expect(manager.getSnapshot().statusMessage).toBe("Started new canvas");
+
+			manager.moveSelection(1);
+			expect(manager.getSnapshot().selectedIndex).toBe(0);
+			manager.selectIndex(1);
+			expect(manager.getSnapshot().selectedIndex).toBe(1);
+		} finally {
+			await fs.rm(tmpRoot, { recursive: true, force: true });
+		}
+	});
 });

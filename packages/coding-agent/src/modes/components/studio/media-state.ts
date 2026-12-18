@@ -45,6 +45,7 @@ export interface MediaContextSpec {
 }
 
 export class MediaStateManager {
+	static readonly MAX_GALLERY_ITEMS = 200;
 	static #instance?: MediaStateManager;
 
 	static instance(): MediaStateManager {
@@ -62,6 +63,7 @@ export class MediaStateManager {
 	#running = false;
 	#nextJobId = 1;
 	#statusMessage?: string;
+	#lastExportDir?: string;
 
 	subscribe(fn: () => void): () => void {
 		this.#listeners.add(fn);
@@ -89,6 +91,17 @@ export class MediaStateManager {
 	/** Live-session context spec (model registry etc.) for candidate enumeration. */
 	getContextSpec(): MediaContextSpec | undefined {
 		return this.#contextSpec;
+	}
+
+	/** Last directory used when exporting a gallery file via saveGalleryItemToDir. */
+	get lastExportDir(): string | undefined {
+		return this.#lastExportDir;
+	}
+
+	/** Set or clear the status banner message and notify listeners. */
+	setStatusMessage(message: string | undefined): void {
+		this.#statusMessage = message;
+		this.#notify();
 	}
 
 	/** Static label for a job status (Record lookup, no dynamic Set needed). */
@@ -239,14 +252,129 @@ export class MediaStateManager {
 		}
 	}
 
+	/** Jump directly to a gallery index (-1 clears selection back to blank canvas). */
+	selectIndex(index: number): void {
+		const next = index < 0 || this.#gallery.length === 0 ? -1 : Math.min(index, this.#gallery.length - 1);
+		if (next !== this.#selectedIndex) {
+			this.#selectedIndex = next;
+			this.#notify();
+		}
+	}
+
+	/** Reset preview selection to blank canvas for a fresh creation without discarding history. */
+	startNew(): void {
+		this.#selectedIndex = -1;
+		this.#statusMessage = "Started new canvas";
+		this.#notify();
+	}
+
 	/** Move the gallery selection by ±1 (arrow keys). */
 	moveSelection(delta: number): void {
 		if (this.#gallery.length === 0) return;
+		if (this.#selectedIndex < 0) {
+			this.#selectedIndex = delta >= 0 ? 0 : this.#gallery.length - 1;
+			this.#notify();
+			return;
+		}
 		const max = this.#gallery.length - 1;
 		const next = Math.min(Math.max(this.#selectedIndex + delta, 0), max);
 		if (next !== this.#selectedIndex) {
 			this.#selectedIndex = next;
 			this.#notify();
+		}
+	}
+
+	/**
+	 * Permanently delete a saved gallery file (and its .meta.json sidecar) from disk
+	 * and remove it from the in-memory gallery.
+	 */
+	async deleteGalleryItem(idOrPath: string): Promise<{ deleted: boolean; path?: string; error?: string }> {
+		const idx = this.#gallery.findIndex(item => item.id === idOrPath || item.path === idOrPath);
+		if (idx < 0) {
+			return { deleted: false, error: "Item not found" };
+		}
+		const item = this.#gallery[idx];
+		try {
+			await fs.unlink(item.path);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "ENOENT") {
+				const msg = error instanceof Error ? error.message : String(error);
+				this.#statusMessage = `Delete failed: ${msg}`;
+				this.#notify();
+				return { deleted: false, error: msg };
+			}
+		}
+		await fs.unlink(`${item.path}.meta.json`).catch(() => {});
+
+		this.#gallery.splice(idx, 1);
+		if (this.#gallery.length === 0) {
+			this.#selectedIndex = -1;
+		} else if (this.#selectedIndex >= this.#gallery.length) {
+			this.#selectedIndex = this.#gallery.length - 1;
+		} else if (idx < this.#selectedIndex) {
+			this.#selectedIndex = Math.max(0, this.#selectedIndex - 1);
+		}
+		this.#statusMessage = `Deleted ${path.basename(item.path)}`;
+		this.#notify();
+		return { deleted: true, path: item.path };
+	}
+
+	/**
+	 * Copy a gallery item into a user-specified directory with a clean prompt-slug
+	 * filename (disambiguating collisions with -2, -3, ...).
+	 */
+	async saveGalleryItemToDir(idOrPath: string, targetDir: string): Promise<{ savedPath?: string; error?: string }> {
+		const item = this.#gallery.find(entry => entry.id === idOrPath || entry.path === idOrPath);
+		if (!item) {
+			return { error: "Item not found" };
+		}
+		try {
+			const raw = targetDir.trim();
+			const baseCwd = this.#contextSpec?.cwd || process.cwd();
+			const home = os.homedir();
+			let expanded = raw;
+			if (raw === "~") {
+				expanded = home;
+			} else if (raw.startsWith("~/") || raw.startsWith(`~${path.sep}`)) {
+				expanded = path.join(home, raw.slice(2));
+			}
+			const resolvedDir = expanded.length === 0 ? baseCwd : path.resolve(baseCwd, expanded);
+			await fs.mkdir(resolvedDir, { recursive: true });
+
+			const ext = path.extname(item.path) || (item.kind === "image" ? ".png" : ".mp4");
+			const slug = item.prompt
+				.toLowerCase()
+				.replace(/[^a-z0-9]+/g, "-")
+				.replace(/^-+|-+$/g, "")
+				.slice(0, 48);
+			const baseName = slug || path.basename(item.path, ext) || "media";
+
+			let destPath = path.join(resolvedDir, `${baseName}${ext}`);
+			let suffix = 2;
+			while (suffix <= 999) {
+				try {
+					await fs.access(destPath);
+					destPath = path.join(resolvedDir, `${baseName}-${suffix}${ext}`);
+					suffix++;
+				} catch {
+					break;
+				}
+			}
+			if (suffix > 999) {
+				destPath = path.join(resolvedDir, `${baseName}-${Date.now()}${ext}`);
+			}
+
+			await fs.copyFile(item.path, destPath);
+			this.#lastExportDir = resolvedDir;
+			this.#statusMessage = `Saved → ${destPath}`;
+			this.#notify();
+			return { savedPath: destPath };
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			this.#statusMessage = `Save failed: ${msg}`;
+			this.#notify();
+			return { error: msg };
 		}
 	}
 
@@ -417,13 +545,16 @@ export class MediaStateManager {
 						model,
 						prompt,
 						timestamp,
+						sizeBytes: stat.size,
 					});
 				}
 			}
 			if (loaded.length === 0) return 0;
 			loaded.sort((a, b) => b.timestamp - a.timestamp);
 			const wasEmpty = this.#gallery.length === 0;
-			this.#gallery = [...this.#gallery, ...loaded].sort((a, b) => b.timestamp - a.timestamp).slice(0, 50);
+			this.#gallery = [...this.#gallery, ...loaded]
+				.sort((a, b) => b.timestamp - a.timestamp)
+				.slice(0, MediaStateManager.MAX_GALLERY_ITEMS);
 			if (wasEmpty || this.#selectedIndex < 0 || this.#selectedIndex >= this.#gallery.length) {
 				this.#selectedIndex = 0;
 			}
@@ -472,6 +603,13 @@ export class MediaStateManager {
 				// Keep the temp path if the copy fails.
 			}
 
+			let sizeBytes: number | undefined;
+			try {
+				sizeBytes = (await fs.stat(storedPath)).size;
+			} catch {
+				// Ignore stat error on fallback path.
+			}
+
 			this.#gallery.unshift({
 				id: `${job.id}:${storedPath}`,
 				kind: job.kind,
@@ -480,9 +618,12 @@ export class MediaStateManager {
 				model: job.model ?? "auto",
 				prompt: job.subject,
 				timestamp: job.finishedAt ?? Date.now(),
+				sizeBytes,
 			});
 		}
-		if (this.#gallery.length > 50) this.#gallery.length = 50;
+		if (this.#gallery.length > MediaStateManager.MAX_GALLERY_ITEMS) {
+			this.#gallery.length = MediaStateManager.MAX_GALLERY_ITEMS;
+		}
 		this.#selectedIndex = 0;
 		this.#notify();
 	}

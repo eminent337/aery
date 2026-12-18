@@ -8,6 +8,7 @@
 
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Readable } from "node:stream";
 import {
@@ -16,6 +17,7 @@ import {
 	getCellDimensions,
 	Image,
 	ImageProtocol,
+	Input,
 	matchesKey,
 	TERMINAL,
 	truncateToWidth,
@@ -52,6 +54,7 @@ export class AeryMediaStudioOverlay extends Container {
 	#mediaPanel: StudioMediaPanel;
 	#mediaUnsubscribe?: () => void;
 	#videoPlayer?: VideoPlayer;
+	#videoPlayerPath?: string;
 	#playerKeyListener?: (data: string) => { consume?: boolean } | undefined;
 	/** Cached preview Image for the currently selected gallery image or video poster. */
 	#previewImage?: Image;
@@ -65,6 +68,16 @@ export class AeryMediaStudioOverlay extends Container {
 	#lastRenderWidth = 100;
 	/** Guard so alt+m doesn't stack overlapping enumerations. */
 	#enumerating = false;
+	/** Studio workspace view: Create canvas vs organized History browser. */
+	#viewMode: "create" | "history" = "create";
+	#historyFilter: "all" | "image" | "video" = "all";
+	#historySort: "newest" | "oldest" | "size" = "newest";
+	#historyCursor = 0;
+	#historyScrollOffset = 0;
+	/** Modal bottom dock for Save-to-Dir or Delete confirmation (same 2-row height as Prompt). */
+	#activeDock: "none" | "save" | "confirm-delete" = "none";
+	#dockTarget?: MediaGalleryItem;
+	#saveDirInput = new Input();
 	onClose?: () => void;
 	onRequestRender?: () => void;
 
@@ -96,14 +109,15 @@ export class AeryMediaStudioOverlay extends Container {
 		this.#mediaUnsubscribe = mediaManager.subscribe(() => {
 			const snap = MediaStateManager.instance().getSnapshot();
 			this.#mediaPanel.updateSnapshot(snap);
-			const selected = snap.gallery[snap.selectedIndex];
-			if (!this.#videoPlayer) {
+			const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
+			if (!this.#videoPlayer && this.#viewMode === "create") {
 				this.#loadPreview(selected);
 			}
 			this.onRequestRender?.();
 		});
 
-		this.#loadPreview(mediaManager.getSnapshot().gallery[mediaManager.getSnapshot().selectedIndex]);
+		const initialSnap = mediaManager.getSnapshot();
+		this.#loadPreview(initialSnap.selectedIndex >= 0 ? initialSnap.gallery[initialSnap.selectedIndex] : undefined);
 	}
 
 	dispose(): void {
@@ -172,6 +186,7 @@ export class AeryMediaStudioOverlay extends Container {
 			enableAltRRestart: false,
 		});
 		this.#videoPlayer = player;
+		this.#videoPlayerPath = videoPath;
 		const setup = await player.start({
 			addInputListener: listener => {
 				this.#playerKeyListener = listener;
@@ -190,7 +205,123 @@ export class AeryMediaStudioOverlay extends Container {
 	#closeVideoPlayer(): void {
 		this.#videoPlayer?.close();
 		this.#videoPlayer = undefined;
+		this.#videoPlayerPath = undefined;
 		this.#playerKeyListener = undefined;
+	}
+
+	#getFilteredHistory(gallery: MediaGalleryItem[]): MediaGalleryItem[] {
+		const filtered =
+			this.#historyFilter === "all" ? [...gallery] : gallery.filter(item => item.kind === this.#historyFilter);
+		if (this.#historySort === "oldest") {
+			filtered.sort((a, b) => a.timestamp - b.timestamp);
+		} else if (this.#historySort === "size") {
+			filtered.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+		} else {
+			filtered.sort((a, b) => b.timestamp - a.timestamp);
+		}
+		return filtered;
+	}
+
+	#formatBytes(bytes?: number): string {
+		if (bytes === undefined || !Number.isFinite(bytes)) return "—";
+		if (bytes < 1024) return `${bytes} B`;
+		if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	}
+
+	#formatTimestamp(ts: number): string {
+		if (!Number.isFinite(ts)) return "—";
+		const d = new Date(ts);
+		const pad = (n: number) => String(n).padStart(2, "0");
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+	}
+
+	#invalidatePreviewCacheFor(filePath: string): void {
+		const prefix = `${filePath}@`;
+		for (const key of this.#previewCache.keys()) {
+			if (key.startsWith(prefix)) {
+				this.#previewCache.delete(key);
+			}
+		}
+		if (this.#previewPath === filePath) {
+			this.#cancelPreviewProcess();
+			this.#previewImage = undefined;
+			this.#previewPath = undefined;
+			this.#previewTargetKey = undefined;
+			this.#deleteHeroKittyPlacement();
+		}
+	}
+
+	#openHistoryView(): void {
+		this.#closeVideoPlayer();
+		this.#cancelPreviewProcess();
+		this.#deleteHeroKittyPlacement();
+		this.#viewMode = "history";
+		this.#activeDock = "none";
+		this.#dockTarget = undefined;
+
+		const snap = MediaStateManager.instance().getSnapshot();
+		const filtered = this.#getFilteredHistory(snap.gallery);
+		const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
+		const idx = selected ? filtered.findIndex(item => item.path === selected.path) : -1;
+		this.#historyCursor = idx >= 0 ? idx : 0;
+		this.#historyScrollOffset = 0;
+	}
+
+	#closeHistoryView(): void {
+		this.#viewMode = "create";
+		this.#activeDock = "none";
+		this.#dockTarget = undefined;
+		const snap = MediaStateManager.instance().getSnapshot();
+		const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
+		this.#loadPreview(selected);
+	}
+
+	#startNewCreation(): void {
+		this.#closeVideoPlayer();
+		this.#cancelPreviewProcess();
+		this.#previewImage = undefined;
+		this.#previewPath = undefined;
+		this.#previewTargetKey = undefined;
+		this.#deleteHeroKittyPlacement();
+		this.#viewMode = "create";
+		this.#activeDock = "none";
+		this.#dockTarget = undefined;
+		this.#mediaPanel.setPrompt("");
+		MediaStateManager.instance().startNew();
+	}
+
+	#openSaveDock(item: MediaGalleryItem | undefined): void {
+		const mgr = MediaStateManager.instance();
+		if (!item) {
+			mgr.setStatusMessage("No file selected to save");
+			return;
+		}
+		this.#dockTarget = item;
+		this.#activeDock = "save";
+		const defaultDir = mgr.lastExportDir ?? mgr.getContextSpec()?.cwd ?? os.homedir();
+		this.#saveDirInput.setValue(defaultDir);
+		this.#saveDirInput.handleInput("\x05");
+	}
+
+	#openDeleteDock(item: MediaGalleryItem | undefined): void {
+		if (!item) {
+			MediaStateManager.instance().setStatusMessage("No file selected to delete");
+			return;
+		}
+		this.#dockTarget = item;
+		this.#activeDock = "confirm-delete";
+	}
+
+	#resolveActionTarget(): MediaGalleryItem | undefined {
+		const snap = MediaStateManager.instance().getSnapshot();
+		if (this.#viewMode === "history") {
+			const filtered = this.#getFilteredHistory(snap.gallery);
+			if (filtered.length === 0) return undefined;
+			const cursor = Math.max(0, Math.min(this.#historyCursor, filtered.length - 1));
+			return filtered[cursor];
+		}
+		return snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
 	}
 
 	/** Open selected media externally (`mpv` for video with full audio, `xdg-open` for image). */
@@ -480,10 +611,18 @@ export class AeryMediaStudioOverlay extends Container {
 		const snap = MediaStateManager.instance().getSnapshot();
 		const mode = this.#mediaPanel.getMode();
 		const gallery = snap.gallery;
-		const selected = gallery[snap.selectedIndex];
+		const selected = snap.selectedIndex >= 0 ? gallery[snap.selectedIndex] : undefined;
+		const filteredHistory = this.#viewMode === "history" ? this.#getFilteredHistory(gallery) : [];
+		if (filteredHistory.length === 0) {
+			this.#historyCursor = 0;
+			this.#historyScrollOffset = 0;
+		} else if (this.#historyCursor >= filteredHistory.length) {
+			this.#historyCursor = filteredHistory.length - 1;
+		}
+		const historyTarget = this.#viewMode === "history" ? filteredHistory[this.#historyCursor] : undefined;
 
-		// Re-ensure preview matches current viewport dimensions when idle.
-		if (!this.#videoPlayer && selected) {
+		// Re-ensure preview matches current viewport dimensions when idle in Create view.
+		if (!this.#videoPlayer && this.#viewMode === "create" && selected) {
 			this.#loadPreview(selected);
 		}
 
@@ -495,14 +634,19 @@ export class AeryMediaStudioOverlay extends Container {
 		const dividerRow = () => theme.fg("border", `├${"─".repeat(w - 2)}┤`);
 
 		// 1. Build fixed Top Header (exact 3 rows)
-		const imageTab = mode === "image" ? "[● Image]" : "(  Image )";
-		const videoTab = mode === "video" ? "[● Video]" : "(  Video )";
-		const settingsText = this.#headerSettingsSummary(mode);
+		const imageTab = this.#viewMode === "create" && mode === "image" ? "[● Image]" : "(  Image )";
+		const videoTab = this.#viewMode === "create" && mode === "video" ? "[● Video]" : "(  Video )";
+		const historyTab =
+			this.#viewMode === "history" ? `[● History · ${gallery.length}]` : `( History · ${gallery.length} )`;
+		const settingsText =
+			this.#viewMode === "history"
+				? `filter: ${this.#historyFilter} · sort: ${this.#historySort}`
+				: this.#headerSettingsSummary(mode);
 		const titleStr = `╭─ ${theme.bold(theme.fg("accent", "✦ Aery Media Studio"))} `;
 		const titleFill = Math.max(0, w - visibleWidth(titleStr) - 1);
 		const headerRows = [
 			theme.fg("border", `${titleStr}${theme.fg("border", "─".repeat(titleFill))}╮`),
-			boxRow(`  ${theme.bold(theme.fg("accent", "✦ Generate"))}   ${imageTab}  ${videoTab}   ${settingsText}`),
+			boxRow(`  ${theme.bold(theme.fg("accent", "✦ Generate"))}   ${imageTab}  ${videoTab}  ${historyTab}   ${settingsText}`),
 			dividerRow(),
 		];
 
@@ -511,18 +655,34 @@ export class AeryMediaStudioOverlay extends Container {
 
 		// Selected Media Metadata / Filmstrip Pill (exact 2 rows)
 		bottomRows.push(dividerRow());
-		if (selected) {
+		if (this.#viewMode === "history") {
+			if (historyTarget) {
+				const icon = historyTarget.kind === "image" ? "🖼" : "🎬";
+				const metaStr = ` ${icon} ${path.basename(historyTarget.path)} · ${this.#formatBytes(historyTarget.sizeBytes)} · ${historyTarget.provider}/${historyTarget.model} · [s] save · [d] delete · [enter] preview`;
+				bottomRows.push(boxRow(theme.fg("accent", metaStr)));
+			} else {
+				const emptyMeta =
+					gallery.length > 0
+						? ` History: 0 matches for filter "${this.#historyFilter}" · press [f] to change filter`
+						: " History: empty — generated images and videos appear here";
+				bottomRows.push(boxRow(theme.fg("muted", emptyMeta)));
+			}
+		} else if (selected) {
 			const icon = selected.kind === "image" ? "🖼" : "🎬";
 			const hint =
 				selected.kind === "video"
 					? this.#videoPlayer
-						? "alt+x stop · alt+o mpv"
-						: "Enter play · alt+o mpv"
-					: "alt+o open · alt+g remix";
-			const metaStr = ` ${icon} "${selected.prompt.slice(0, 36)}" · ${selected.provider}/${selected.model} [${snap.selectedIndex + 1}/${gallery.length}] · ${hint}`;
+						? "alt+x stop · alt+s save · alt+o mpv"
+						: "Enter play · alt+s save · alt+o mpv"
+					: "alt+s save · alt+o open · alt+g remix";
+			const metaStr = ` ${icon} "${selected.prompt.slice(0, 32)}" · ${selected.provider}/${selected.model} [${snap.selectedIndex + 1}/${gallery.length}] · ${hint}`;
 			bottomRows.push(boxRow(theme.fg("accent", metaStr)));
 		} else {
-			bottomRows.push(boxRow(theme.fg("muted", " Gallery: empty — generated images and videos appear here")));
+			const blankMeta =
+				gallery.length > 0
+					? ` New Canvas · ${gallery.length} saved in gallery ([alt+h] browse history)`
+					: " Gallery: empty — generated images and videos appear here";
+			bottomRows.push(boxRow(theme.fg("muted", blankMeta)));
 		}
 
 		// Fixed 1-row Activity / Status / Error Ticker (never shifts Hero height)
@@ -533,21 +693,21 @@ export class AeryMediaStudioOverlay extends Container {
 			const qIcon = activeJob.status === "running" ? theme.fg("warning", "⚡") : theme.fg("muted", "⏳");
 			const note = activeJob.note ?? activeJob.status;
 			bottomRows.push(boxRow(` ${qIcon} ${activeJob.kind}: "${activeJob.subject.slice(0, 32)}" — ${note}`));
+		} else if (snap.statusMessage) {
+			bottomRows.push(boxRow(theme.fg("warning", ` ● ${snap.statusMessage}`)));
 		} else if (latestFailed && (!latestDone || (latestFailed.finishedAt ?? 0) >= (latestDone.finishedAt ?? 0))) {
 			bottomRows.push(
 				boxRow(theme.fg("error", ` ✗ ${latestFailed.kind} failed: ${latestFailed.error ?? "unknown error"}`)),
 			);
-		} else if (snap.statusMessage) {
-			bottomRows.push(boxRow(theme.fg("warning", ` ● ${snap.statusMessage}`)));
 		} else {
 			const emptyHint =
 				gallery.length > 0
-					? ` ● Ready · ${gallery.length} saved in gallery · ←/→ browse`
+					? ` ● Ready · ${gallery.length} saved · [alt+h] history · [alt+n] new`
 					: " ● Ready · type a prompt below and press [Enter] to render";
 			bottomRows.push(boxRow(theme.fg("dim", emptyHint)));
 		}
 
-		// Model Picker OR fixed 2-row Prompt Dock
+		// Model Picker OR fixed 2-row Prompt / Save / Confirm-Delete Dock
 		if (this.#mediaPanel.isPickerOpen) {
 			bottomRows.push(theme.fg("border", `├─ ${theme.bold("Pick Model")} ${"─".repeat(Math.max(0, w - 16))}┤`));
 			for (const pl of this.#mediaPanel.renderPickerLines()) {
@@ -557,6 +717,19 @@ export class AeryMediaStudioOverlay extends Container {
 					theme.fg("border", "│ ") + fitted + " ".repeat(Math.max(0, innerW - cleanLen)) + theme.fg("border", " │"),
 				);
 			}
+		} else if (this.#activeDock === "save") {
+			bottomRows.push(
+				theme.fg("border", `├─ ${theme.bold("Save Copy to Directory")} ${"─".repeat(Math.max(0, w - 28))}┤`),
+			);
+			const dirVal = this.#saveDirInput.getValue();
+			const targetName = path.basename(this.#dockTarget?.path ?? "");
+			bottomRows.push(boxRow(theme.bold(`  save (${targetName}) -> dir > ${dirVal}▊`)));
+		} else if (this.#activeDock === "confirm-delete") {
+			bottomRows.push(theme.fg("border", `├─ ${theme.bold("Confirm Delete")} ${"─".repeat(Math.max(0, w - 20))}┤`));
+			const targetName = path.basename(this.#dockTarget?.path ?? "");
+			bottomRows.push(
+				boxRow(theme.fg("error", `  Delete "${targetName}" permanently from disk?  [y] Delete   [n/esc] Cancel`)),
+			);
 		} else {
 			bottomRows.push(theme.fg("border", `├─ ${theme.bold("Prompt")} ${"─".repeat(Math.max(0, w - 12))}┤`));
 			const promptText = this.#mediaPanel.getPrompt();
@@ -566,9 +739,16 @@ export class AeryMediaStudioOverlay extends Container {
 
 		// Footer Help Bar (exact 3 rows)
 		bottomRows.push(dividerRow());
-		const helpBar = this.#videoPlayer
-			? "  [space/alt+p] play/pause · [ [/] /alt+←/→ ] seek · [alt+o] mpv · [alt+x] stop · [esc] close"
-			: "  [tab] mode · [alt+a] aspect · [alt+d] len · [alt+r] res · [alt+m] model · [enter] render · [esc] close";
+		const helpBar =
+			this.#activeDock === "save"
+				? "  [enter] save copy to directory · [esc] cancel · supports ~/ and relative paths"
+				: this.#activeDock === "confirm-delete"
+					? "  [y / enter] permanently delete file from disk · [n / esc] cancel"
+					: this.#viewMode === "history"
+						? "  [↑/↓] move · [enter] preview · [f] filter · [t] sort · [s] save dir · [d] delete · [n] new · [esc] back"
+						: this.#videoPlayer
+							? "  [space/alt+p] play/pause · [[/]] seek · [alt+s] save · [alt+o] mpv · [alt+x] stop · [esc] close"
+							: "  [tab] mode · [alt+h] history · [alt+n] new · [alt+s] save · [alt+m] model · [enter] render · [esc] close";
 		bottomRows.push(boxRow(theme.fg("muted", helpBar)));
 		bottomRows.push(theme.fg("border", `╰${"─".repeat(w - 2)}╯`));
 
@@ -579,8 +759,73 @@ export class AeryMediaStudioOverlay extends Container {
 		if (heroRows > 0) {
 			const contentLines: string[] = [];
 			let heroLabel = boxRow(` ${theme.bold(theme.fg("muted", "✦ Studio Canvas"))}`);
+			const remainingHeroSlots = Math.max(0, heroRows - 1);
 
-			if (this.#videoPlayer) {
+			if (this.#viewMode === "history") {
+				const allPill = this.#historyFilter === "all" ? "[All]" : "(All)";
+				const imgPill = this.#historyFilter === "image" ? "[Images]" : "(Images)";
+				const vidPill = this.#historyFilter === "video" ? "[Videos]" : "(Videos)";
+				heroLabel = boxRow(
+					` ${theme.bold(theme.fg("accent", `📂 History  ${allPill} ${imgPill} ${vidPill}`))} · sort: ${this.#historySort} · ~/.aery/studio`,
+				);
+
+				if (filteredHistory.length === 0) {
+					contentLines.push(
+						boxRow(
+							theme.fg(
+								"muted",
+								gallery.length === 0
+									? "  No creations saved yet — press [n] to create your first image or video."
+									: `  No ${this.#historyFilter} files in history — press [f] to switch filter or [n] for new.`,
+							),
+						),
+					);
+				} else {
+					const listSlots = Math.max(1, remainingHeroSlots - 1);
+					if (this.#historyCursor < this.#historyScrollOffset) {
+						this.#historyScrollOffset = this.#historyCursor;
+					} else if (this.#historyCursor >= this.#historyScrollOffset + listSlots) {
+						this.#historyScrollOffset = this.#historyCursor - listSlots + 1;
+					}
+					const maxOffset = Math.max(0, filteredHistory.length - listSlots);
+					if (this.#historyScrollOffset > maxOffset) {
+						this.#historyScrollOffset = maxOffset;
+					}
+
+					const visibleEnd = Math.min(filteredHistory.length, this.#historyScrollOffset + listSlots);
+					const showDate = w >= 72;
+					const showModel = w >= 88;
+					const reservedCols = 14 + (showDate ? 18 : 0) + (showModel ? 24 : 0);
+					const promptCols = Math.max(12, Math.min(48, w - 4 - reservedCols));
+
+					for (let i = this.#historyScrollOffset; i < visibleEnd; i++) {
+						const item = filteredHistory[i];
+						const isCur = i === this.#historyCursor;
+						const marker = isCur ? theme.fg("accent", "▶") : " ";
+						const icon = item.kind === "image" ? "🖼" : "🎬";
+						const promptClean = item.prompt.replace(/\s+/g, " ").trim();
+						const promptCol =
+							promptClean.length > promptCols
+								? `${promptClean.slice(0, Math.max(1, promptCols - 1))}…`
+								: promptClean.padEnd(promptCols, " ");
+						const datePart = showDate ? ` ${this.#formatTimestamp(item.timestamp)}` : "";
+						const modelRaw = `${item.provider}/${item.model}`.slice(0, 22).padEnd(22, " ");
+						const modelPart = showModel ? `  ${modelRaw}` : "";
+						const sizePart = `  ${this.#formatBytes(item.sizeBytes).padStart(7, " ")}`;
+						const rowText = ` ${marker} ${icon}${datePart}  ${promptCol}${modelPart}${sizePart}`;
+						contentLines.push(boxRow(isCur ? theme.bold(rowText) : rowText));
+					}
+
+					contentLines.push(
+						boxRow(
+							theme.fg(
+								"dim",
+								`  Showing ${this.#historyScrollOffset + 1}-${visibleEnd} of ${filteredHistory.length} · ${path.join(os.homedir(), ".aery", "studio")}`,
+							),
+						),
+					);
+				}
+			} else if (this.#videoPlayer) {
 				heroLabel = boxRow(` ${theme.bold(theme.fg("accent", `🎬 Playing: ${path.basename(selected?.path ?? "")}`))}`);
 				const playerLines = this.#videoPlayer.render(innerW);
 				for (const l of playerLines) {
@@ -630,15 +875,26 @@ export class AeryMediaStudioOverlay extends Container {
 			} else {
 				contentLines.push(boxRow(theme.bold(theme.fg("accent", "                 ✦ AERY TERMINAL MEDIA STUDIO ✦"))));
 				contentLines.push(boxRow(theme.fg("muted", "      Next-generation AI image & video generation in your terminal")));
-				contentLines.push(boxRow(theme.fg("dim", "        Type a prompt below and press [Enter] to generate media")));
+				contentLines.push(
+					boxRow(
+						theme.fg(
+							"dim",
+							gallery.length > 0
+								? `        Type a prompt to create new media, or press [alt+h] to browse ${gallery.length} saved`
+								: "        Type a prompt below and press [Enter] to generate media",
+						),
+					),
+				);
 			}
 
 			heroLines.push(heroLabel);
-			const remainingHeroSlots = Math.max(0, heroRows - 1);
 			if (remainingHeroSlots > 0) {
 				const clipped =
 					contentLines.length > remainingHeroSlots ? contentLines.slice(0, remainingHeroSlots) : contentLines;
-				const topPad = Math.max(0, Math.floor((remainingHeroSlots - clipped.length) / 2));
+				const topPad =
+					this.#viewMode === "create" || (this.#viewMode === "history" && filteredHistory.length === 0)
+						? Math.max(0, Math.floor((remainingHeroSlots - clipped.length) / 2))
+						: 0;
 				const bottomPad = Math.max(0, remainingHeroSlots - clipped.length - topPad);
 				for (let i = 0; i < topPad; i++) heroLines.push(emptyBoxRow());
 				heroLines.push(...clipped);
@@ -654,7 +910,64 @@ export class AeryMediaStudioOverlay extends Container {
 	}
 
 	handleInput(data: string): void {
-		// When the model picker is open, Escape cancels the picker without closing studio.
+		const mediaManager = MediaStateManager.instance();
+
+		// 1. Save-to-Directory dock has highest priority.
+		if (this.#activeDock === "save") {
+			if (matchesKey(data, "escape") || data === "\x1b" || data === "\x1b\x1b") {
+				this.#activeDock = "none";
+				this.#dockTarget = undefined;
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "\r" || data === "\n" || matchesKey(data, "enter")) {
+				const target = this.#dockTarget;
+				const dir = this.#saveDirInput.getValue();
+				this.#activeDock = "none";
+				this.#dockTarget = undefined;
+				if (target) {
+					void mediaManager.saveGalleryItemToDir(target.id, dir);
+				}
+				this.onRequestRender?.();
+				return;
+			}
+			this.#saveDirInput.handleInput(data);
+			this.onRequestRender?.();
+			return;
+		}
+
+		// 2. Delete confirmation dock requires explicit confirmation.
+		if (this.#activeDock === "confirm-delete") {
+			if (
+				matchesKey(data, "escape") ||
+				data === "\x1b" ||
+				data === "\x1b\x1b" ||
+				data === "n" ||
+				data === "N"
+			) {
+				this.#activeDock = "none";
+				this.#dockTarget = undefined;
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "y" || data === "Y" || data === "\r" || data === "\n" || matchesKey(data, "enter")) {
+				const target = this.#dockTarget;
+				this.#activeDock = "none";
+				this.#dockTarget = undefined;
+				if (target) {
+					if (this.#videoPlayer && this.#videoPlayerPath === target.path) {
+						this.#closeVideoPlayer();
+					}
+					this.#invalidatePreviewCacheFor(target.path);
+					void mediaManager.deleteGalleryItem(target.id);
+				}
+				this.onRequestRender?.();
+				return;
+			}
+			return;
+		}
+
+		// 3. Model picker modal cancels on Escape without closing studio.
 		if (this.#mediaPanel.isPickerOpen) {
 			if (matchesKey(data, "escape") || data === "\x1b" || data === "\x1b\x1b") {
 				this.#mediaPanel.closePicker();
@@ -663,6 +976,111 @@ export class AeryMediaStudioOverlay extends Container {
 			}
 			this.#mediaPanel.handleMediaKey(data);
 			this.onRequestRender?.();
+			return;
+		}
+
+		// 4. History browser mode.
+		if (this.#viewMode === "history") {
+			if (matchesKey(data, "f2") || matchesKey(data, "ctrl+c") || data === "\x03") {
+				this.onClose?.();
+				return;
+			}
+			if (matchesKey(data, "escape") || data === "\x1b" || data === "\x1b\x1b" || matchesKey(data, "alt+h") || data === "h") {
+				this.#closeHistoryView();
+				this.onRequestRender?.();
+				return;
+			}
+
+			const snap = mediaManager.getSnapshot();
+			const filtered = this.#getFilteredHistory(snap.gallery);
+			if (filtered.length > 0 && this.#historyCursor >= filtered.length) {
+				this.#historyCursor = filtered.length - 1;
+			}
+			const target = filtered[this.#historyCursor];
+
+			if (matchesKey(data, "up") || data === "k") {
+				if (filtered.length > 0) {
+					this.#historyCursor = Math.max(0, this.#historyCursor - 1);
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (matchesKey(data, "down") || data === "j") {
+				if (filtered.length > 0) {
+					this.#historyCursor = Math.min(filtered.length - 1, this.#historyCursor + 1);
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (matchesKey(data, "pageUp")) {
+				if (filtered.length > 0) {
+					this.#historyCursor = Math.max(0, this.#historyCursor - 8);
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (matchesKey(data, "pageDown")) {
+				if (filtered.length > 0) {
+					this.#historyCursor = Math.min(filtered.length - 1, this.#historyCursor + 8);
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (data === "f" || matchesKey(data, "tab")) {
+				const filters = ["all", "image", "video"] as const;
+				this.#historyFilter = filters[(filters.indexOf(this.#historyFilter) + 1) % filters.length];
+				this.#historyCursor = 0;
+				this.#historyScrollOffset = 0;
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "t") {
+				const sorts = ["newest", "oldest", "size"] as const;
+				this.#historySort = sorts[(sorts.indexOf(this.#historySort) + 1) % sorts.length];
+				this.#historyCursor = 0;
+				this.#historyScrollOffset = 0;
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "\r" || data === "\n" || matchesKey(data, "enter")) {
+				if (target) {
+					const idx = snap.gallery.findIndex(item => item.id === target.id || item.path === target.path);
+					if (idx >= 0) {
+						mediaManager.selectIndex(idx);
+					}
+					this.#closeHistoryView();
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (data === "s" || matchesKey(data, "alt+s")) {
+				this.#openSaveDock(target);
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "d" || matchesKey(data, "delete") || matchesKey(data, "backspace")) {
+				this.#openDeleteDock(target);
+				this.onRequestRender?.();
+				return;
+			}
+			if (data === "o" || matchesKey(data, "alt+o")) {
+				this.#openExternal(target);
+				return;
+			}
+			if (data === "g" || matchesKey(data, "alt+g")) {
+				if (target) {
+					this.#mediaPanel.setMode(target.kind);
+					this.#mediaPanel.setPrompt(target.prompt);
+					this.#closeHistoryView();
+					this.onRequestRender?.();
+				}
+				return;
+			}
+			if (data === "n" || matchesKey(data, "alt+n")) {
+				this.#startNewCreation();
+				this.onRequestRender?.();
+				return;
+			}
 			return;
 		}
 
@@ -684,8 +1102,8 @@ export class AeryMediaStudioOverlay extends Container {
 		if (player) {
 			if (matchesKey(data, "alt+x")) {
 				this.#closeVideoPlayer();
-				const snap = MediaStateManager.instance().getSnapshot();
-				this.#loadPreview(snap.gallery[snap.selectedIndex]);
+				const snap = mediaManager.getSnapshot();
+				this.#loadPreview(snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined);
 				this.onRequestRender?.();
 				return;
 			}
@@ -716,7 +1134,27 @@ export class AeryMediaStudioOverlay extends Container {
 			}
 		}
 
-		const mediaManager = MediaStateManager.instance();
+		// Workspace actions (History, New, Save, Delete).
+		if (matchesKey(data, "alt+h")) {
+			this.#openHistoryView();
+			this.onRequestRender?.();
+			return;
+		}
+		if (matchesKey(data, "alt+n")) {
+			this.#startNewCreation();
+			this.onRequestRender?.();
+			return;
+		}
+		if (matchesKey(data, "alt+s")) {
+			this.#openSaveDock(this.#resolveActionTarget());
+			this.onRequestRender?.();
+			return;
+		}
+		if (matchesKey(data, "alt+delete") || (this.#mediaPanel.getPrompt().length === 0 && matchesKey(data, "delete"))) {
+			this.#openDeleteDock(this.#resolveActionTarget());
+			this.onRequestRender?.();
+			return;
+		}
 
 		// Studio settings alt-chords (mutates MediaStateManager directly).
 		if (matchesKey(data, "alt+a")) {
@@ -749,7 +1187,7 @@ export class AeryMediaStudioOverlay extends Container {
 		}
 		if (matchesKey(data, "alt+g")) {
 			const snap = mediaManager.getSnapshot();
-			const selected = snap.gallery[snap.selectedIndex];
+			const selected = snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined;
 			if (selected) {
 				this.#mediaPanel.setMode(selected.kind);
 				this.#mediaPanel.setPrompt(selected.prompt);
@@ -759,7 +1197,7 @@ export class AeryMediaStudioOverlay extends Container {
 		}
 		if (matchesKey(data, "alt+o")) {
 			const snap = mediaManager.getSnapshot();
-			this.#openExternal(snap.gallery[snap.selectedIndex]);
+			this.#openExternal(snap.selectedIndex >= 0 ? snap.gallery[snap.selectedIndex] : undefined);
 			return;
 		}
 
