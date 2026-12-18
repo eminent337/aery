@@ -140,6 +140,33 @@ interface TabApi {
 	importCookies(cookies: ImportedBrowserCookie[]): Promise<{ imported: number }>;
 }
 
+const NETWORK_IDLE_CAP_MS = 10_000;
+
+async function navigateWithBoundedNetworkIdle(
+	page: Page,
+	url: string,
+	waitUntil: "load" | "domcontentloaded" | "networkidle0" | "networkidle2",
+	timeoutMs: number,
+): Promise<void> {
+	const isNetworkIdle = waitUntil === "networkidle0" || waitUntil === "networkidle2";
+	const effectiveTimeout = isNetworkIdle ? Math.min(timeoutMs, NETWORK_IDLE_CAP_MS) : timeoutMs;
+	try {
+		await page.goto(url, { waitUntil, timeout: effectiveTimeout });
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (!isNetworkIdle || !/timeout/i.test(msg)) {
+			throw err;
+		}
+		// Persistent analytics/ad/WS connections prevent networkidle from settling;
+		// if DOM already reached interactive/complete, continue cleanly instead of hanging.
+		const readyState = await page.evaluate(() => document.readyState).catch(() => "loading");
+		if (readyState === "interactive" || readyState === "complete") {
+			return;
+		}
+		await page.goto(url, { waitUntil: "domcontentloaded", timeout: Math.min(timeoutMs, 10_000) });
+	}
+}
+
 function normalizeSelector(selector: string): string {
 	if (!selector) return selector;
 	if (selector.startsWith("p-") && !LEGACY_SELECTOR_PREFIXES.some(prefix => selector.startsWith(prefix))) {
@@ -486,11 +513,7 @@ export class WorkerCore {
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
 				if (payload.url) {
 					assertSafeBrowserUrl(payload.url);
-					await this.#page.goto(payload.url, {
-						// Default to "load" because dev servers with HMR/WS never reach networkidle.
-						waitUntil: payload.waitUntil ?? "load",
-						timeout: payload.timeoutMs,
-					});
+					await navigateWithBoundedNetworkIdle(this.#page, payload.url, payload.waitUntil ?? "load", payload.timeoutMs);
 					assertSafeBrowserUrl(this.#page.url());
 				}
 			} else {
@@ -699,8 +722,7 @@ export class WorkerCore {
 				assertSafeBrowserUrl(url);
 				this.#clearElementCache();
 				await untilAborted(signal, () =>
-					// Default to "load" because dev servers with HMR/WS never reach networkidle.
-					page.goto(url, { waitUntil: opts?.waitUntil ?? "load", timeout: timeoutMs }),
+					navigateWithBoundedNetworkIdle(page, url, opts?.waitUntil ?? "load", timeoutMs),
 				);
 				assertSafeBrowserUrl(page.url());
 			},

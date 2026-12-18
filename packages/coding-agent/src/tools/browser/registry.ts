@@ -25,6 +25,7 @@ export interface BrowserHandle {
 }
 
 const browsers = new Map<string, BrowserHandle>();
+const pendingDisposals = new Map<string, Promise<void>>();
 
 function browserKey(kind: BrowserKind): string {
 	switch (kind.kind) {
@@ -46,6 +47,10 @@ export interface AcquireBrowserOptions {
 
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
 	const key = browserKey(kind);
+	const inFlightDisposal = pendingDisposals.get(key);
+	if (inFlightDisposal) {
+		await inFlightDisposal.catch(() => undefined);
+	}
 	const existing = browsers.get(key);
 	if (existing) {
 		if (existing.browser.connected) return existing;
@@ -162,7 +167,13 @@ export async function releaseBrowser(handle: BrowserHandle, opts: { kill: boolea
 	handle.refCount = Math.max(0, handle.refCount - 1);
 	if (handle.refCount === 0) {
 		browsers.delete(handle.key);
-		await disposeBrowserHandle(handle, opts);
+		const disposal = disposeBrowserHandle(handle, opts).finally(() => {
+			if (pendingDisposals.get(handle.key) === disposal) {
+				pendingDisposals.delete(handle.key);
+			}
+		});
+		pendingDisposals.set(handle.key, disposal);
+		await disposal;
 	}
 }
 
