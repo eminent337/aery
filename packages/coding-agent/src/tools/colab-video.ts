@@ -231,7 +231,7 @@ function extractLatestProgressLine(tail: string): string | undefined {
 }
 
 function assertNotAuthExpiredError(message: string): void {
-	if (/sign in|login|auth|captcha|2fa|two-factor|verification/i.test(message)) {
+	if (/sign in|signed in|logged in|expired|login|auth|captcha|2fa|two-factor|verification/i.test(message)) {
 		throw new Error(`Colab authentication expired or requires login. Run colab(action="connect") first. (${message})`);
 	}
 }

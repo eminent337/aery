@@ -110,15 +110,22 @@ async function tryAttachExistingColabBrowser(profileDir: string): Promise<Browse
 	const raw = fs.readFileSync(portFile, "utf8");
 	const browserWSEndpoint = parseDevToolsActivePort(raw);
 	if (!browserWSEndpoint) return null;
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const puppeteer = await loadPuppeteer();
-		return await puppeteer.connect({
+		const connectPromise = puppeteer.connect({
 			browserWSEndpoint,
 			defaultViewport: { width: 1366, height: 860 },
 			protocolTimeout: 60_000,
 		});
+		const timeoutPromise = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(new Error("Timed out attaching to existing Colab browser")), 5_000);
+		});
+		return await Promise.race([connectPromise, timeoutPromise]);
 	} catch {
 		return null;
+	} finally {
+		if (timer) clearTimeout(timer);
 	}
 }
 
@@ -242,6 +249,34 @@ async function assertColabReady(page: Page): Promise<void> {
 	const url = page.url();
 	if (/accounts\.google\.com\/(v3\/signin|ServiceLogin|signin)/i.test(url)) {
 		throw new Error("Google Colab session expired or not signed in. Run colab(action='connect') to sign in.");
+	}
+	if (/colab\.research\.google\.com/i.test(url) && !(await hasColabGoogleSession(page))) {
+		throw new Error("Google Colab session expired or not signed in. Run colab(action='connect') to sign in.");
+	}
+	const dialogs = await getVisibleColabDialogText(page);
+	if (dialogs.some(d => /google sign-in required|must be logged in with a google account/i.test(d))) {
+		throw new Error("Google Colab session expired or not signed in. Run colab(action='connect') to sign in.");
+	}
+	if (/colab\.research\.google\.com/i.test(url)) {
+		const signedOutUi = await page
+			.evaluate(() => {
+				const doc = document as any;
+				const hasAccountAvatar = Boolean(doc.querySelector('a[aria-label*="@"], button[aria-label*="@"]'));
+				if (hasAccountAvatar) return false;
+				const signInLink = doc.querySelector(
+					'a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/v3/signin"]',
+				);
+				if (signInLink) {
+					const r = signInLink.getBoundingClientRect?.();
+					if (r && r.width > 0 && r.height > 0) return true;
+				}
+				const bodyText = String(doc.body?.innerText ?? "");
+				return /google sign-in required|must be logged in with a google account/i.test(bodyText);
+			})
+			.catch(() => false);
+		if (signedOutUi) {
+			throw new Error("Google Colab session expired or not signed in. Run colab(action='connect') to sign in.");
+		}
 	}
 }
 
@@ -628,6 +663,7 @@ async function approveColabMcpConsentDialog(
 	let lastClickAt = 0;
 
 	while (!bridge.isConnected && Date.now() < deadline) {
+		await assertColabReady(page);
 		await dismissColabDialogsIfPresent(page);
 		if (Date.now() - lastClickAt >= 2_500) {
 			const shouldDomFallback = lastClickAt > 0;
@@ -786,6 +822,7 @@ export async function connectColabMcp(options: {
 				await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
 			}
 			await page.goto(attachUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+			await assertColabReady(page);
 			await approveColabMcpConsentDialog(page, bridge, timeoutMs);
 			const serverInfo = await bridge.initialize(timeoutMs);
 			const tools = await bridge.listTools(true, timeoutMs);
