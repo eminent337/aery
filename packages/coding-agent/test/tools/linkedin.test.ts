@@ -4,12 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	attachImagesToLinkedInComposer,
+	attachMediaToLinkedInComposer,
 	buildDateCandidateValues,
 	clearLinkedInAuth,
 	clearStaleLinkedInLock,
 	getLinkedInAuthStatus,
 	LINKEDIN_MAX_POST_IMAGES,
 	validateLinkedInImagePaths,
+	validateLinkedInVideoPath,
 } from "@aryee337/aery/connectors/linkedin-browser";
 import { LinkedInTool } from "@aryee337/aery/tools/linkedin";
 
@@ -405,9 +407,9 @@ describe("LinkedInTool & connector auth", () => {
 			},
 		} as any;
 
-		// Rejects empty post (neither text nor image) before prompting
+		// Rejects empty post (neither text nor media) before prompting
 		await expect(tool.execute("img0", { action: "create_post" }, undefined, undefined, denyContext)).rejects.toThrow(
-			/requires 'text' or at least one image/,
+			/requires 'text', images \('images' \/ 'image_path'\), or a video \('video_path'\)/,
 		);
 		expect(prompts).toHaveLength(0);
 
@@ -579,5 +581,173 @@ describe("LinkedInTool & connector auth", () => {
 				previewTimeoutMs: 50,
 			}),
 		).rejects.toThrow(/did not produce a preview in the post composer/);
+	});
+
+	it("validates video paths and formats approval prompts for regular/short video posts", async () => {
+		const vidDir = path.join(tmpDir, "videos");
+		fs.mkdirSync(vidDir, { recursive: true });
+		const mp4 = path.join(vidDir, "short_clip.mp4");
+		const mov = path.join(vidDir, "demo.mov");
+		const webm = path.join(vidDir, "demo.webm");
+		const m4v = path.join(vidDir, "demo.m4v");
+		const avi = path.join(vidDir, "demo.avi");
+		const mkv = path.join(vidDir, "demo.mkv");
+		const emptyVid = path.join(vidDir, "empty.mp4");
+		const pngFile = path.join(vidDir, "pic.png");
+
+		fs.writeFileSync(mp4, Buffer.alloc(2048, 1));
+		fs.writeFileSync(mov, "mov");
+		fs.writeFileSync(webm, "webm");
+		fs.writeFileSync(m4v, "m4v");
+		fs.writeFileSync(avi, "avi");
+		fs.writeFileSync(mkv, "mkv");
+		fs.writeFileSync(emptyVid, "");
+		fs.writeFileSync(pngFile, "png");
+
+		expect(validateLinkedInVideoPath(undefined, tmpDir)).toBeUndefined();
+		expect(validateLinkedInVideoPath("   ", tmpDir)).toBeUndefined();
+
+		const resMp4 = validateLinkedInVideoPath("videos/short_clip.mp4", tmpDir);
+		expect(resMp4).toEqual({ path: mp4, sizeBytes: 2048 });
+		expect(validateLinkedInVideoPath("videos/demo.mov", tmpDir)?.path).toBe(mov);
+		expect(validateLinkedInVideoPath("videos/demo.webm", tmpDir)?.path).toBe(webm);
+		expect(validateLinkedInVideoPath("videos/demo.m4v", tmpDir)?.path).toBe(m4v);
+		expect(validateLinkedInVideoPath("videos/demo.avi", tmpDir)?.path).toBe(avi);
+		expect(validateLinkedInVideoPath("videos/demo.mkv", tmpDir)?.path).toBe(mkv);
+
+		expect(() => validateLinkedInVideoPath("videos/missing.mp4", tmpDir)).toThrow(/does not exist/);
+		expect(() => validateLinkedInVideoPath("videos", tmpDir)).toThrow(/not a file/);
+		expect(() => validateLinkedInVideoPath(emptyVid, tmpDir)).toThrow(/empty \(0 bytes\)/);
+		expect(() => validateLinkedInVideoPath(pngFile, tmpDir)).toThrow(/Unsupported LinkedIn video format/);
+
+		fs.mkdirSync(profileDir, { recursive: true });
+		fs.writeFileSync(path.join(profileDir, ".linked.json"), JSON.stringify({ linked: true }));
+		const tool = new LinkedInTool({ cwd: tmpDir, hasUI: true } as any, profileDir);
+		const prompts: string[] = [];
+		const denyContext = {
+			hasUI: true,
+			ui: {
+				select: async (title: string) => {
+					prompts.push(title);
+					return "✖ Cancel";
+				},
+			},
+		} as any;
+
+		// Rejects mixing video_path + image_path BEFORE prompting approval
+		await expect(
+			tool.execute(
+				"v0",
+				{ action: "create_post", image_path: "videos/pic.png", video_path: "videos/short_clip.mp4" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow(/cannot mix images and video/);
+		expect(prompts).toHaveLength(0);
+
+		// Rejects missing video_path BEFORE prompting approval
+		await expect(
+			tool.execute("v1", { action: "create_post", video_path: "videos/nope.mp4" }, undefined, undefined, denyContext),
+		).rejects.toThrow(/does not exist/);
+		expect(prompts).toHaveLength(0);
+
+		// Approval prompt with text + video
+		await expect(
+			tool.execute(
+				"v2",
+				{ action: "create_post", text: "New demo reel!", video_path: "videos/short_clip.mp4" },
+				undefined,
+				undefined,
+				denyContext,
+			),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+		expect(prompts[0]).toContain("Publish this LinkedIn post with video (short_clip.mp4, 2 KB)?");
+		expect(prompts[0]).toContain('"New demo reel!"');
+
+		// Approval prompt for video-only post (no text)
+		await expect(
+			tool.execute("v3", { action: "create_post", video_path: "videos/short_clip.mp4" }, undefined, undefined, denyContext),
+		).rejects.toThrow("User cancelled LinkedIn create_post.");
+		expect(prompts[1]).toBe("Publish this LinkedIn post with video (short_clip.mp4, 2 KB)?");
+	});
+
+	it("attaches video via FileChooser or input[type=file] and fails closed when video preview is missing", async () => {
+		const vid = path.join(tmpDir, "clip.mp4");
+		fs.writeFileSync(vid, "mp4");
+
+		let acceptedPaths: string[] = [];
+		let nextClicked = false;
+		const videoChooserPage = {
+			$: async (sel: string) => (sel.includes("Media") ? { click: async () => {} } : null),
+			waitForFileChooser: async () => ({
+				accept: async (paths: string[]) => {
+					acceptedPaths = paths;
+				},
+			}),
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) return nextClicked ? "ready" : "next";
+				if (src.includes("nextBtn")) {
+					nextClicked = true;
+					return undefined;
+				}
+				if (typeof args[0] === "string" && args[0].includes("ql-editor")) return true;
+				if (args.length === 2) return acceptedPaths.length;
+				return false;
+			},
+		} as any;
+
+		const res1 = await attachMediaToLinkedInComposer(videoChooserPage, { kind: "video", paths: [vid] });
+		expect(acceptedPaths).toEqual([vid]);
+		expect(nextClicked).toBe(true);
+		expect(res1).toEqual({ attachedCount: 1, kind: "video" });
+
+		let uploadedFiles: string[] = [];
+		const videoInputPage = {
+			$: async (sel: string) => {
+				if (sel.includes("Media")) return { click: async () => {} };
+				if (sel.includes('input[type="file"]')) {
+					return {
+						uploadFile: async (...files: string[]) => {
+							uploadedFiles = files;
+						},
+					};
+				}
+				return null;
+			},
+			waitForFileChooser: async () => {
+				throw new Error("no chooser");
+			},
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) return "ready";
+				if (args.length === 2) return uploadedFiles.length;
+				return false;
+			},
+		} as any;
+
+		const res2 = await attachMediaToLinkedInComposer(videoInputPage, { kind: "video", paths: [vid] });
+		expect(uploadedFiles).toEqual([vid]);
+		expect(res2).toEqual({ attachedCount: 1, kind: "video" });
+
+		const noVideoPreviewPage = {
+			$: async (sel: string) => (sel.includes("Media") ? { click: async () => {} } : null),
+			waitForFileChooser: async () => ({ accept: async () => {} }),
+			evaluate: async (fn: (...args: any[]) => any, ...args: any[]) => {
+				const src = fn.toString();
+				if (src.includes("share-actions__primary-action")) return "ready";
+				if (args.length === 2) return 0;
+				return false;
+			},
+		} as any;
+
+		await expect(
+			attachMediaToLinkedInComposer(noVideoPreviewPage, {
+				kind: "video",
+				paths: [vid],
+				timeouts: { inputPollMs: 30, uploadTimeoutMs: 50, previewTimeoutMs: 50 },
+			}),
+		).rejects.toThrow(/LinkedIn video upload did not produce a preview in the post composer/);
 	});
 });

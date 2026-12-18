@@ -455,6 +455,38 @@ export async function sendLinkedInMessage(options: {
 
 export const LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 export const LINKEDIN_MAX_POST_IMAGES = 20;
+export const LINKEDIN_SUPPORTED_VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"]);
+export const LINKEDIN_MAX_VIDEO_BYTES = 5 * 1024 * 1024 * 1024;
+
+function validateLocalMediaFile(
+	abs: string,
+	kindLabel: string,
+	allowedExts: Set<string>,
+	maxBytes?: number,
+): fs.Stats {
+	if (!fs.existsSync(abs)) {
+		throw new Error(`LinkedIn ${kindLabel} file does not exist: ${abs}`);
+	}
+	const stat = fs.statSync(abs);
+	if (!stat.isFile()) {
+		throw new Error(`LinkedIn ${kindLabel} path is not a file: ${abs}`);
+	}
+	if (stat.size <= 0) {
+		throw new Error(`LinkedIn ${kindLabel} file is empty (0 bytes): ${abs}`);
+	}
+	if (maxBytes !== undefined && stat.size > maxBytes) {
+		throw new Error(
+			`LinkedIn ${kindLabel} file exceeds ${Math.round(maxBytes / (1024 * 1024 * 1024))} GB limit: ${abs}`,
+		);
+	}
+	const ext = path.extname(abs).toLowerCase();
+	if (!allowedExts.has(ext)) {
+		throw new Error(
+			`Unsupported LinkedIn ${kindLabel} format "${ext || "(none)"}" for ${abs}. Supported formats: ${Array.from(allowedExts).join(", ")}.`,
+		);
+	}
+	return stat;
+}
 
 /**
  * Validate, deduplicate, and resolve image paths for LinkedIn post attachments.
@@ -481,25 +513,24 @@ export function validateLinkedInImagePaths(paths: string[], cwd?: string): strin
 	}
 
 	for (const abs of resolved) {
-		if (!fs.existsSync(abs)) {
-			throw new Error(`LinkedIn image file does not exist: ${abs}`);
-		}
-		const stat = fs.statSync(abs);
-		if (!stat.isFile()) {
-			throw new Error(`LinkedIn image path is not a file: ${abs}`);
-		}
-		if (stat.size <= 0) {
-			throw new Error(`LinkedIn image file is empty (0 bytes): ${abs}`);
-		}
-		const ext = path.extname(abs).toLowerCase();
-		if (!LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
-			throw new Error(
-				`Unsupported LinkedIn image format "${ext || "(none)"}" for ${abs}. Supported formats: ${Array.from(LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS).join(", ")}.`,
-			);
-		}
+		validateLocalMediaFile(abs, "image", LINKEDIN_SUPPORTED_IMAGE_EXTENSIONS);
 	}
 
 	return resolved;
+}
+
+/**
+ * Validate and resolve a local video file path for a LinkedIn post attachment.
+ */
+export function validateLinkedInVideoPath(
+	videoPath: string | undefined,
+	cwd?: string,
+): { path: string; sizeBytes: number } | undefined {
+	const raw = videoPath?.trim();
+	if (!raw) return undefined;
+	const abs = path.isAbsolute(raw) ? raw : path.resolve(cwd ?? process.cwd(), raw);
+	const stat = validateLocalMediaFile(abs, "video", LINKEDIN_SUPPORTED_VIDEO_EXTENSIONS, LINKEDIN_MAX_VIDEO_BYTES);
+	return { path: abs, sizeBytes: stat.size };
 }
 
 const sleepMs = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -510,12 +541,14 @@ const LINKEDIN_MEDIA_BTN_SELECTORS = [
 	'button[aria-label*="Add media" i]',
 	'button[aria-label*="Add a photo" i]',
 	'button[aria-label*="Add image" i]',
+	'button[aria-label*="Add a video" i]',
 	'dialog[open] [role="button"][aria-label*="media" i]',
 ] as const;
 
 const LINKEDIN_FILE_INPUT_SELECTORS = [
 	'dialog[open] input[type="file"]',
 	'input[type="file"][accept*="image" i]',
+	'input[type="file"][accept*="video" i]',
 	'input[type="file"][id*="media" i]',
 	'input[type="file"]',
 ] as const;
@@ -524,8 +557,10 @@ const LINKEDIN_DIALOG_SELECTOR =
 	'div[role="dialog"]:not(.vjs-modal-dialog):not(.vjs-hidden), .share-box-modal, .artdeco-modal';
 const LINKEDIN_EDITOR_SELECTOR =
 	'div.ql-editor[contenteditable="true"], div.tiptap.ProseMirror[contenteditable="true"], div[role="textbox"][aria-label*="Text editor"], div[role="textbox"][contenteditable="true"], div[role="textbox"]';
-const LINKEDIN_PREVIEW_SELECTOR =
+const LINKEDIN_IMAGE_PREVIEW_SELECTOR =
 	'img[src^="blob:"], img[src^="data:image/"], .share-creation-state__media-preview img, .image-sharing-detour-container img, .share-creation-state__preview img, .update-components-image img, [data-test-media-preview], .media-editor-image';
+const LINKEDIN_VIDEO_PREVIEW_SELECTOR =
+	'video:not(.vjs-tech)[src^="blob:"], video:not(.vjs-tech) source[src^="blob:"], video:not(.vjs-tech)[src^="data:"], .share-creation-state__video-preview video:not(.vjs-tech), [data-test-video-preview]';
 
 async function findFirstElement(page: Page, selectors: readonly string[]) {
 	for (const sel of selectors) {
@@ -574,23 +609,31 @@ async function applyLinkedInAltTextsBestEffort(page: Page, altTexts: string[]): 
 }
 
 /**
- * Attach one or more local images inside an already-open LinkedIn post composer
- * dialog and verify that LinkedIn rendered a media preview before returning.
+ * Attach local media (images or a video) inside an already-open LinkedIn post composer
+ * and verify that LinkedIn rendered a media preview before returning.
  */
-export async function attachImagesToLinkedInComposer(
+export async function attachMediaToLinkedInComposer(
 	page: Page,
-	imagePaths: string[],
-	altTexts?: string[],
-	timeouts?: { inputPollMs?: number; uploadTimeoutMs?: number; previewTimeoutMs?: number },
-): Promise<{ attachedCount: number }> {
-	if (imagePaths.length === 0) {
-		return { attachedCount: 0 };
+	options: {
+		kind: "image" | "video";
+		paths: string[];
+		altTexts?: string[];
+		timeouts?: { inputPollMs?: number; uploadTimeoutMs?: number; previewTimeoutMs?: number };
+	},
+): Promise<{ attachedCount: number; kind: "image" | "video" }> {
+	const { kind, paths, altTexts, timeouts } = options;
+	if (paths.length === 0) {
+		return { attachedCount: 0, kind };
 	}
+
+	const previewSelector = kind === "video" ? LINKEDIN_VIDEO_PREVIEW_SELECTOR : LINKEDIN_IMAGE_PREVIEW_SELECTOR;
+	const defaultUploadTimeout = kind === "video" ? 90_000 : 20_000;
+	const defaultPreviewTimeout = kind === "video" ? 20_000 : 8_000;
 
 	let uploadTriggered = false;
 	const mediaBtn = await findFirstElement(page, LINKEDIN_MEDIA_BTN_SELECTORS);
 
-	let chooserPromise = page.waitForFileChooser({ timeout: 3_500 }).catch(() => null);
+	const chooserPromise = page.waitForFileChooser({ timeout: 3_500 }).catch(() => null);
 	if (mediaBtn) {
 		await mediaBtn.click();
 		uploadTriggered = true;
@@ -601,7 +644,7 @@ export async function attachImagesToLinkedInComposer(
 				dialogs.find(d =>
 					Boolean(
 						d.querySelector(
-							'[role="textbox"], div.ql-editor, div.tiptap.ProseMirror, button[aria-label="Media"], button[aria-label*="Add media" i]',
+							'[role="textbox"], div.ql-editor, div.tiptap.ProseMirror, button[aria-label="Media"], button[aria-label*="Add media" i], button[aria-label*="Add a video" i]',
 						),
 					),
 				) ?? document;
@@ -611,7 +654,11 @@ export async function attachImagesToLinkedInComposer(
 				if (rect.width <= 0 && rect.height <= 0) return false;
 				const aria = (btn.getAttribute("aria-label") ?? "").trim();
 				const txt = (btn.textContent ?? "").trim();
-				return /^(media|photo|image)$/i.test(aria) || /^(media|photo|image)$/i.test(txt) || /add\s*(a\s*)?(media|photo|image)/i.test(`${aria} ${txt}`);
+				return (
+					/^(media|photo|image|video)$/i.test(aria) ||
+					/^(media|photo|image|video)$/i.test(txt) ||
+					/add\s*(a\s*)?(media|photo|image|video)/i.test(`${aria} ${txt}`)
+				);
 			});
 			if (!match) return false;
 			(match as HTMLElement).click();
@@ -624,7 +671,7 @@ export async function attachImagesToLinkedInComposer(
 
 	const chooser = uploadTriggered ? await chooserPromise : null;
 	if (chooser) {
-		await chooser.accept(imagePaths);
+		await chooser.accept(paths);
 	} else {
 		// Path B: LinkedIn opened an intermediate media modal with a file input or "Upload from computer" button.
 		let uploadedViaInput = false;
@@ -632,8 +679,8 @@ export async function attachImagesToLinkedInComposer(
 		while (Date.now() <= inputDeadline) {
 			const fileInput = await findFirstElement(page, LINKEDIN_FILE_INPUT_SELECTORS);
 			if (fileInput) {
-				await (fileInput as unknown as { uploadFile: (...paths: string[]) => Promise<void> }).uploadFile(
-					...imagePaths,
+				await (fileInput as unknown as { uploadFile: (...filePaths: string[]) => Promise<void> }).uploadFile(
+					...paths,
 				);
 				uploadedViaInput = true;
 				break;
@@ -651,7 +698,7 @@ export async function attachImagesToLinkedInComposer(
 					const rect = el.getBoundingClientRect();
 					if (rect.width <= 0 && rect.height <= 0) return false;
 					const text = `${el.getAttribute("aria-label") ?? ""} ${el.textContent ?? ""}`;
-					return /upload from computer|select images to share|choose files/i.test(text);
+					return /upload from computer|select (?:images|video|files) to share|choose files/i.test(text);
 				});
 				if (!trigger) return false;
 				(trigger as HTMLElement).click();
@@ -661,7 +708,7 @@ export async function attachImagesToLinkedInComposer(
 			if (clickedUploadTrigger) {
 				const detourChooser = await detourChooserPromise;
 				if (detourChooser) {
-					await detourChooser.accept(imagePaths);
+					await detourChooser.accept(paths);
 					uploadedViaInput = true;
 				}
 			}
@@ -674,7 +721,7 @@ export async function attachImagesToLinkedInComposer(
 
 	// Wait for upload processing: either a Next/Done editor step or preview + Post button.
 	let editorState: "next" | "ready" | "waiting" = "waiting";
-	const uploadDeadline = Date.now() + (timeouts?.uploadTimeoutMs ?? 20_000);
+	const uploadDeadline = Date.now() + (timeouts?.uploadTimeoutMs ?? defaultUploadTimeout);
 	while (Date.now() <= uploadDeadline) {
 		editorState = await page.evaluate(
 			(dialogSel: string, previewSel: string) => {
@@ -704,13 +751,13 @@ export async function attachImagesToLinkedInComposer(
 				return "waiting";
 			},
 			LINKEDIN_DIALOG_SELECTOR,
-			LINKEDIN_PREVIEW_SELECTOR,
+			previewSelector,
 		);
 		if (editorState !== "waiting" || Date.now() >= uploadDeadline) break;
 		await sleepMs(300);
 	}
 
-	if (altTexts && altTexts.length > 0) {
+	if (kind === "image" && altTexts && altTexts.length > 0) {
 		await applyLinkedInAltTextsBestEffort(page, altTexts);
 	}
 
@@ -750,7 +797,7 @@ export async function attachImagesToLinkedInComposer(
 
 	// Fail-closed preview verification inside the composer before ever submitting.
 	let previewCount = 0;
-	const previewDeadline = Date.now() + (timeouts?.previewTimeoutMs ?? 8_000);
+	const previewDeadline = Date.now() + (timeouts?.previewTimeoutMs ?? defaultPreviewTimeout);
 	while (Date.now() <= previewDeadline) {
 		previewCount = await page.evaluate(
 			(dialogSel: string, previewSel: string) => {
@@ -760,7 +807,7 @@ export async function attachImagesToLinkedInComposer(
 				return target.querySelectorAll(previewSel).length;
 			},
 			LINKEDIN_DIALOG_SELECTOR,
-			LINKEDIN_PREVIEW_SELECTOR,
+			previewSelector,
 		);
 		if (previewCount > 0 || Date.now() >= previewDeadline) break;
 		await sleepMs(200);
@@ -768,24 +815,50 @@ export async function attachImagesToLinkedInComposer(
 
 	if (previewCount === 0) {
 		throw new Error(
-			"LinkedIn image upload did not produce a preview in the post composer; aborting instead of publishing text-only.",
+			`LinkedIn ${kind} upload did not produce a preview in the post composer; aborting instead of publishing text-only.`,
 		);
 	}
 
-	return { attachedCount: Math.max(previewCount, imagePaths.length) };
+	return { attachedCount: Math.max(previewCount, paths.length), kind };
+}
+
+/**
+ * Attach one or more local images inside an already-open LinkedIn post composer
+ * dialog and verify that LinkedIn rendered a media preview before returning.
+ */
+export async function attachImagesToLinkedInComposer(
+	page: Page,
+	imagePaths: string[],
+	altTexts?: string[],
+	timeouts?: { inputPollMs?: number; uploadTimeoutMs?: number; previewTimeoutMs?: number },
+): Promise<{ attachedCount: number }> {
+	const res = await attachMediaToLinkedInComposer(page, {
+		kind: "image",
+		paths: imagePaths,
+		altTexts,
+		timeouts,
+	});
+	return { attachedCount: res.attachedCount };
 }
 
 export async function createLinkedInPost(options: {
 	profileDir: string;
 	text?: string;
 	images?: string[];
+	videoPath?: string;
 	altTexts?: string[];
 	cwd?: string;
-}): Promise<{ posted: boolean; imageCount: number }> {
+}): Promise<{ posted: boolean; imageCount: number; hasVideo: boolean }> {
 	const resolvedImages = validateLinkedInImagePaths(options.images ?? [], options.cwd);
+	const resolvedVideo = validateLinkedInVideoPath(options.videoPath, options.cwd);
+	if (resolvedVideo && resolvedImages.length > 0) {
+		throw new Error(
+			"LinkedIn posts cannot mix images and video in the same post. Provide either images/image_path or video_path.",
+		);
+	}
 	const trimmedText = options.text?.trim() ?? "";
-	if (!trimmedText && resolvedImages.length === 0) {
-		throw new Error("LinkedIn post requires text or at least one image.");
+	if (!trimmedText && resolvedImages.length === 0 && !resolvedVideo) {
+		throw new Error("LinkedIn post requires text, images, or a video.");
 	}
 
 	return withLinkedInPage(options.profileDir, async page => {
@@ -844,8 +917,14 @@ export async function createLinkedInPost(options: {
 			await sleepMs(250);
 		}
 
-		if (resolvedImages.length > 0) {
-			await attachImagesToLinkedInComposer(page, resolvedImages, options.altTexts);
+		if (resolvedVideo) {
+			await attachMediaToLinkedInComposer(page, { kind: "video", paths: [resolvedVideo.path] });
+		} else if (resolvedImages.length > 0) {
+			await attachMediaToLinkedInComposer(page, {
+				kind: "image",
+				paths: resolvedImages,
+				altTexts: options.altTexts,
+			});
 		}
 
 		if (trimmedText) {
@@ -864,9 +943,9 @@ export async function createLinkedInPost(options: {
 			await sleepMs(400);
 		}
 
-		// Wait up to 15s for the 'Post' button to become present and enabled.
+		// Wait for the 'Post' button to become present and enabled (longer for video upload/processing).
 		let postReady = false;
-		const postBtnDeadline = Date.now() + 15_000;
+		const postBtnDeadline = Date.now() + (resolvedVideo ? 60_000 : 15_000);
 		while (Date.now() <= postBtnDeadline) {
 			postReady = await page.evaluate((dialogSel: string) => {
 				const dialogs = Array.from(document.querySelectorAll(dialogSel));
@@ -911,8 +990,8 @@ export async function createLinkedInPost(options: {
 			}, LINKEDIN_DIALOG_SELECTOR);
 		}
 
-		// Wait up to 10s for the composer route/dialog to close so media upload completes cleanly.
-		const closeDeadline = Date.now() + 10_000;
+		// Wait for the composer route/dialog to close so media upload completes cleanly.
+		const closeDeadline = Date.now() + (resolvedVideo ? 30_000 : 10_000);
 		while (Date.now() <= closeDeadline) {
 			const composerOpen = await page.evaluate(
 				(dialogSel: string, editorSel: string) =>
@@ -927,7 +1006,7 @@ export async function createLinkedInPost(options: {
 			await sleepMs(300);
 		}
 		await sleepMs(1_500);
-		return { posted: true, imageCount: resolvedImages.length };
+		return { posted: true, imageCount: resolvedImages.length, hasVideo: Boolean(resolvedVideo) };
 	});
 }
 

@@ -9,7 +9,7 @@
  * - `search_jobs`: search LinkedIn Jobs by keyword and optional location.
  * - `read_messages`: read recent LinkedIn inbox threads and active conversation messages.
  * - `send_message`: send a LinkedIn message (gated by 1-click TUI approval / TrustGate).
- * - `create_post`: publish a LinkedIn feed post with optional single or multiple image attachments via `images` / `image_path` (gated by 1-click TUI approval / TrustGate).
+ * - `create_post`: publish a LinkedIn feed post with optional single or multiple image attachments (`images` / `image_path`) or video (`video_path`) (gated by 1-click TUI approval / TrustGate).
  */
 
 import * as path from "node:path";
@@ -47,6 +47,7 @@ import {
 	updateLinkedInAbout,
 	updateLinkedInHeadline,
 	validateLinkedInImagePaths,
+	validateLinkedInVideoPath,
 } from "../connectors/linkedin-browser";
 import type { ToolSession } from "../sdk";
 import { TrustGate } from "../security/trust-gate";
@@ -122,6 +123,10 @@ const linkedinSchema = z.object({
 		.max(20)
 		.optional()
 		.describe("Optional alt text for each image attached in action='create_post' (matched by index)."),
+	video_path: z
+		.string()
+		.optional()
+		.describe("Local video file path (regular or vertical short video) to attach to action='create_post' (.mp4, .mov, .webm, .m4v, .avi, .mkv). Cannot be combined with images/image_path."),
 	skill: z.string().optional().describe("Skill name for action='add_skill'"),
 	title: z.string().optional().describe("Job title for action='add_experience'"),
 	company: z.string().optional().describe("Company name for action='add_experience'"),
@@ -139,10 +144,10 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 	readonly name = "linkedin";
 	readonly label = "LinkedIn";
 	readonly loadMode = "discoverable";
-	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post (text + images)/comment/react/connect/edit with approval";
+	readonly summary = "Connect LinkedIn, read feed/profile/messages, search jobs, and post (text, images, video)/comment/react/connect/edit with approval";
 	readonly description =
 		"Interact with the user's connected LinkedIn account (status, connect, disconnect, read_feed, read_profile, search_jobs, read_messages, send_message, create_post, delete_post, react_post, comment_post, send_connection, update_headline, update_about, add_skill, list_skills, delete_skill, add_experience, list_experience, edit_experience, delete_experience, add_education, add_publication, add_project, add_certification, list_section, delete_section_item). " +
-		"create_post supports single and multi-image uploads via 'images' or 'image_path' (plus optional 'alt_texts'). " +
+		"create_post supports single and multi-image uploads via 'images' or 'image_path' (plus optional 'alt_texts'), and regular or short video uploads via 'video_path'. " +
 		"External writes require 1-click user approval. The user can also connect/disconnect anytime in /settings -> Connect -> LinkedIn.";
 	readonly parameters = linkedinSchema;
 	readonly strict = true;
@@ -344,19 +349,29 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 		if (params.action === "create_post") {
 			const rawImages = [...(params.image_path ? [params.image_path] : []), ...(params.images ?? [])];
 			let resolvedImages: string[];
+			let resolvedVideo: { path: string; sizeBytes: number } | undefined;
 			try {
 				resolvedImages = validateLinkedInImagePaths(rawImages, this.#cwd);
+				resolvedVideo = validateLinkedInVideoPath(params.video_path, this.#cwd);
 			} catch (err) {
 				throw new ToolError(err instanceof Error ? err.message : String(err));
 			}
+			if (resolvedVideo && resolvedImages.length > 0) {
+				throw new ToolError(
+					"LinkedIn posts cannot mix images and video in the same post. Provide either images/image_path or video_path.",
+				);
+			}
 			const trimmedText = params.text?.trim() ?? "";
-			if (!trimmedText && resolvedImages.length === 0) {
-				throw new ToolError("Action 'create_post' requires 'text' or at least one image ('images' / 'image_path').");
+			if (!trimmedText && resolvedImages.length === 0 && !resolvedVideo) {
+				throw new ToolError("Action 'create_post' requires 'text', images ('images' / 'image_path'), or a video ('video_path').");
 			}
 			const textPreview = trimmedText.slice(0, 160);
 			const imageNames = resolvedImages.map(p => path.basename(p)).join(", ");
-			const promptTitle =
-				resolvedImages.length > 0
+			const formatBytes = (bytes: number) =>
+				bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+			const promptTitle = resolvedVideo
+				? `Publish this LinkedIn post with video (${path.basename(resolvedVideo.path)}, ${formatBytes(resolvedVideo.sizeBytes)})?${textPreview ? `\n"${textPreview}"` : ""}`
+				: resolvedImages.length > 0
 					? `Publish this LinkedIn post with ${resolvedImages.length} image(s) (${imageNames})?${textPreview ? `\n"${textPreview}"` : ""}`
 					: `Publish this LinkedIn post?\n"${textPreview}"`;
 			await this.#confirmExternalWrite(
@@ -370,16 +385,20 @@ export class LinkedInTool implements AgentTool<typeof linkedinSchema> {
 				profileDir: this.#profileDir,
 				text: params.text ?? "",
 				images: resolvedImages,
+				videoPath: resolvedVideo?.path,
 				altTexts: params.alt_texts,
 				cwd: this.#cwd,
 			});
 			const details: Record<string, unknown> = {
 				posted: postRes.posted,
 				imageCount: resolvedImages.length,
+				hasVideo: Boolean(resolvedVideo),
 				...(resolvedImages.length > 0 ? { images: resolvedImages } : {}),
+				...(resolvedVideo ? { video: resolvedVideo.path } : {}),
 			};
-			const summaryText =
-				resolvedImages.length > 0
+			const summaryText = resolvedVideo
+				? `Published LinkedIn post with video (${path.basename(resolvedVideo.path)}).`
+				: resolvedImages.length > 0
 					? `Published LinkedIn post with ${resolvedImages.length} image(s) (${imageNames}).`
 					: "Published LinkedIn post.";
 			return toolResult<Record<string, unknown>>(details).text(summaryText).done();
