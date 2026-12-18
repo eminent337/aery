@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { ModelRegistry } from "@aryee337/aery/config/model-registry";
 import type { CustomToolContext } from "@aryee337/aery/extensibility/custom-tools";
@@ -12,16 +12,37 @@ import {
 import type { Model } from "@aryee337/aery-ai";
 
 const originalFetch = global.fetch;
-const originalFalKey = Bun.env.FAL_KEY;
+const VIDEO_ENV_KEYS = [
+	"FAL_KEY",
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"POLLINATIONS_API_KEY",
+	"HF_TOKEN",
+	"HUGGINGFACE_API_KEY",
+	"HUGGING_FACE_HUB_TOKEN",
+] as const;
+const savedEnv: Partial<Record<(typeof VIDEO_ENV_KEYS)[number], string>> = {};
+for (const key of VIDEO_ENV_KEYS) {
+	savedEnv[key] = Bun.env[key];
+}
 const generatedVideoPaths: string[] = [];
+
+beforeEach(() => {
+	for (const key of VIDEO_ENV_KEYS) {
+		delete Bun.env[key];
+	}
+});
 
 afterEach(async () => {
 	await Promise.all(generatedVideoPaths.splice(0).map(videoPath => fs.rm(videoPath, { force: true })));
 	global.fetch = originalFetch;
-	if (originalFalKey === undefined) {
-		delete Bun.env.FAL_KEY;
-	} else {
-		Bun.env.FAL_KEY = originalFalKey;
+	for (const key of VIDEO_ENV_KEYS) {
+		const prev = savedEnv[key];
+		if (prev === undefined) {
+			delete Bun.env[key];
+		} else {
+			Bun.env[key] = prev;
+		}
 	}
 });
 
@@ -492,5 +513,146 @@ describe("generate_video", () => {
 			if (oldPoll === undefined) delete process.env.AERY_VIDEO_POLL_INTERVAL_MS;
 			else process.env.AERY_VIDEO_POLL_INTERVAL_MS = oldPoll;
 		}
+	});
+
+	it("generates video via Google Veo (:predictLongRunning) and enumerates stored Google credentials", async () => {
+		const googleReg = {
+			getApiKey: async () => undefined,
+			getApiKeyForProvider: async (p: string) => (p === "google" ? "test-google-key" : undefined),
+			getProviderBaseUrl: () => undefined,
+			getAll: () => [],
+			authStorage: { hasNonEnvCredential: (p: string) => p === "google" },
+		} as unknown as ModelRegistry;
+
+		const candidates = await enumerateVideoCandidates(googleReg);
+		expect(candidates.map(c => c.label)).toEqual([
+			"google — veo-3.1-fast-generate-preview",
+			"google — veo-3.1-generate-preview",
+			"google — veo-2.0-generate-001",
+		]);
+
+		const calls: Array<{ url: string; apiKey: string | null; body?: Record<string, unknown> }> = [];
+		const mp4Bytes = Buffer.from("veo-mp4-bytes");
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = input.toString();
+			const apiKey = new Headers(init?.headers).get("x-goog-api-key");
+			calls.push({
+				url,
+				apiKey,
+				body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined,
+			});
+			if (url.endsWith(":predictLongRunning")) {
+				return jsonResponse({ name: "models/veo-3.1-fast-generate-preview/operations/op-123" });
+			}
+			if (url.includes("/operations/op-123")) {
+				return jsonResponse({
+					done: true,
+					response: {
+						generateVideoResponse: {
+							generatedSamples: [{ video: { uri: "https://generativelanguage.googleapis.com/v1beta/files/veo.mp4:download" } }],
+						},
+					},
+				});
+			}
+			if (url.endsWith(":download")) {
+				return new Response(mp4Bytes, { status: 200, headers: { "content-type": "video/mp4" } });
+			}
+			return new Response("unexpected", { status: 500 });
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const oldPoll = process.env.AERY_VIDEO_POLL_INTERVAL_MS;
+		process.env.AERY_VIDEO_POLL_INTERVAL_MS = "10";
+		try {
+			const result = await videoGenTool.execute(
+				"call-veo",
+				{ subject: "neon rain over Tokyo", provider: "google", ratio: "9:16", duration: 5 },
+				undefined,
+				makeContext(googleReg),
+			);
+			generatedVideoPaths.push(...(result.details?.videoPaths ?? []));
+
+			expect(calls[0]?.url).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/models/veo-3.1-fast-generate-preview:predictLongRunning",
+			);
+			expect(calls[0]?.apiKey).toBe("test-google-key");
+			expect(calls[0]?.body).toMatchObject({
+				instances: [{ prompt: "neon rain over Tokyo." }],
+				parameters: { aspectRatio: "9:16", durationSeconds: 4 },
+			});
+			expect(calls[2]?.apiKey).toBe("test-google-key");
+			expect(result.details?.provider).toBe("google");
+			expect(await Bun.file(result.details!.videoPaths[0]).bytes()).toEqual(mp4Bytes);
+		} finally {
+			if (oldPoll === undefined) delete process.env.AERY_VIDEO_POLL_INTERVAL_MS;
+			else process.env.AERY_VIDEO_POLL_INTERVAL_MS = oldPoll;
+		}
+	});
+
+	it("generates and enumerates video via Pollinations when POLLINATIONS_API_KEY is set", async () => {
+		Bun.env.POLLINATIONS_API_KEY = "test-pollen-key";
+		const candidates = await enumerateVideoCandidates(undefined);
+		expect(candidates[0]?.label).toBe("pollinations — lightricks/ltx-2.5-fast");
+
+		let seenUrl = "";
+		const seen: { auth: string | null } = { auth: null };
+		const mp4Bytes = Buffer.from("pollinations-mp4-bytes");
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			seenUrl = input.toString();
+			seen.auth = new Headers(init?.headers).get("authorization");
+			return new Response(mp4Bytes, { status: 200, headers: { "content-type": "video/mp4" } });
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const result = await videoGenTool.execute(
+			"call-pollinations-vid",
+			{ subject: "lanterns drifting", provider: "pollinations", model: "meta/muse-video-2", duration: 4, ratio: "16:9" },
+			undefined,
+			makeContext(undefined),
+		);
+		generatedVideoPaths.push(...(result.details?.videoPaths ?? []));
+
+		expect(seen.auth).toBe("Bearer test-pollen-key");
+		expect(seenUrl).toContain("https://gen.pollinations.ai/video/");
+		expect(seenUrl).toContain("model=meta%2Fmuse-video-2");
+		expect(seenUrl).toContain("duration=4");
+		expect(seenUrl).toContain("aspectRatio=16%3A9");
+		expect(result.details?.provider).toBe("pollinations");
+		expect(await Bun.file(result.details!.videoPaths[0]).bytes()).toEqual(mp4Bytes);
+	});
+
+	it("generates and enumerates video via Hugging Face Inference when HF_TOKEN is set", async () => {
+		Bun.env.HF_TOKEN = "hf_test_token";
+		const candidates = await enumerateVideoCandidates(undefined);
+		expect(candidates.map(c => c.label)).toEqual([
+			"huggingface — Wan-AI/Wan2.2-TI2V-5B",
+			"huggingface — Lightricks/LTX-Video",
+		]);
+
+		let seenUrl = "";
+		const seen: { auth: string | null } = { auth: null };
+		const mp4Bytes = Buffer.from("hf-mp4-bytes");
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			seenUrl = input.toString();
+			seen.auth = new Headers(init?.headers).get("authorization");
+			return new Response(mp4Bytes, { status: 200, headers: { "content-type": "video/mp4" } });
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const result = await videoGenTool.execute(
+			"call-hf-vid",
+			{ subject: "northern lights", provider: "huggingface" },
+			undefined,
+			makeContext(undefined),
+		);
+		generatedVideoPaths.push(...(result.details?.videoPaths ?? []));
+
+		expect(seen.auth).toBe("Bearer hf_test_token");
+		expect(seenUrl).toBe("https://router.huggingface.co/hf-inference/models/Wan-AI/Wan2.2-TI2V-5B");
+		expect(result.details?.provider).toBe("huggingface");
+		expect(await Bun.file(result.details!.videoPaths[0]).bytes()).toEqual(mp4Bytes);
 	});
 });

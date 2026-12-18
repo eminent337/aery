@@ -34,6 +34,28 @@ const FAL_QUEUE_BASE_URL = "https://queue.fal.run";
 const DEFAULT_FAL_VIDEO_MODEL = "fal-ai/wan-t2v";
 const DEFAULT_AGNES_VIDEO_MODEL = "agnes-video-2.5-flash";
 
+const GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const GOOGLE_VEO_MODELS = [
+	"veo-3.1-fast-generate-preview",
+	"veo-3.1-generate-preview",
+	"veo-2.0-generate-001",
+] as const;
+const DEFAULT_GOOGLE_VIDEO_MODEL = GOOGLE_VEO_MODELS[0];
+
+const POLLINATIONS_VIDEO_BASE_URL = "https://gen.pollinations.ai";
+const POLLINATIONS_VIDEO_MODELS = [
+	"lightricks/ltx-2.5-fast",
+	"meta/muse-video-2",
+	"alibaba/happywan",
+	"bytedance/seedance-2.5-flash",
+	"google/veo-3.1-fast",
+] as const;
+const DEFAULT_POLLINATIONS_VIDEO_MODEL = POLLINATIONS_VIDEO_MODELS[0];
+
+const HF_ROUTER_VIDEO_BASE_URL = "https://router.huggingface.co/hf-inference/models";
+const HF_VIDEO_MODELS = ["Wan-AI/Wan2.2-TI2V-5B", "Lightricks/LTX-Video"] as const;
+const DEFAULT_HF_VIDEO_MODEL = HF_VIDEO_MODELS[0];
+
 const AGNES_BASE_URL_MARKER = "agnes-ai.com";
 
 const FAL_TERMINAL_STATUSES: Record<string, true> = { OK: true, COMPLETED: true, SUCCESS: true };
@@ -43,7 +65,7 @@ const AGNES_FAILED_STATUSES: Record<string, true> = { failed: true, error: true,
 const VIDEO_DURATION_MIN = 3;
 const VIDEO_DURATION_MAX = 15;
 
-export type VideoProvider = "agnes" | "fal";
+export type VideoProvider = "agnes" | "google" | "pollinations" | "huggingface" | "fal";
 
 const videoGenSchema = z
 	.object({
@@ -75,9 +97,9 @@ const videoGenSchema = z
 			)
 			.optional(),
 		provider: z
-			.enum(["auto", "agnes", "fal"])
+			.enum(["auto", "agnes", "google", "pollinations", "huggingface", "fal"])
 			.describe(
-				"video provider to use. 'auto' or omitted prefers Agnes (free with the configured Agnes key), then fal (FAL_KEY).",
+				"video provider to use. 'auto' or omitted prefers Agnes, then Google Veo, Pollinations, Hugging Face, then fal.",
 			)
 			.optional(),
 	})
@@ -108,6 +130,39 @@ function findFalKey(): string | undefined {
 	return Bun.env.FAL_KEY ?? $env.FAL_KEY ?? undefined;
 }
 
+async function findGoogleVideoKey(modelRegistry?: ModelRegistry): Promise<string | undefined> {
+	const envKey = Bun.env.GEMINI_API_KEY ?? $env.GEMINI_API_KEY ?? Bun.env.GOOGLE_API_KEY ?? $env.GOOGLE_API_KEY;
+	if (envKey) return envKey;
+	if (!modelRegistry) return undefined;
+	for (const id of ["google", "google-aistudio"]) {
+		const stored = await modelRegistry.getApiKeyForProvider(id);
+		if (isAuthenticated(stored) && typeof stored === "string") {
+			return stored;
+		}
+	}
+	return undefined;
+}
+
+async function findPollinationsVideoKey(modelRegistry?: ModelRegistry): Promise<string | undefined> {
+	const envKey = Bun.env.POLLINATIONS_API_KEY ?? $env.POLLINATIONS_API_KEY;
+	if (envKey) return envKey;
+	const stored = await modelRegistry?.getApiKeyForProvider("pollinations");
+	return isAuthenticated(stored) && typeof stored === "string" ? stored : undefined;
+}
+
+async function findHuggingFaceVideoKey(modelRegistry?: ModelRegistry): Promise<string | undefined> {
+	const envKey =
+		Bun.env.HF_TOKEN ??
+		$env.HF_TOKEN ??
+		Bun.env.HUGGINGFACE_API_KEY ??
+		$env.HUGGINGFACE_API_KEY ??
+		Bun.env.HUGGING_FACE_HUB_TOKEN ??
+		$env.HUGGING_FACE_HUB_TOKEN;
+	if (envKey) return envKey;
+	const stored = await modelRegistry?.getApiKeyForProvider("huggingface");
+	return isAuthenticated(stored) && typeof stored === "string" ? stored : undefined;
+}
+
 interface VideoCredentials {
 	provider: VideoProvider;
 	apiKey: string;
@@ -116,18 +171,16 @@ interface VideoCredentials {
 }
 
 /**
- * Resolve video credentials: Agnes first (free, uses the already-configured
- * custom provider key), then fal via FAL_KEY. Returns null when neither is
- * available so the tool is simply not registered.
+ * Resolve video credentials in priority order: Agnes, Google Veo, Pollinations,
+ * Hugging Face Inference, then fal. Returns null when none is configured.
  */
 async function findVideoCredentials(
 	modelRegistry: ModelRegistry | undefined,
 	preferred: VideoGenParams["provider"],
 	sessionId?: string,
 ): Promise<VideoCredentials | null> {
-	const wantAgnes = preferred === "auto" || preferred === "agnes" || preferred === undefined;
-	const wantFal = preferred === "auto" || preferred === "fal" || preferred === undefined;
-	if (wantAgnes && modelRegistry) {
+	const isAuto = preferred === "auto" || preferred === undefined;
+	if ((isAuto || preferred === "agnes") && modelRegistry) {
 		const agnesModel = modelRegistry
 			.getAll()
 			.find(m => typeof m.baseUrl === "string" && m.baseUrl.includes(AGNES_BASE_URL_MARKER));
@@ -144,7 +197,28 @@ async function findVideoCredentials(
 		}
 	}
 
-	if (wantFal) {
+	if (isAuto || preferred === "google") {
+		const googleKey = await findGoogleVideoKey(modelRegistry);
+		if (googleKey) {
+			return { provider: "google", apiKey: googleKey, model: DEFAULT_GOOGLE_VIDEO_MODEL };
+		}
+	}
+
+	if (isAuto || preferred === "pollinations") {
+		const pollinationsKey = await findPollinationsVideoKey(modelRegistry);
+		if (pollinationsKey) {
+			return { provider: "pollinations", apiKey: pollinationsKey, model: DEFAULT_POLLINATIONS_VIDEO_MODEL };
+		}
+	}
+
+	if (isAuto || preferred === "huggingface") {
+		const hfKey = await findHuggingFaceVideoKey(modelRegistry);
+		if (hfKey) {
+			return { provider: "huggingface", apiKey: hfKey, model: DEFAULT_HF_VIDEO_MODEL };
+		}
+	}
+
+	if (isAuto || preferred === "fal") {
 		const falKey = findFalKey();
 		if (falKey) {
 			return { provider: "fal", apiKey: falKey, model: DEFAULT_FAL_VIDEO_MODEL };
@@ -433,10 +507,131 @@ async function fetchFalVideoUrl(apiKey: string, responseUrl: string, signal?: Ab
 	return videoUrl;
 }
 
+// --- Google Veo (Gemini API long-running operations) ---
+
+interface VeoOperationResponse {
+	name?: string;
+	done?: boolean;
+	error?: { message?: string };
+	response?: {
+		generateVideoResponse?: {
+			generatedSamples?: Array<{ video?: { uri?: string; bytesBase64Encoded?: string } }>;
+		};
+		videos?: Array<{ uri?: string; bytesBase64Encoded?: string }>;
+	};
+}
+
+function normalizeVeoDurationSeconds(model: string, duration: number): number {
+	if (/^veo-2/i.test(model)) {
+		return Math.min(8, Math.max(5, Math.round(duration)));
+	}
+	if (duration <= 5) return 4;
+	if (duration <= 7) return 6;
+	return 8;
+}
+
+async function submitGoogleVeoJob(
+	apiKey: string,
+	model: string,
+	params: VideoGenParams,
+	signal?: AbortSignal,
+): Promise<string> {
+	const parameters: Record<string, unknown> = {};
+	if (params.ratio === "16:9" || params.ratio === "9:16") {
+		parameters.aspectRatio = params.ratio;
+	}
+	if (params.duration !== undefined) {
+		parameters.durationSeconds = normalizeVeoDurationSeconds(model, params.duration);
+	}
+	if (params.resolution === "1080P") {
+		parameters.resolution = "1080p";
+	} else if (params.resolution === "768P") {
+		parameters.resolution = "720p";
+	}
+
+	const response = await fetch(`${GEMINI_API_BASE_URL}/models/${encodeURIComponent(model)}:predictLongRunning`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"x-goog-api-key": apiKey,
+		},
+		body: JSON.stringify({
+			instances: [{ prompt: assembleVideoPrompt(params) }],
+			parameters,
+		}),
+		signal: ptree.combineSignals(signal, VIDEO_SUBMIT_TIMEOUT_MS),
+	});
+	const rawText = await response.text();
+	let parsed: VeoOperationResponse & { error?: { message?: string } } = {};
+	try {
+		parsed = JSON.parse(rawText) as VeoOperationResponse;
+	} catch {
+		// Non-JSON error body handled below.
+	}
+	if (!response.ok) {
+		const detail = parsed.error?.message ?? rawText.slice(0, 300);
+		const billingHint =
+			response.status === 403 || response.status === 404
+				? " (Google Veo requires a billing-enabled Gemini API key)"
+				: "";
+		throw new Error(`Google Veo submission failed (${response.status}): ${detail}${billingHint}`);
+	}
+	if (!parsed.name) {
+		throw new Error("Google Veo submission response missing operation name.");
+	}
+	return parsed.name;
+}
+
+async function pollGoogleVeoOperation(
+	apiKey: string,
+	operationName: string,
+	signal?: AbortSignal,
+): Promise<{ done: boolean; videoUri?: string; bytesBase64?: string; error?: string; note?: string }> {
+	const cleanPath = operationName.replace(/^\/+/, "");
+	let response: Response;
+	try {
+		response = await fetch(`${GEMINI_API_BASE_URL}/${cleanPath}`, {
+			headers: { "x-goog-api-key": apiKey },
+			signal,
+		});
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		return { done: false, error: error instanceof Error ? error.message : "status check failed" };
+	}
+	const rawText = await response.text();
+	let parsed: VeoOperationResponse = {};
+	try {
+		parsed = JSON.parse(rawText) as VeoOperationResponse;
+	} catch {
+		return { done: false, error: `invalid status JSON (${response.status})` };
+	}
+	if (!response.ok) {
+		return { done: false, error: parsed.error?.message ?? `status ${response.status}` };
+	}
+	if (parsed.done) {
+		if (parsed.error) {
+			return { done: true, error: parsed.error.message ?? "Veo render failed" };
+		}
+		const sample = parsed.response?.generateVideoResponse?.generatedSamples?.[0]?.video ?? parsed.response?.videos?.[0];
+		if (!sample?.uri && !sample?.bytesBase64Encoded) {
+			return { done: true, error: "Veo operation completed with no video output" };
+		}
+		return { done: true, videoUri: sample.uri, bytesBase64: sample.bytesBase64Encoded };
+	}
+	return { done: false, note: "rendering on Google Veo…" };
+}
+
 // --- shared tail ---
 
-async function downloadVideo(url: string, signal?: AbortSignal): Promise<Uint8Array> {
-	const response = await fetch(url, { signal: ptree.combineSignals(signal, VIDEO_DOWNLOAD_TIMEOUT_MS) });
+async function downloadVideo(
+	url: string,
+	signal?: AbortSignal,
+	headers?: Record<string, string>,
+): Promise<Uint8Array> {
+	const response = await fetch(url, {
+		...(headers ? { headers } : {}),
+		signal: ptree.combineSignals(signal, VIDEO_DOWNLOAD_TIMEOUT_MS),
+	});
 	if (!response.ok) {
 		throw new Error(`Video download failed (${response.status})`);
 	}
@@ -487,6 +682,12 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 		"Available video models:",
 		"- agnes — agnes-video-2.5-flash (default), agnes-video-2.5, agnes-video-3.0-preview",
 		"  (uses the configured Agnes key)",
+		"- google — veo-3.1-fast-generate-preview, veo-3.1-generate-preview, veo-2.0-generate-001",
+		"  (requires a billing-enabled GEMINI_API_KEY / GOOGLE_API_KEY)",
+		"- pollinations — lightricks/ltx-2.5-fast, meta/muse-video-2, alibaba/happywan, bytedance/seedance-2.5-flash, google/veo-3.1-fast",
+		"  (requires POLLINATIONS_API_KEY; enter.pollinations.ai)",
+		"- huggingface — Wan-AI/Wan2.2-TI2V-5B, Lightricks/LTX-Video",
+		"  (requires HF_TOKEN)",
 		"- fal — fal-ai/wan-t2v and other fal-ai/* video models",
 		"  (requires FAL_KEY; fal.ai account → API keys)",
 	].join("\n"),
@@ -500,7 +701,7 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 			);
 			if (!credentials) {
 				throw new Error(
-					"No video generation credentials found. Add an Agnes provider with video models or set FAL_KEY (fal.ai account → API keys).",
+					"No video generation credentials found. Add Agnes, a billing-enabled GEMINI_API_KEY / GOOGLE_API_KEY, POLLINATIONS_API_KEY, HF_TOKEN, or FAL_KEY.",
 				);
 			}
 			const model = params.model ?? credentials.model;
@@ -585,6 +786,175 @@ export const videoGenTool: CustomTool<typeof videoGenSchema, VideoGenToolDetails
 						});
 					}
 				}
+			}
+
+			if (credentials.provider === "google") {
+				const operationName = await submitGoogleVeoJob(credentials.apiKey, model, params, signal);
+				let transientErrors = 0;
+				for (;;) {
+					if (Date.now() - startedAt > VIDEO_MAX_WAIT_MS) {
+						throw new Error(`Google Veo render exceeded ${Math.round(VIDEO_MAX_WAIT_MS / 60_000)} minutes.`);
+					}
+					await untilAborted(signal, sleep(getVideoPollIntervalMs()));
+					const status = await pollGoogleVeoOperation(credentials.apiKey, operationName, signal);
+					if (status.done) {
+						if (status.error) {
+							throw new Error(`Google Veo generation failed: ${status.error}`);
+						}
+						const bytes = status.bytesBase64
+							? new Uint8Array(Buffer.from(status.bytesBase64, "base64"))
+							: await downloadVideo(status.videoUri as string, signal, { "x-goog-api-key": credentials.apiKey });
+						const videoPath = await saveVideoToTemp(bytes);
+						const elapsedSeconds = (Date.now() - startedAt) / 1000;
+						return {
+							content: [
+								{
+									type: "text",
+									text: buildVideoSummary(credentials.provider, model, [videoPath], elapsedSeconds),
+								},
+							],
+							details: {
+								provider: credentials.provider,
+								model,
+								videoCount: 1,
+								videoPaths: [videoPath],
+								videoUrls: status.videoUri ? [status.videoUri] : [],
+								resolution: params.resolution,
+								durationSeconds: params.duration,
+							},
+						};
+					}
+					if (status.error) {
+						transientErrors += 1;
+						if (transientErrors >= VIDEO_MAX_TRANSIENT_STATUS_ERRORS) {
+							throw new Error(`Google Veo status check kept failing (${status.error}) — giving up.`);
+						}
+					} else {
+						transientErrors = 0;
+					}
+					if (status.note !== jobNote) {
+						jobNote = status.note;
+						onUpdate?.({
+							content: [{ type: "text", text: `Video rendering… ${status.note}` }],
+							details: { provider: credentials.provider, model, videoCount: 0, videoPaths: [], videoUrls: [] },
+						});
+					}
+				}
+			}
+
+			if (credentials.provider === "pollinations") {
+				const promptText = assembleVideoPrompt(params);
+				const query = new URLSearchParams({ model });
+				if (params.duration !== undefined) query.set("duration", String(params.duration));
+				if (params.ratio) query.set("aspectRatio", params.ratio);
+				const url = `${POLLINATIONS_VIDEO_BASE_URL}/video/${encodeURIComponent(promptText)}?${query.toString()}`;
+				onUpdate?.({
+					content: [{ type: "text", text: `Video rendering via Pollinations (${model})…` }],
+					details: { provider: credentials.provider, model, videoCount: 0, videoPaths: [], videoUrls: [] },
+				});
+				const response = await fetch(url, {
+					headers: { Authorization: `Bearer ${credentials.apiKey}` },
+					signal: ptree.combineSignals(signal, VIDEO_DOWNLOAD_TIMEOUT_MS),
+				});
+				if (!response.ok) {
+					const errText = await response.text();
+					let detail = errText.slice(0, 300);
+					try {
+						const parsedErr = JSON.parse(errText) as { error?: { message?: string } | string; message?: string };
+						detail =
+							(typeof parsedErr.error === "string" ? parsedErr.error : parsedErr.error?.message) ??
+							parsedErr.message ??
+							detail;
+					} catch {}
+					throw new Error(`Pollinations video request failed (${response.status}): ${detail}`);
+				}
+				const contentType = response.headers.get("content-type") ?? "";
+				if (contentType.startsWith("image/") || contentType.includes("application/json")) {
+					throw new Error(`Pollinations returned unexpected content-type (${contentType}) instead of video.`);
+				}
+				const bytes = new Uint8Array(await response.arrayBuffer());
+				if (bytes.length === 0) {
+					throw new Error("Pollinations video response returned no data.");
+				}
+				const videoPath = await saveVideoToTemp(bytes);
+				const elapsedSeconds = (Date.now() - startedAt) / 1000;
+				return {
+					content: [
+						{ type: "text", text: buildVideoSummary(credentials.provider, model, [videoPath], elapsedSeconds) },
+					],
+					details: {
+						provider: credentials.provider,
+						model,
+						videoCount: 1,
+						videoPaths: [videoPath],
+						videoUrls: [],
+						resolution: params.resolution,
+						durationSeconds: params.duration,
+					},
+				};
+			}
+
+			if (credentials.provider === "huggingface") {
+				onUpdate?.({
+					content: [{ type: "text", text: `Video rendering via Hugging Face (${model})…` }],
+					details: { provider: credentials.provider, model, videoCount: 0, videoPaths: [], videoUrls: [] },
+				});
+				const hfBody: Record<string, unknown> = { inputs: assembleVideoPrompt(params) };
+				if (params.ratio) {
+					hfBody.parameters = { aspect_ratio: params.ratio };
+				}
+				const response = await fetch(`${HF_ROUTER_VIDEO_BASE_URL}/${model}`, {
+					method: "POST",
+					headers: {
+						Authorization: `Bearer ${credentials.apiKey}`,
+						"Content-Type": "application/json",
+						Accept: "video/mp4",
+					},
+					body: JSON.stringify(hfBody),
+					signal: ptree.combineSignals(signal, VIDEO_DOWNLOAD_TIMEOUT_MS),
+				});
+				if (!response.ok) {
+					const errText = await response.text();
+					let detail = errText.slice(0, 300);
+					try {
+						const parsedErr = JSON.parse(errText) as { error?: string; message?: string };
+						detail = parsedErr.error ?? parsedErr.message ?? detail;
+					} catch {}
+					throw new Error(`Hugging Face video request failed (${response.status}): ${detail}`);
+				}
+				const contentType = response.headers.get("content-type") ?? "";
+				let bytes: Uint8Array;
+				const urls: string[] = [];
+				if (contentType.includes("application/json")) {
+					const data = (await response.json()) as { video?: { url?: string }; url?: string };
+					const videoUrl = data.video?.url ?? data.url;
+					if (!videoUrl) {
+						throw new Error("Hugging Face video JSON response missing video URL.");
+					}
+					urls.push(videoUrl);
+					bytes = await downloadVideo(videoUrl, signal);
+				} else {
+					bytes = new Uint8Array(await response.arrayBuffer());
+				}
+				if (bytes.length === 0) {
+					throw new Error("Hugging Face video response returned no data.");
+				}
+				const videoPath = await saveVideoToTemp(bytes);
+				const elapsedSeconds = (Date.now() - startedAt) / 1000;
+				return {
+					content: [
+						{ type: "text", text: buildVideoSummary(credentials.provider, model, [videoPath], elapsedSeconds) },
+					],
+					details: {
+						provider: credentials.provider,
+						model,
+						videoCount: 1,
+						videoPaths: [videoPath],
+						videoUrls: urls,
+						resolution: params.resolution,
+						durationSeconds: params.duration,
+					},
+				};
 			}
 
 			// fal branch
@@ -711,6 +1081,24 @@ export async function enumerateVideoCandidates(
 					pushUnique("agnes", model);
 				}
 			}
+		}
+	}
+
+	if (await findGoogleVideoKey(modelRegistry)) {
+		for (const model of GOOGLE_VEO_MODELS) {
+			pushUnique("google", model);
+		}
+	}
+
+	if (await findPollinationsVideoKey(modelRegistry)) {
+		for (const model of POLLINATIONS_VIDEO_MODELS) {
+			pushUnique("pollinations", model);
+		}
+	}
+
+	if (await findHuggingFaceVideoKey(modelRegistry)) {
+		for (const model of HF_VIDEO_MODELS) {
+			pushUnique("huggingface", model);
 		}
 	}
 
