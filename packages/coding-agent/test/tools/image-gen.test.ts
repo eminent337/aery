@@ -259,7 +259,7 @@ describe("imageGenTool", () => {
 		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
 
 		expect(requestUrl).toBe(
-			"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+			"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
 		);
 		expect(requestBody?.model).toBe("gemini-3.1-flash-image");
 		expect(requestBody?.project).toBe("test-project");
@@ -689,5 +689,138 @@ describe("enumerateImageCandidates", () => {
 		const firstCustom = candidates.find(c => c.provider === "custom");
 
 		expect(firstCustom?.modelId).toBe("agnes-image-2.0-flash");
+	}, 60_000);
+
+	it("discovers stored openrouter and google credentials from ModelRegistry without env vars", async () => {
+		delete Bun.env.OPENROUTER_API_KEY;
+		delete Bun.env.GOOGLE_API_KEY;
+		const registry = {
+			getApiKey: async () => undefined,
+			getApiKeyForProvider: async (provider: string) =>
+				provider === "openrouter" ? "sk-or-stored-test" : provider === "google" ? "goog-stored-test" : undefined,
+			getProviderBaseUrl: () => undefined,
+			getAll: () => [],
+			authStorage: { hasNonEnvCredential: () => true },
+		} as unknown as ModelRegistry;
+
+		const candidates = await enumerateImageCandidates(registry, undefined);
+		const openRouter = candidates.find(c => c.provider === "openrouter");
+		const gemini = candidates.find(c => c.provider === "gemini");
+
+		expect(openRouter?.modelId).toBe("google/gemini-3-pro-image-preview");
+		expect(gemini?.modelId).toBe("gemini-3-pro-image-preview");
+	});
+
+	it("excludes video and sys models tagged imageOnly from custom image candidates", async () => {
+		const mk = (id: string) =>
+			({
+				api: "openai-completions",
+				provider: "custom-api-apihub-agnes-ai-com-v1",
+				id,
+				name: id,
+				baseUrl: "https://apihub.agnes-ai.com/v1",
+				imageOnly: true,
+			}) as unknown as Model;
+		const models = [
+			mk("agnes-video-2.5-flash"),
+			mk("agnes-sys1-1.0"),
+			mk("agnes-image-2.1-flash"),
+			mk("agnes-image-2.5-flash"),
+		];
+		const registry = {
+			getApiKey: async () => "test-agnes-key",
+			getApiKeyForProvider: async () => undefined,
+			getProviderBaseUrl: () => undefined,
+			getAll: () => models,
+			authStorage: { hasNonEnvCredential: () => false },
+		} as unknown as ModelRegistry;
+
+		const candidates = await enumerateImageCandidates(registry, undefined);
+		const custom = candidates.filter(c => c.provider === "custom").map(c => c.modelId);
+		expect(custom).toEqual(["agnes-image-2.1-flash", "agnes-image-2.5-flash"]);
+	});
+
+	it("falls back to cloudcode-pa.googleapis.com on 403 and honors explicit model override for antigravity", async () => {
+		const calls: Array<{ url: string; model?: unknown }> = [];
+		const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+			calls.push({ url, model: parsed?.model });
+			if (calls.length === 1) {
+				return new Response(JSON.stringify({ error: { message: "Forbidden" } }), {
+					status: 403,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			const base64Image = Buffer.from("fallback-ag-image").toString("base64");
+			const ssePayload = `data: ${JSON.stringify({
+				response: {
+					candidates: [
+						{
+							content: {
+								parts: [{ inlineData: { mimeType: "image/png", data: base64Image } }],
+							},
+						},
+					],
+				},
+			})}\n\n`;
+			const body = new ReadableStream({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(ssePayload));
+					controller.close();
+				},
+			});
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+
+		const ctx: CustomToolContext = {
+			sessionManager: {
+				getCwd: () => "/tmp",
+				getSessionId: () => "test-session",
+			} as unknown as ReadonlySessionManager,
+			modelRegistry: {
+				getApiKey: async () => undefined,
+				getApiKeyForProvider: async (provider: string) =>
+					provider === "google-antigravity"
+						? JSON.stringify({ token: "test-ag-token", projectId: "test-project" })
+						: undefined,
+				getProviderBaseUrl: () => undefined,
+				getAll: () => [],
+				authStorage: {
+					hasNonEnvCredential: (provider: string) => provider === "google-antigravity",
+				},
+			} as unknown as ModelRegistry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+
+		const result = await imageGenTool.execute(
+			"call-ag-fallback",
+			{ subject: "a golden compass", provider: "antigravity", model: "gemini-3-pro-image-preview" },
+			undefined,
+			ctx,
+		);
+		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
+
+		expect(calls).toEqual([
+			{
+				url: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+				model: "gemini-3-pro-image-preview",
+			},
+			{
+				url: "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+				model: "gemini-3-pro-image-preview",
+			},
+		]);
+		expect(result.details?.provider).toBe("antigravity");
+		expect(result.details?.model).toBe("gemini-3-pro-image-preview");
+		expect(result.details?.imageCount).toBe(1);
+		const savedPath = result.details?.imagePaths[0];
+		if (!savedPath) throw new Error("Expected generated image path");
+		expect(await Bun.file(savedPath).bytes()).toEqual(Buffer.from("fallback-ag-image"));
 	}, 60_000);
 });

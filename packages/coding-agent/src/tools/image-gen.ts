@@ -41,7 +41,10 @@ const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_IMAGE_OUTPUT_FORMAT = "webp";
 const OPENAI_IMAGE_MIME_TYPE = "image/webp";
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
+const ANTIGRAVITY_ENDPOINTS = [
+	"https://daily-cloudcode-pa.googleapis.com",
+	"https://cloudcode-pa.googleapis.com",
+] as const;
 const IMAGE_SYSTEM_INSTRUCTION =
 	"You are an AI image generator. Generate images based on user descriptions. Focus on creating high-quality, visually appealing images that match the user's request.";
 
@@ -537,6 +540,26 @@ async function findXAIImageCredentials(modelRegistry?: ModelRegistry): Promise<I
 	return null;
 }
 
+async function findOpenRouterImageCredentials(modelRegistry?: ModelRegistry): Promise<ImageApiKey | null> {
+	const stored = await modelRegistry?.getApiKeyForProvider("openrouter");
+	if (isAuthenticated(stored) && typeof stored === "string") {
+		return { provider: "openrouter", apiKey: stored };
+	}
+	const envKey = getEnvApiKey("openrouter");
+	if (envKey) return { provider: "openrouter", apiKey: envKey };
+	return null;
+}
+
+async function findGeminiImageCredentials(modelRegistry?: ModelRegistry): Promise<ImageApiKey | null> {
+	const stored = await modelRegistry?.getApiKeyForProvider("google");
+	if (isAuthenticated(stored) && typeof stored === "string") {
+		return { provider: "gemini", apiKey: stored };
+	}
+	const envKey = getEnvApiKey("google") ?? $env.GOOGLE_API_KEY;
+	if (envKey) return { provider: "gemini", apiKey: envKey };
+	return null;
+}
+
 async function findOpenAIHostedImageCredentials(
 	modelRegistry: ModelRegistry | undefined,
 	activeModel: Model | undefined,
@@ -595,7 +618,7 @@ async function enumerateCustomImageCredentials(
 	// authenticated image-only model is returned so the candidate picker can
 	// offer the full catalog, not just whichever model the provider lists
 	// first.
-	const candidates = modelRegistry.getAll().filter(model => model.imageOnly && model.baseUrl);
+	const candidates = modelRegistry.getAll().filter(model => model.imageOnly && isCustomImageModel(model));
 	const ordered = activeModel
 		? [...candidates].sort(
 				(a, b) => (a.provider === activeModel.provider ? -1 : 0) - (b.provider === activeModel.provider ? -1 : 0),
@@ -640,14 +663,12 @@ async function findImageApiKey(
 		if (antigravity) return antigravity;
 		// Fall through to auto-detect if preferred provider key not found.
 	} else if (preferredImageProvider === "gemini") {
-		const geminiKey = getEnvApiKey("google");
-		if (geminiKey) return { provider: "gemini", apiKey: geminiKey };
-		const googleKey = $env.GOOGLE_API_KEY;
-		if (googleKey) return { provider: "gemini", apiKey: googleKey };
+		const gemini = await findGeminiImageCredentials(modelRegistry);
+		if (gemini) return gemini;
 		// Fall through to auto-detect if preferred provider key not found.
 	} else if (preferredImageProvider === "openrouter") {
-		const openRouterKey = getEnvApiKey("openrouter");
-		if (openRouterKey) return { provider: "openrouter", apiKey: openRouterKey };
+		const openRouter = await findOpenRouterImageCredentials(modelRegistry);
+		if (openRouter) return openRouter;
 		// Fall through to auto-detect if preferred provider key not found.
 	} else if (preferredImageProvider === "xai") {
 		const xai = await findXAIImageCredentials(modelRegistry);
@@ -673,8 +694,11 @@ async function findImageApiKey(
 	const xai = await findXAIImageCredentials(modelRegistry);
 	if (xai) return xai;
 
-	const openRouterKey = getEnvApiKey("openrouter");
-	if (openRouterKey) return { provider: "openrouter", apiKey: openRouterKey };
+	const openRouter = await findOpenRouterImageCredentials(modelRegistry);
+	if (openRouter) return openRouter;
+
+	const gemini = await findGeminiImageCredentials(modelRegistry);
+	if (gemini) return gemini;
 
 	// Zero-credential fallback: Pollinations serves free best-effort image
 	// generation with no API key, so it is always available as a last resort.
@@ -736,14 +760,8 @@ export async function enumerateImageCandidates(
 	pushAll(await enumerateCustomImageCredentials(modelRegistry, activeModel, sessionId));
 	if (modelRegistry) push(await findAntigravityCredentials(modelRegistry));
 	push(await findXAIImageCredentials(modelRegistry));
-	const openRouterKey = getEnvApiKey("openrouter");
-	if (openRouterKey) push({ provider: "openrouter", apiKey: openRouterKey });
-	const geminiKey = getEnvApiKey("google");
-	if (geminiKey) push({ provider: "gemini", apiKey: geminiKey });
-	else {
-		const googleKey = $env.GOOGLE_API_KEY;
-		if (googleKey) push({ provider: "gemini", apiKey: googleKey });
-	}
+	push(await findOpenRouterImageCredentials(modelRegistry));
+	push(await findGeminiImageCredentials(modelRegistry));
 
 	// Zero-credential option — always present, listed last as the fallback.
 	push({ provider: "pollinations", apiKey: "public" });
@@ -1254,7 +1272,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					: provider === "custom"
 						? (apiKey.model?.id ?? "")
 						: provider === "antigravity"
-							? DEFAULT_ANTIGRAVITY_MODEL
+							? (params.model as string | undefined) || DEFAULT_ANTIGRAVITY_MODEL
 							: provider === "openrouter"
 								? DEFAULT_OPENROUTER_MODEL
 								: provider === "xai"
@@ -1576,20 +1594,28 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					resolvedImages,
 				);
 
-				const response = await fetch(`${ANTIGRAVITY_ENDPOINT}/v1internal:streamGenerateContent?alt=sse`, {
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey.apiKey}`,
-						"Content-Type": "application/json",
-						Accept: "text/event-stream",
-						"User-Agent": getAntigravityUserAgent(),
-					},
-					body: JSON.stringify(requestBody),
-					signal: requestSignal,
-				});
+				let response: Response | undefined;
+				let lastErrorMessage = "Antigravity image request failed";
+				for (let idx = 0; idx < ANTIGRAVITY_ENDPOINTS.length; idx++) {
+					const endpoint = ANTIGRAVITY_ENDPOINTS[idx];
+					const attemptResponse = await fetch(`${endpoint}/v1internal:streamGenerateContent?alt=sse`, {
+						method: "POST",
+						headers: {
+							Authorization: `Bearer ${apiKey.apiKey}`,
+							"Content-Type": "application/json",
+							Accept: "text/event-stream",
+							"User-Agent": getAntigravityUserAgent(),
+						},
+						body: JSON.stringify(requestBody),
+						signal: requestSignal,
+					});
 
-				if (!response.ok) {
-					const errorText = await response.text();
+					if (attemptResponse.ok) {
+						response = attemptResponse;
+						break;
+					}
+
+					const errorText = await attemptResponse.text();
 					let message = errorText;
 					try {
 						const parsed = JSON.parse(errorText) as { error?: { message?: string } };
@@ -1597,7 +1623,23 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					} catch {
 						// Keep raw text.
 					}
-					throw new Error(`Antigravity image request failed (${response.status}): ${message}`);
+					lastErrorMessage = `Antigravity image request failed (${attemptResponse.status}): ${message}`;
+
+					const hasFallback = idx + 1 < ANTIGRAVITY_ENDPOINTS.length;
+					const shouldFallback =
+						hasFallback &&
+						!requestSignal?.aborted &&
+						(attemptResponse.status === 403 ||
+							attemptResponse.status === 404 ||
+							attemptResponse.status === 429 ||
+							attemptResponse.status >= 500);
+					if (!shouldFallback) {
+						throw new Error(lastErrorMessage);
+					}
+				}
+
+				if (!response) {
+					throw new Error(lastErrorMessage);
 				}
 
 				const parsed = await parseAntigravitySseForImage(response, requestSignal);
