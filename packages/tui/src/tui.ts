@@ -1119,10 +1119,11 @@ export class TUI extends Container {
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = viewportStart + row + i;
 				if (idx >= 0 && idx < result.length) {
-					// Defensive: truncate overlay line to declared width before compositing
-					// (components should already respect width, but this ensures it)
+					// Never slice or truncate image escape lines (Kitty/iTerm2/Sixel); they are not printable columns.
 					const truncatedOverlayLine =
-						visibleWidth(overlayLines[i]) > w ? sliceByColumn(overlayLines[i], 0, w, true) : overlayLines[i];
+						TERMINAL.isImageLine(overlayLines[i]) || visibleWidth(overlayLines[i]) <= w
+							? overlayLines[i]
+							: sliceByColumn(overlayLines[i], 0, w, true);
 					result[idx] = this.#compositeLineAt(result[idx], truncatedOverlayLine, col, w, termWidth);
 					modifiedLines.add(idx);
 				}
@@ -1134,6 +1135,7 @@ export class TUI extends Container {
 		// guarantee this, but we verify here to prevent crashes from any edge cases
 		// Only check lines that were actually modified (optimization)
 		for (const idx of modifiedLines) {
+			if (TERMINAL.isImageLine(result[idx])) continue;
 			const lineWidth = visibleWidth(result[idx]);
 			if (lineWidth > termWidth) {
 				result[idx] = sliceByColumn(result[idx], 0, termWidth, true);
@@ -1152,6 +1154,7 @@ export class TUI extends Container {
 		totalWidth: number,
 	): string {
 		if (TERMINAL.isImageLine(baseLine)) return baseLine;
+		if (TERMINAL.isImageLine(overlayLine)) return overlayLine;
 
 		// Single pass through baseLine extracts both before and after segments
 		const afterStart = startCol + overlayWidth;

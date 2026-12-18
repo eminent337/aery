@@ -23,6 +23,10 @@ export interface ImageOptions {
 	 * stacking a fresh copy in kitty's graphics store.
 	 */
 	imageKey?: string;
+	/** Replace previous Kitty placement in-place without emitting `a=d,d=I` first. */
+	replaceInPlace?: boolean;
+	/** Center the graphic horizontally within the rendered `width`. */
+	centerHorizontally?: boolean;
 }
 
 export class Image implements Component {
@@ -88,6 +92,7 @@ export class Image implements Component {
 				maxHeightCells: effectiveMaxHeight,
 				imageId: this.#imageId,
 				includeTransmit: this.#imageId != null,
+				replaceInPlace: this.#options.replaceInPlace,
 			});
 
 			if (result) {
@@ -102,14 +107,19 @@ export class Image implements Component {
 					// Legacy anonymous transmit-display path (non-placeholder terminals).
 					// Return `rows` lines so TUI accounts for image height. First
 					// (rows-1) lines are empty (TUI clears them). Last line: save cursor
-					// (\x1b7), move up to top of image, emit sequence, and restore cursor
-					// (\x1b8) so hardware cursor position NEVER drifts even if moveUp clamps.
+					// (\x1b7), move up to top of image, optionally move right to center,
+					// emit sequence, and restore cursor (\x1b8) so hardware cursor NEVER drifts.
 					lines = [];
 					for (let i = 0; i < result.rows - 1; i++) {
 						lines.push("");
 					}
 					const moveUp = result.rows > 1 ? `\x1b[${result.rows - 1}A` : "";
-					lines.push(`\x1b7${moveUp}${result.sequence}\x1b8`);
+					const padCols =
+						this.#options.centerHorizontally && result.columns > 0
+							? Math.max(0, Math.floor((width - result.columns) / 2))
+							: 0;
+					const moveRight = padCols > 0 ? `\x1b[${padCols}C` : "";
+					lines.push(`\x1b7${moveUp}${moveRight}${result.sequence}\x1b8`);
 				}
 			} else {
 				const fallback = imageFallback(this.#mimeType, this.#dimensions, this.#options.filename);

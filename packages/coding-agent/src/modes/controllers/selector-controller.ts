@@ -1526,21 +1526,25 @@ export class SelectorController {
 
 	showMediaStudio(): void {
 		let overlayHandle: OverlayHandle | undefined;
+		let studio: AeryMediaStudioOverlay | undefined;
 
 		const done = () => {
+			studio?.dispose();
 			overlayHandle?.hide();
 			this.ctx.ui.requestRender();
 		};
 
 		// The media studio runs the real generate_image / generate_video tools,
 		// so it needs the live session's model registry + cwd wired in.
-		MediaStateManager.instance().setContext({
+		const mediaManager = MediaStateManager.instance();
+		mediaManager.setContext({
 			modelRegistry: this.ctx.session.modelRegistry,
 			sessionId: this.ctx.session.sessionId,
 			cwd: this.ctx.sessionManager.getCwd(),
 		});
+		void mediaManager.loadGalleryFromDisk();
 
-		const studio = new AeryMediaStudioOverlay();
+		studio = new AeryMediaStudioOverlay();
 		studio.onClose = done;
 		studio.onRequestRender = () => this.ctx.ui.requestRender();
 

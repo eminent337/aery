@@ -244,6 +244,12 @@ export interface ImageRenderOptions {
 	imageId?: number;
 	/** Include the full base64 transmit in the returned sequence (first render only). */
 	includeTransmit?: boolean;
+	/**
+	 * Omit the leading `a=d,d=I` delete-before-transmit APC when re-sending with an
+	 * existing `imageId`, letting Kitty/Ghostty/WezTerm atomically swap the frame in place
+	 * without a blank black flicker between video frames.
+	 */
+	replaceInPlace?: boolean;
 }
 
 // Default cell dimensions - updated by TUI when terminal responds to query
@@ -271,6 +277,7 @@ export function encodeKitty(
 		columns?: number;
 		rows?: number;
 		imageId?: number;
+		replaceInPlace?: boolean;
 	} = {},
 ): string {
 	const CHUNK_SIZE = 4096;
@@ -284,9 +291,9 @@ export function encodeKitty(
 	if (options.imageId) {
 		params.push(`i=${options.imageId}`, "p=1");
 	}
-	// Delete any prior placement for this stable imageId before re-transmitting
-	// so repaints, resizes, and video frames replace in-place instead of stacking.
-	const clearPrefix = options.imageId ? encodeKittyDeleteImage(options.imageId) : "";
+	// Delete any prior placement for this stable imageId unless replaceInPlace is requested
+	// (e.g., streaming video frames that swap atomically in-place without flashing blank).
+	const clearPrefix = options.imageId && !options.replaceInPlace ? encodeKittyDeleteImage(options.imageId) : "";
 
 	if (base64Data.length <= CHUNK_SIZE) {
 		return `${clearPrefix}\x1b_G${params.join(",")};${base64Data}\x1b\\`;
@@ -526,7 +533,7 @@ export function renderImage(
 	base64Data: string,
 	imageDimensions: ImageDimensions,
 	options: ImageRenderOptions = {},
-): { sequence: string; rows: number; lines?: string[] } | null {
+): { sequence: string; rows: number; columns: number; lines?: string[] } | null {
 	if (!TERMINAL.imageProtocol) {
 		return null;
 	}
@@ -549,14 +556,15 @@ export function renderImage(
 			if (options.includeTransmit) {
 				lines[0] = encodeKittyTransmitOnce(base64Data, options.imageId) + lines[0];
 			}
-			return { sequence: "", rows: fit.rows, lines };
+			return { sequence: "", rows: fit.rows, columns: fit.columns, lines };
 		}
 		const sequence = encodeKitty(base64Data, {
 			columns: fit.columns,
 			rows: fit.rows,
 			imageId: options.imageId,
+			replaceInPlace: options.replaceInPlace,
 		});
-		return { sequence, rows: fit.rows };
+		return { sequence, rows: fit.rows, columns: fit.columns };
 	}
 
 	if (TERMINAL.imageProtocol === ImageProtocol.Sixel) {
@@ -565,7 +573,7 @@ export function renderImage(
 			const targetHeightPx = Math.max(1, fit.rows * cellDims.heightPx);
 			const decoded = new Uint8Array(Buffer.from(base64Data, "base64"));
 			const sequence = encodeSixel(decoded, targetWidthPx, targetHeightPx);
-			return { sequence, rows: fit.rows };
+			return { sequence, rows: fit.rows, columns: fit.columns };
 		} catch {
 			return null;
 		}
@@ -576,7 +584,7 @@ export function renderImage(
 			height: "auto",
 			preserveAspectRatio: options.preserveAspectRatio ?? true,
 		});
-		return { sequence, rows: fit.rows };
+		return { sequence, rows: fit.rows, columns: fit.columns };
 	}
 
 	return null;

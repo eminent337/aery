@@ -1,23 +1,9 @@
 /**
- * AERY Studio "generate" tab: prompt-driven image/video generation hub.
+ * AERY Media Studio control state & model picker panel.
  *
- * Layout:
- *   ✦ Generate   [● Image] ( Video )   model: auto (best free)
- *   tab = switch mode · m = pick model · enter = generate · ←/→ = gallery
- *
- *   prompt > a hummingbird over a red flower▊
- *
- *   Queue
- *     ▶ Video · hummingbird — rendering… 40% (30s elapsed)
- *     ✓ Image · skyline sketch — done
- *
- *   Gallery
- *     ▶ 🖼 skyline sketch · agnes/agnes-image-2.5-flash
- *       🎬 hummingbird · agnes/agnes-video-2.5-flash
- *
- * Generation goes through MediaStateManager → the REAL generate_image /
- * generate_video tool execute() — providers, retries and rate limits live in
- * exactly one place; the chat tool cards are untouched.
+ * Manages prompt input state, Image/Video mode selection, and the inline
+ * model picker. Generation settings and gallery persistence live in
+ * MediaStateManager so Studio header & jobs always share one source of truth.
  */
 
 import { Container, Input, matchesKey, Spacer, Text } from "@aryee337/aery-tui";
@@ -89,9 +75,15 @@ export class StudioMediaPanel extends Container {
 		this.#buildLayout();
 	}
 
-	/** Current prompt-box text (the overlay may need it for the picker flow). */
+	/** Current prompt-box text. */
 	getPrompt(): string {
 		return this.#promptInput.getValue();
+	}
+
+	/** Populate the prompt input (e.g., remixing a selected gallery item). */
+	setPrompt(text: string): void {
+		this.#promptInput.setValue(text);
+		this.#buildLayout();
 	}
 
 	/** Overlay-driven model pick (from the candidate enumerator list). */
@@ -160,16 +152,27 @@ export class StudioMediaPanel extends Container {
 		return this.#mode;
 	}
 
-	/** Overlay-driven mode switch (tab in the header). */
+	/** Overlay-driven mode switch. */
 	setMode(kind: MediaKind): void {
 		this.#mode = kind;
 		this.#buildLayout();
 	}
 
+	/** Render just the picker lines when the model picker modal is open. */
+	renderPickerLines(): string[] {
+		if (this.#pickerItems.length === 0) return [];
+		const out: string[] = [theme.bold("  Pick a model:")];
+		for (let i = 0; i < this.#pickerItems.length; i++) {
+			const marker = i === this.#pickerIndex ? theme.fg("accent", " ▶") : "  ";
+			out.push(`${marker} ${this.#pickerItems[i]}`);
+		}
+		out.push(theme.fg("muted", "    ↑/↓ move · enter confirm · esc cancel"));
+		return out;
+	}
+
 	#buildLayout(): void {
 		this.clear();
 
-		// Header: mode toggle + model line
 		const imageTab = this.#mode === "image" ? "[● Image]" : "(  Image )";
 		const videoTab = this.#mode === "video" ? "[● Video]" : "(  Video )";
 		const settings = this.#settingsLine();
@@ -188,11 +191,9 @@ export class StudioMediaPanel extends Container {
 		);
 		this.addChild(new Spacer(1));
 
-		// Prompt input
 		this.addChild(this.#promptInput);
 		this.addChild(new Spacer(1));
 
-		// Live model picker (alt+m) — sits between prompt and queue.
 		if (this.#pickerItems.length > 0) {
 			this.addChild(new Text(theme.bold("  Pick a model:"), 0, 0));
 			for (let i = 0; i < this.#pickerItems.length; i++) {
@@ -203,7 +204,6 @@ export class StudioMediaPanel extends Container {
 			this.addChild(new Spacer(1));
 		}
 
-		// Queue: up to 4 most recent jobs (oldest first)
 		this.addChild(new Text(theme.bold("  Queue"), 0, 0));
 		const jobs = this.#snapshot.jobs.slice(-4);
 		if (jobs.length === 0) {
@@ -215,7 +215,6 @@ export class StudioMediaPanel extends Container {
 		}
 		this.addChild(new Spacer(1));
 
-		// Gallery strip
 		this.addChild(new Text(theme.bold("  Gallery"), 0, 0));
 		const gallery = this.#snapshot.gallery;
 		if (gallery.length === 0) {
@@ -243,7 +242,6 @@ export class StudioMediaPanel extends Container {
 		}
 	}
 
-	/** fal-style settings summary for the current mode. */
 	#settingsLine(): string {
 		const model = this.#model ?? "auto (best free)";
 		if (this.#mode === "image") {
@@ -273,7 +271,6 @@ export class StudioMediaPanel extends Container {
 	 * global keys. Returns true when the key was consumed.
 	 */
 	handleMediaKey(data: string): boolean {
-		// Model picker navigation first (it owns ↑/↓/enter/esc while open).
 		if (this.#pickerItems.length > 0) {
 			if (matchesKey(data, "up")) {
 				this.movePicker(-1);
@@ -292,28 +289,23 @@ export class StudioMediaPanel extends Container {
 				this.closePicker();
 				return true;
 			}
+			return true;
 		}
 
-		// Tab toggles Image/Video (the overlay's TabBar consumes its own tab
-		// handling first, so this only fires when the overlay delegates).
-		if (matchesKey(data, "left") || matchesKey(data, "right")) {
+		const promptValue = this.#promptInput.getValue();
+		// Navigate gallery with plain ←/→ only when the prompt box is empty so cursor editing works.
+		if (promptValue.length === 0 && (matchesKey(data, "left") || matchesKey(data, "right"))) {
 			const delta = matchesKey(data, "left") ? -1 : 1;
 			this.#callbacks.onMoveSelection(delta);
 			return true;
 		}
+
 		if (data === "\r" || data === "\n") {
-			const prompt = this.#promptInput.getValue().trim();
+			const prompt = promptValue.trim();
 			if (prompt.length === 0) {
-				// Empty prompt + selection: remix (re-run) gallery images,
-				// open the player for gallery videos.
 				const selected = this.#snapshot.gallery[this.#snapshot.selectedIndex];
 				if (selected && selected.kind === "video") {
 					this.#callbacks.onOpenInPlayer(selected.path);
-					return true;
-				}
-				if (selected && selected.kind === "image") {
-					this.#callbacks.onGenerate("image", selected.prompt);
-					return true;
 				}
 				return true;
 			}

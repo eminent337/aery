@@ -209,6 +209,61 @@ describe("kitty image dedup (stable id + placeholder placement)", () => {
 		expect(transmit?.p).toBe("1");
 		expect(transmit?.f).toBe("100");
 	});
+
+	it("replaceInPlace: true omits a=d,d=I so streaming video frames swap atomically without blank flash", () => {
+		setKittyGraphics({ unicodePlaceholders: false });
+		const result = renderImage(BASE64_ONE_PIXEL_PNG, SQUARE_DIMENSIONS, {
+			maxWidthCells: 10,
+			maxHeightCells: 4,
+			imageId: 105,
+			replaceInPlace: true,
+		});
+
+		expect(result).not.toBeNull();
+		const apcs = kittyApcs(result?.sequence ?? "");
+		expect(apcs.length).toBe(1);
+		expect(apcs[0]?.a).toBe("T");
+		expect(apcs[0]?.i).toBe("105");
+		expect(apcs[0]?.p).toBe("1");
+		expect(apcs[0]?.C).toBe("1");
+	});
+
+	it("TUI overlay compositing preserves Kitty image lines emitted by full-screen overlays intact", async () => {
+		setKittyGraphics({ unicodePlaceholders: false });
+		const term = new VirtualTerminal(80, 12);
+		const writes = capture(term);
+		const tui = new TUI(term);
+		tui.addChild({
+			render: w => Array.from({ length: 12 }, () => "base".padEnd(w, " ")),
+			invalidate: () => {},
+		});
+
+		const img = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: s => s },
+			{ maxWidthCells: 20, maxHeightCells: 4, imageKey: "overlay-test-img", centerHorizontally: true },
+			SQUARE_DIMENSIONS,
+		);
+		const overlayComp = {
+			render: (w: number) => {
+				const rendered = img.render(w - 4);
+				const out = [`┌${"─".repeat(w - 2)}┐`, ...rendered];
+				while (out.length < 12) out.push(`│${" ".repeat(w - 2)}│`);
+				return out;
+			},
+			invalidate: () => {},
+		};
+		tui.showOverlay(overlayComp, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: 0 });
+		tui.start();
+		await settle(term);
+		tui.stop();
+
+		const fullBytes = writes.join("");
+		const apcs = kittyApcs(fullBytes);
+		expect(apcs.some(p => p.a === "T" && p.p === "1")).toBe(true);
+		expect(fullBytes).not.toContain("\x1b_G\x1b\\");
+	});
 });
 
 async function settle(term: VirtualTerminal): Promise<void> {

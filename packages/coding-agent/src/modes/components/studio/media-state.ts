@@ -15,6 +15,10 @@ import { type ImageGenParams, imageGenTool } from "../../../tools/image-gen";
 import { type VideoGenParams, videoGenTool } from "../../../tools/video-gen";
 import type { MediaGalleryItem, MediaJob, MediaJobStatus, MediaKind } from "./media-types";
 
+/** Supported gallery file extensions and minimum size (skip corrupt 1-byte stubs). */
+const STUDIO_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const STUDIO_VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv"]);
+const MIN_GALLERY_FILE_BYTES = 1024;
 /** Static status → short label (fixed string keys → Record). */
 const STATUS_LABEL: Record<MediaJobStatus, string> = {
 	queued: "queued",
@@ -355,6 +359,82 @@ export class MediaStateManager {
 	}
 
 	/**
+	 * Scan ~/.aery/studio/{images,videos} for existing renders and merge them
+	 * into the gallery (skips tiny/corrupt stub files < 1024 bytes).
+	 */
+	async loadGalleryFromDisk(studioDir?: string): Promise<number> {
+		try {
+			const storedSet = new Set(this.#gallery.map(item => item.path));
+			const loaded: MediaGalleryItem[] = [];
+			const rootDir = studioDir ?? path.join(os.homedir(), ".aery", "studio");
+			const subdirs: Array<{ kind: MediaKind; dir: string; exts: Set<string> }> = [
+				{ kind: "image", dir: path.join(rootDir, "images"), exts: STUDIO_IMAGE_EXTS },
+				{ kind: "video", dir: path.join(rootDir, "videos"), exts: STUDIO_VIDEO_EXTS },
+			];
+			for (const { kind, dir, exts } of subdirs) {
+				let entries: string[];
+				try {
+					entries = await fs.readdir(dir);
+				} catch {
+					continue;
+				}
+				for (const name of entries) {
+					const ext = path.extname(name).toLowerCase();
+					if (!exts.has(ext)) continue;
+					const filePath = path.join(dir, name);
+					if (storedSet.has(filePath)) continue;
+					let stat: Awaited<ReturnType<typeof fs.stat>>;
+					try {
+						stat = await fs.stat(filePath);
+					} catch {
+						continue;
+					}
+					if (!stat.isFile() || stat.size < MIN_GALLERY_FILE_BYTES) continue;
+					let prompt = path.basename(name, ext).replace(/[-_]+/g, " ").trim() || name;
+					let provider = "disk";
+					let model = kind === "image" ? "saved image" : "saved video";
+					let timestamp = stat.mtimeMs;
+					try {
+						const rawMeta = await fs.readFile(`${filePath}.meta.json`, "utf8");
+						const meta = JSON.parse(rawMeta) as {
+							prompt?: string;
+							provider?: string;
+							model?: string;
+							timestamp?: number;
+						};
+						if (typeof meta.prompt === "string" && meta.prompt.trim()) prompt = meta.prompt.trim();
+						if (typeof meta.provider === "string" && meta.provider.trim()) provider = meta.provider.trim();
+						if (typeof meta.model === "string" && meta.model.trim()) model = meta.model.trim();
+						if (typeof meta.timestamp === "number" && Number.isFinite(meta.timestamp)) timestamp = meta.timestamp;
+					} catch {
+						// Missing/corrupt sidecar is fine; fall back to file metadata.
+					}
+					loaded.push({
+						id: `disk:${filePath}`,
+						kind,
+						path: filePath,
+						provider,
+						model,
+						prompt,
+						timestamp,
+					});
+				}
+			}
+			if (loaded.length === 0) return 0;
+			loaded.sort((a, b) => b.timestamp - a.timestamp);
+			const wasEmpty = this.#gallery.length === 0;
+			this.#gallery = [...this.#gallery, ...loaded].sort((a, b) => b.timestamp - a.timestamp).slice(0, 50);
+			if (wasEmpty || this.#selectedIndex < 0 || this.#selectedIndex >= this.#gallery.length) {
+				this.#selectedIndex = 0;
+			}
+			this.#notify();
+			return loaded.length;
+		} catch {
+			return 0;
+		}
+	}
+
+	/**
 	 * Copy completed renders into ~/.aery/studio/ (temp files do not survive
 	 * reboots) and record gallery entries pointing at the persistent copies.
 	 */
@@ -376,6 +456,18 @@ export class MediaStateManager {
 				const destPath = path.join(dir, fileName);
 				await fs.copyFile(srcPath, destPath);
 				storedPath = destPath;
+				await fs
+					.writeFile(
+						`${destPath}.meta.json`,
+						JSON.stringify({
+							prompt: job.subject,
+							provider: job.provider ?? "auto",
+							model: job.model ?? "auto",
+							timestamp: job.finishedAt ?? Date.now(),
+						}),
+						"utf8",
+					)
+					.catch(() => {});
 			} catch {
 				// Keep the temp path if the copy fails.
 			}
