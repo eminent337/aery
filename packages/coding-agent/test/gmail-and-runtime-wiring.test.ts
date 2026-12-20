@@ -1,3 +1,4 @@
+import { getAgentDir, setAgentDir } from "@aryee337/aery-utils";
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -9,14 +10,23 @@ import {
 	encodeMimeMessage,
 	GmailClient,
 	GmailCredentialStore,
+	resolveGmailReplyRecipient,
 	runGmailLocalhostOAuthLogin,
 } from "../src/connectors/gmail";
 import { extractPlainTextFromRfc822, parseRawEmailHeaders } from "../src/connectors/gmail-imap";
 import {
 	buildGmailSearchUrl,
+	extractEmailAddress,
 	extractGmailEmailFromMeta,
+	formatGmailScheduleInputs,
 	formatGmailScheduleParts,
+	formatThreadBody,
 	GMAIL_INBOX_URL,
+	isOnlySelfRecipients,
+	matchesDraftRowId,
+	matchGmailToolbarButton,
+	normalizeGmailButtonText,
+	selectPrimaryThreadMessage,
 } from "../src/connectors/gmail-browser";
 import { ProactivityDispatcher } from "../src/cron/proactivity-dispatcher";
 import { ProactivityObserver } from "../src/cron/proactivity-observer";
@@ -740,30 +750,44 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(evening.timeStr).toBe("9:30 PM");
 		expect(() => formatGmailScheduleParts("not-a-date")).toThrow(/Invalid schedule date/);
 
-		const tool = new GmailTool({ cwd: process.cwd() } as ToolSession);
-		await expect(
-			tool.execute("g-sched-1", {
-				action: "schedule_send",
-				to: "someone@example.com",
-				subject: "Follow-up",
-				body: "Checking in",
-				send_at: "2026-12-02 09:00",
-			}),
-		).rejects.toThrow(/Browser Sign-In/);
-		await expect(
-			tool.execute("g-reply-1", {
-				action: "reply",
-				message_id: "msg-123",
-				body: "Sounds good!",
-			}),
-		).rejects.toThrow(/TrustGate/);
-		await expect(
-			tool.execute("g-fwd-1", {
-				action: "forward",
-				message_id: "msg-123",
-				to: "someone@example.com",
-			}),
-		).rejects.toThrow(/TrustGate/);
+		const usFmt = formatGmailScheduleInputs("2026-12-21 13:30", "Dec 19, 2026", "12:09\u202fPM");
+		expect(usFmt.finalDateStr).toBe("Dec 21, 2026");
+		expect(usFmt.finalTimeStr).toBe("1:30 PM");
+
+		const ukFmt = formatGmailScheduleInputs("2026-12-21 13:30", "19 Dec 2026", "14:05");
+		expect(ukFmt.finalDateStr).toBe("21 Dec 2026");
+		expect(ukFmt.finalTimeStr).toBe("13:30");
+
+		const prevAgentDir = getAgentDir();
+		setAgentDir(makeTempDir("aery-gmail-sched-"));
+		try {
+			const tool = new GmailTool({ cwd: process.cwd() } as ToolSession);
+			await expect(
+				tool.execute("g-sched-1", {
+					action: "schedule_send",
+					to: "someone@example.com",
+					subject: "Follow-up",
+					body: "Checking in",
+					send_at: "2026-12-02 09:00",
+				}),
+			).rejects.toThrow(/Browser Sign-In/);
+			await expect(
+				tool.execute("g-reply-1", {
+					action: "reply",
+					message_id: "msg-123",
+					body: "Sounds good!",
+				}),
+			).rejects.toThrow(/TrustGate/);
+			await expect(
+				tool.execute("g-fwd-1", {
+					action: "forward",
+					message_id: "msg-123",
+					to: "someone@example.com",
+				}),
+			).rejects.toThrow(/TrustGate/);
+		} finally {
+			setAgentDir(prevAgentDir);
+		}
 	});
 
 	test("WhatsApp extracts wrapped deviceSentMessage/ephemeralMessage text and handles recent self-chat append frames", async () => {
@@ -1382,5 +1406,245 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 		expect(text).toContain("scholarship-guide.pdf");
 		expect(text).toContain("/tmp/aery-whatsapp-media/scholarship-guide.pdf");
 		expect(text).toContain("read_doc");
+	});
+
+	test("matchesDraftRowId matches legacy and prefixed Gmail draft row attributes accurately", () => {
+		const attrs = {
+			"data-thread-id": "#thread-a:r1234634991251769392",
+			"data-legacy-thread-id": "1a28e05702e3e963",
+			"data-legacy-last-message-id": "1a28e05726b371f9",
+			"data-standalone-draft-id": "#msg-a:r3888524201182616241",
+			"data-legacy-standalone-draft-id": "1a28e05726b371f9",
+		};
+		expect(matchesDraftRowId(attrs, "1a28e05726b371f9")).toBe(true);
+		expect(matchesDraftRowId(attrs, "1a28e05702e3e963")).toBe(true);
+		expect(matchesDraftRowId(attrs, "r3888524201182616241")).toBe(true);
+		expect(matchesDraftRowId(attrs, "#msg-a:r3888524201182616241")).toBe(true);
+		expect(matchesDraftRowId(attrs, "#thread-a:r1234634991251769392")).toBe(true);
+		expect(matchesDraftRowId(attrs, "1a28e2083d9366f6")).toBe(false);
+		expect(matchesDraftRowId(attrs, "")).toBe(false);
+	});
+
+	test("normalizeGmailButtonText and matchGmailToolbarButton handle shortcut suffixes and text-only buttons", () => {
+		expect(normalizeGmailButtonText("Discard draft \u202a(Ctrl-Shift-D)\u202c")).toBe("Discard draft");
+		expect(normalizeGmailButtonText("Delete (#)")).toBe("Delete");
+		expect(normalizeGmailButtonText("  Discard   drafts  ")).toBe("Discard drafts");
+		expect(
+			matchGmailToolbarButton(
+				{ ariaLabel: null, tooltip: null, text: "Discard drafts" },
+				["Discard drafts", "Discard draft"],
+			),
+		).toBe(true);
+		expect(
+			matchGmailToolbarButton(
+				{ ariaLabel: "Discard draft \u202a(Ctrl-Shift-D)\u202c", tooltip: null, text: "" },
+				["Discard drafts", "Discard draft"],
+			),
+		).toBe(true);
+		expect(
+			matchGmailToolbarButton(
+				{ ariaLabel: "Mark as read", tooltip: "Mark as read", text: "" },
+				["Discard drafts", "Discard draft"],
+			),
+		).toBe(false);
+	});
+
+	test("OAuth GmailClient.manageMessage trash deletes matching drafts and calls /trash for normal messages", async () => {
+		const dir = makeTempDir("aery-gmail-trash-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+		store.save({
+			clientId: "cid",
+			clientSecret: "csec",
+			refreshToken: "rtok",
+			accessToken: "fresh-tok",
+			expiresAt: Date.now() + 3_600_000,
+		});
+
+		const calls: Array<{ url: string; method: string }> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			calls.push({ url, method });
+
+			if (url.includes("/drafts?maxResults=100") && method === "GET") {
+				return new Response(
+					JSON.stringify({
+						drafts: [{ id: "r-draft-99", message: { id: "msg-draft-99", threadId: "thr-draft-99" } }],
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/drafts/r-draft-99") && method === "DELETE") {
+				return new Response(null, { status: 204 });
+			}
+			if (url.endsWith("/messages/normal-msg-42/trash") && method === "POST") {
+				return new Response(JSON.stringify({ id: "normal-msg-42", labelIds: ["TRASH"] }), { status: 200 });
+			}
+			return new Response("Not Found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		const client = new GmailClient(store, mockFetch);
+
+		await client.manageMessage("msg-draft-99", "trash");
+		expect(calls.some(c => c.method === "DELETE" && c.url.endsWith("/drafts/r-draft-99"))).toBe(true);
+		expect(calls.some(c => c.url.includes("/messages/msg-draft-99/trash"))).toBe(false);
+
+		calls.length = 0;
+		await client.manageMessage("normal-msg-42", "trash");
+		expect(calls.some(c => c.method === "POST" && c.url.endsWith("/messages/normal-msg-42/trash"))).toBe(true);
+		expect(calls.some(c => c.method === "DELETE")).toBe(false);
+	});
+
+	test("selectPrimaryThreadMessage selects exact card ID or last expanded card (never first collapsed)", () => {
+		const cards = [
+			{
+				id: "1a28000000000001",
+				from: "Peter Aryee <paryee.geospatial@gmail.com>",
+				to: "lchasmer@uwo.ca",
+				date: "Dec 16, 2026",
+				body: "Original inquiry",
+				attachments: [],
+			},
+			{
+				id: "#msg-f:1884835874106928228",
+				from: "Laura Chasmer <lchasmer@uwo.ca>",
+				to: "paryee.geospatial@gmail.com",
+				date: "Dec 17, 2026",
+				body: "Thanks for your email",
+				attachments: [],
+			},
+		];
+		expect(selectPrimaryThreadMessage(cards, "1884835874106928228")?.from).toBe("Laura Chasmer <lchasmer@uwo.ca>");
+		expect(selectPrimaryThreadMessage(cards, "#msg-f:1884835874106928228")?.from).toBe("Laura Chasmer <lchasmer@uwo.ca>");
+		expect(selectPrimaryThreadMessage(cards, "nonexistent-id")?.from).toBe("Laura Chasmer <lchasmer@uwo.ca>");
+		expect(selectPrimaryThreadMessage(cards, "1a28000000000001")?.from).toBe("Peter Aryee <paryee.geospatial@gmail.com>");
+		expect(selectPrimaryThreadMessage([], "1a28000000000001")).toBeNull();
+	});
+
+	test("formatThreadBody keeps single message plain and attributes multi-message threads", () => {
+		const single = [
+			{
+				id: "m1",
+				from: "Laura Chasmer <lchasmer@uwo.ca>",
+				to: "paryee.geospatial@gmail.com",
+				date: "Dec 17, 2026",
+				body: "Hi Peter",
+				attachments: [],
+			},
+		];
+		expect(formatThreadBody(single)).toBe("Hi Peter");
+
+		const multi = [
+			...single,
+			{
+				id: "m2",
+				from: "Peter Aryee <paryee.geospatial@gmail.com>",
+				to: "lchasmer@uwo.ca",
+				date: "Dec 18, 2026",
+				body: "Thank you!",
+				attachments: [],
+			},
+		];
+		const formatted = formatThreadBody(multi);
+		expect(formatted).toContain("Message 1 [m1] | From: Laura Chasmer <lchasmer@uwo.ca> | To: paryee.geospatial@gmail.com");
+		expect(formatted).toContain("Message 2 [m2] | From: Peter Aryee <paryee.geospatial@gmail.com> | To: lchasmer@uwo.ca");
+		expect(formatted).toContain("Hi Peter");
+		expect(formatted).toContain("Thank you!");
+	});
+
+	test("isOnlySelfRecipients and resolveGmailReplyRecipient prevent emailing yourself", () => {
+		expect(extractEmailAddress("Laura Chasmer <lchasmer@uwo.ca>")).toBe("lchasmer@uwo.ca");
+		expect(isOnlySelfRecipients(["paryee.geospatial@gmail.com"], "paryee.geospatial@gmail.com")).toBe(true);
+		expect(isOnlySelfRecipients(["Peter <paryee.geospatial@gmail.com>"], "paryee.geospatial@gmail.com")).toBe(true);
+		expect(
+			isOnlySelfRecipients(["paryee.geospatial@gmail.com", "lchasmer@uwo.ca"], "paryee.geospatial@gmail.com"),
+		).toBe(false);
+		expect(isOnlySelfRecipients([], "paryee.geospatial@gmail.com")).toBe(false);
+
+		expect(
+			resolveGmailReplyRecipient({
+				messageFrom: "Laura Chasmer <lchasmer@uwo.ca>",
+				messageTo: "paryee.geospatial@gmail.com",
+				selfEmail: "paryee.geospatial@gmail.com",
+			}),
+		).toBe("Laura Chasmer <lchasmer@uwo.ca>");
+		expect(
+			resolveGmailReplyRecipient({
+				messageFrom: "Peter Aryee <paryee.geospatial@gmail.com>",
+				messageTo: "paryee.geospatial@gmail.com, murray.richardson@carleton.ca",
+				selfEmail: "paryee.geospatial@gmail.com",
+			}),
+		).toBe("murray.richardson@carleton.ca");
+		expect(
+			resolveGmailReplyRecipient({
+				explicitTo: "lchasmer@uwo.ca",
+				messageFrom: "Peter Aryee <paryee.geospatial@gmail.com>",
+				messageTo: "paryee.geospatial@gmail.com",
+				selfEmail: "paryee.geospatial@gmail.com",
+			}),
+		).toBe("lchasmer@uwo.ca");
+		expect(() =>
+			resolveGmailReplyRecipient({
+				messageFrom: "Peter Aryee <paryee.geospatial@gmail.com>",
+				messageTo: "paryee.geospatial@gmail.com",
+				selfEmail: "paryee.geospatial@gmail.com",
+			}),
+		).toThrow(/own account/i);
+	});
+
+	test("OAuth GmailClient.replyMessage uses orig.to or explicit to when orig.from is self", async () => {
+		const dir = makeTempDir("aery-gmail-reply-");
+		const store = new GmailCredentialStore(path.join(dir, "gmail-auth.json"));
+		store.save({
+			clientId: "cid",
+			clientSecret: "csec",
+			refreshToken: "rtok",
+			accessToken: "fresh-tok",
+			expiresAt: Date.now() + 3_600_000,
+			email: "paryee.geospatial@gmail.com",
+		});
+
+		const sentBodies: string[] = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/messages/self-msg-1?format=full")) {
+				return new Response(
+					JSON.stringify({
+						id: "self-msg-1",
+						threadId: "thr-1",
+						payload: {
+							headers: [
+								{ name: "From", value: "Peter Aryee <paryee.geospatial@gmail.com>" },
+								{ name: "To", value: "Murray Richardson <murray.richardson@carleton.ca>" },
+								{ name: "Subject", value: "MSc Inquiry" },
+							],
+							body: { data: encodeBase64Url("Sent inquiry") },
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/messages/send") && init?.method === "POST") {
+				const parsed = JSON.parse(String(init.body)) as { raw: string };
+				sentBodies.push(decodeBase64Url(parsed.raw));
+				return new Response(JSON.stringify({ id: "sent-reply-1", threadId: "thr-1" }), { status: 200 });
+			}
+			return new Response("Not Found", { status: 404 });
+		}) as unknown as typeof fetch;
+
+		const client = new GmailClient(store, mockFetch);
+
+		const res1 = await client.replyMessage({ messageId: "self-msg-1", body: "Thank you!" });
+		expect(res1.to).toBe("Murray Richardson <murray.richardson@carleton.ca>");
+		expect(sentBodies[0]).toContain("To: Murray Richardson <murray.richardson@carleton.ca>");
+		expect(sentBodies[0]).toContain("Subject: Re: MSc Inquiry");
+
+		const res2 = await client.replyMessage({
+			messageId: "self-msg-1",
+			body: "Thank you override!",
+			to: "lchasmer@uwo.ca",
+		});
+		expect(res2.to).toBe("lchasmer@uwo.ca");
+		expect(sentBodies[1]).toContain("To: lchasmer@uwo.ca");
 	});
 });

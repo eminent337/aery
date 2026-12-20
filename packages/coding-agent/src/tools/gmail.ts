@@ -55,7 +55,7 @@ const gmailSchema = z.object({
 	query: z.string().optional().describe("Gmail search query, e.g. 'is:unread from:boss@example.com'"),
 	max_results: z.number().int().min(1).max(50).optional().describe("Max messages to return (default 10)"),
 	message_id: z.string().optional().describe("Gmail message ID for read, reply, forward, archive, star, trash, or label"),
-	to: z.string().optional().describe("Recipient email address for draft, send, schedule_send, or forward"),
+	to: z.string().optional().describe("Recipient email address for draft, send, schedule_send, forward, or optional recipient override for reply"),
 	cc: z.string().optional().describe("CC recipients"),
 	bcc: z.string().optional().describe("BCC recipients"),
 	subject: z.string().optional().describe("Email subject for draft, send, or schedule_send"),
@@ -404,16 +404,17 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 					const gate = new TrustGate({ rules });
 					const decision = gate.evaluate({
 						action: "gmail:reply",
-						args: { message_id: params.message_id },
+						args: { message_id: params.message_id, ...(params.to ? { to: params.to } : {}) },
 						origin: "user",
 						isReadOnly: false,
 						confirmationId: params.confirm_token,
 					});
 					if (!decision.allowed) {
 						if (_ctx?.hasUI && _ctx.ui) {
-							const ALLOW = `✓ Send reply on thread ${params.message_id}`;
+							const targetLabel = params.to ? ` to ${params.to}` : "";
+							const ALLOW = `✓ Send reply${targetLabel} on thread ${params.message_id}`;
 							const choice = await _ctx.ui.select(
-								`Allow Aery to send Gmail reply on thread ${params.message_id}?`,
+								`Allow Aery to send Gmail reply${targetLabel} on thread ${params.message_id}?`,
 								[ALLOW, "✖ Cancel"],
 								{ signal: _signal },
 							);
@@ -430,15 +431,17 @@ export class GmailTool implements AgentTool<typeof gmailSchema, GmailToolDetails
 				const res = await client.replyMessage({
 					messageId: params.message_id.trim(),
 					body: params.body,
+					to: params.to,
 					replyAll: params.reply_all,
 					attachments: params.attachments,
 					draftOnly: params.draft_only,
 				});
+				const toSuffix = res.to ? ` to ${res.to}` : "";
 				return toolResult<GmailToolDetails>({ action: "reply", messageId: res.id })
 					.text(
 						res.mode === "draft"
-							? `Saved inline Gmail reply draft (${res.id}) on thread ${params.message_id}.`
-							: `Sent inline Gmail reply (${res.id}) on thread ${params.message_id}.`,
+							? `Saved inline Gmail reply draft (${res.id})${toSuffix} on thread ${params.message_id}.`
+							: `Sent inline Gmail reply (${res.id})${toSuffix} on thread ${params.message_id}.`,
 					)
 					.done();
 			}

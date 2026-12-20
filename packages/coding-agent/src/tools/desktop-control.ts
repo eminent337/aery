@@ -54,6 +54,9 @@ import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolApprovalD
 import * as z from "zod/v4";
 import desktopControlDescription from "../prompts/tools/desktop-control.md" with { type: "text" };
 import { executeAccessibilityBridgeAction, invokeMenuPath } from "../desktop/accessibility-bridge";
+import { BackgroundDriverError, LinuxBackgroundDriver } from "../desktop/background-driver";
+import { ForegroundLeaseManager } from "../desktop/fg-lease";
+import { runDesktopScript } from "../desktop/script-mediator";
 import { MpxCursorManager } from "../desktop/mpx-cursor";
 import { tryClipboardFastType } from "../desktop/fast-type";
 import { probeWaylandLibei } from "../desktop/libei-cursor";
@@ -149,6 +152,8 @@ const execFileAsync = promisify(execFile);
 const captureTargetRegistry = new CaptureTargetRegistry();
 const mpxCursorManager = new MpxCursorManager();
 const macroRecorder = new DesktopMacroRecorder();
+const linuxBackgroundDriver = new LinuxBackgroundDriver();
+const fgLeaseManager = new ForegroundLeaseManager();
 export interface DesktopWindowInfo {
 	address: string;
 	title: string;
@@ -236,6 +241,20 @@ export const desktopControlSchema = z
 				"xvfb_close",
 				// Per-app Scoped Access Control
 				"request_access",
+				// AGY v2.40 Background-First Zero-Steal Engine & Script Mode
+				"bind_app",
+				"ax_snapshot",
+				"ax_press",
+				"ax_set_value",
+				"ax_select",
+				"ax_scroll",
+				"ax_type",
+				"ax_key",
+				"ax_menu",
+				"window_screenshot",
+				"run_script",
+				"fg_stage",
+				"release_foreground",
 			])
 			.describe(
 				"Desktop action to perform: unified action runner ('run' or 'batch' for high-speed multi-step execution), visual inspection ('live_eye', 'screenshot', 'list_windows', 'cursor_pos', 'display_info'), window lifecycle ('focus_window', 'close_window', 'switch_workspace', 'launch_app'), system control ('system_control'), or headless GUI testing ('xvfb_*').",
@@ -594,6 +613,38 @@ export const desktopControlSchema = z
 			.enum(["auto", "background", "foreground"])
 			.optional()
 			.describe("Input delivery mode: 'auto' (default), 'background' (semantic accessibility only, fail-closed without stealing focus), or 'foreground'."),
+		ax_base_snapshot_id: z
+			.string()
+			.optional()
+			.describe("For 'ax_snapshot': previous snapshotId to return a compact AX DIFF delta instead of the full tree."),
+		script: z
+			.string()
+			.optional()
+			.describe("For 'run_script': bounded zero-egress async JS script using the `desktop` API (bindApp, axSnapshot, axPress, axSetValue, axSelect, axScroll, axType, axKey, axMenu, windowScreenshot, sleep)."),
+		allowed_apps: z
+			.array(z.string())
+			.optional()
+			.describe("For 'run_script': optional app name allowlist confining every call."),
+		foreground: z
+			.boolean()
+			.optional()
+			.describe("For 'run_script': explicitly opt in to foreground HID actions (click, typeText, keyCombo, scroll)."),
+		restore_focus: z
+			.boolean()
+			.optional()
+			.describe("Automatically restore the user's previous active window and mouse cursor after foreground input (default: true)."),
+		background_first: z
+			.boolean()
+			.optional()
+			.describe("For 'click_mark' / 'type_mark': attempt zero-steal AT-SPI2 background action before foreground mouse fallback (default: true)."),
+		stage_action: z
+			.enum(["enter", "exit"])
+			.optional()
+			.describe("For 'fg_stage': tile target app to right 62% side-by-side stage ('enter') or restore ('exit')."),
+		include_menubar: z
+			.boolean()
+			.optional()
+			.describe("For 'ax_snapshot': include application menu bar elements (default: false)."),
 		stable_samples: z
 			.number()
 			.int()
@@ -7026,6 +7077,9 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 			"live_mode_status",
 			"live_backend_probe",
 			"request_access",
+			"bind_app",
+			"ax_snapshot",
+			"window_screenshot",
 		]);
 
 		if (params.action === "request_access") {
@@ -7095,6 +7149,244 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 		if (modifiersError) {
 			return { content: [{ type: "text", text: modifiersError }], details: { error: "invalid_modifiers" } };
 		}
+
+		// AGY v2.40 Background-First Zero-Steal Engine & Zero-Egress Script Mode
+		if (
+			params.action === "bind_app" ||
+			params.action === "ax_snapshot" ||
+			params.action === "ax_press" ||
+			params.action === "ax_set_value" ||
+			params.action === "ax_select" ||
+			params.action === "ax_scroll" ||
+			params.action === "ax_type" ||
+			params.action === "ax_key" ||
+			params.action === "ax_menu" ||
+			params.action === "window_screenshot" ||
+			params.action === "run_script" ||
+			params.action === "fg_stage" ||
+			params.action === "release_foreground"
+		) {
+			try {
+				switch (params.action) {
+					case "bind_app": {
+						const appQ = (params.target_app || params.app || params.window || params.target || "").trim();
+						const info = await linuxBackgroundDriver.bindApp(appQ);
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Bound "${info.appName}" in background (window=${info.windowId}, AT-SPI2=${info.supportsAtspi}, X11-bg=${info.supportsX11Bg}). Zero focus/cursor stolen.`,
+								},
+							],
+							details: info as unknown as Record<string, unknown>,
+						};
+					}
+					case "ax_snapshot": {
+						const appQ = (params.target_app || params.app || params.window || params.target || "").trim();
+						const snap = await linuxBackgroundDriver.axSnapshot(appQ, {
+							actorId: this.session?.getSessionId?.() ?? "default",
+							windowId: params.window_id,
+							baseSnapshotId: params.ax_base_snapshot_id,
+							interactiveOnly: params.interactive_only,
+							includeMenubar: params.include_menubar,
+						});
+						const modeLabel = snap.isDiff ? `DIFF (${snap.opsCount} ops)` : `FULL (${snap.elementCount} nodes)`;
+						return {
+							content: [
+								{
+									type: "text",
+									text: `[ax_snapshot id=${snap.snapshotId} app="${snap.appName}" ${modeLabel}${snap.truncated ? " TRUNCATED" : ""}]\n${snap.text}`,
+								},
+							],
+							details: snap as unknown as Record<string, unknown>,
+						};
+					}
+					case "ax_press": {
+						if (!params.ref) throw new BackgroundDriverError("INVALID_ARGUMENT", "ax_press requires 'ref'.");
+						const res = await linuxBackgroundDriver.axPress(params.ref);
+						return {
+							content: [{ type: "text", text: `Pressed ${res.ref} via background AT-SPI2 (${res.action}). Zero focus/cursor stolen.` }],
+							details: res,
+						};
+					}
+					case "ax_set_value": {
+						if (!params.ref) throw new BackgroundDriverError("INVALID_ARGUMENT", "ax_set_value requires 'ref'.");
+						const res = await linuxBackgroundDriver.axSetValue(params.ref, String(params.text ?? params.value ?? ""));
+						return {
+							content: [{ type: "text", text: `Set value on ${res.ref} via background AT-SPI2 ("${res.value}").` }],
+							details: res,
+						};
+					}
+					case "ax_select": {
+						if (!params.ref) throw new BackgroundDriverError("INVALID_ARGUMENT", "ax_select requires 'ref'.");
+						const res = await linuxBackgroundDriver.axSelect(params.ref);
+						return {
+							content: [{ type: "text", text: `Selected ${res.ref} via background AT-SPI2.` }],
+							details: res,
+						};
+					}
+					case "ax_scroll": {
+						const appQ = (params.target_app || params.app || params.window || "").trim() || undefined;
+						const rawAmount = Number(params.amount ?? 3) || 3;
+						const dy = params.direction === "up" ? -rawAmount : rawAmount;
+						const res = await linuxBackgroundDriver.axScroll(params.ref ?? "", dy, appQ);
+						return {
+							content: [{ type: "text", text: `Scrolled in background via ${res.method}.` }],
+							details: res,
+						};
+					}
+					case "ax_type": {
+						const appQ = (params.target_app || params.app || params.window || "").trim() || undefined;
+						const res = await linuxBackgroundDriver.axType({ ref: params.ref, app: appQ }, String(params.text ?? ""));
+						return {
+							content: [{ type: "text", text: `Typed text in background via ${res.method}. Zero focus/cursor stolen.` }],
+							details: res,
+						};
+					}
+					case "ax_key": {
+						const appQ = (params.target_app || params.app || params.window || "").trim() || undefined;
+						const keys = String(params.key ?? params.keys ?? "");
+						const res = await linuxBackgroundDriver.axKey({ ref: params.ref, app: appQ }, keys);
+						return {
+							content: [{ type: "text", text: `Sent key "${keys}" in background via ${res.method}. Zero focus/cursor stolen.` }],
+							details: res,
+						};
+					}
+					case "ax_menu": {
+						const appQ = (params.target_app || params.app || params.window || "").trim();
+						const rawMenu = params.menu_path;
+						const menuArr = Array.isArray(rawMenu)
+							? rawMenu
+							: typeof rawMenu === "string"
+								? rawMenu.split(">").map(s => s.trim()).filter(Boolean)
+								: [];
+						const res = await linuxBackgroundDriver.axMenu(appQ, menuArr);
+						return {
+							content: [{ type: "text", text: `Invoked menu ${res.menuPath.join(" > ")} on "${res.appName}" in background.` }],
+							details: res,
+						};
+					}
+					case "window_screenshot": {
+						const appQ = (params.target_app || params.app || params.window || params.target || "").trim();
+						const maxLongEdge = params.maxWidth || params.maxHeight ? Math.max(params.maxWidth ?? 0, params.maxHeight ?? 0) : undefined;
+						const shot = await linuxBackgroundDriver.windowScreenshot(appQ, { maxLongEdge });
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Captured "${shot.appName}" in background (${shot.widthPoints}x${shot.heightPoints}px, method=${shot.captureMethod}, scale=${shot.scaleFactor}). Zero focus/cursor stolen.`,
+								},
+								{ type: "image", data: shot.base64Png, mimeType: shot.mimeType },
+							],
+							details: {
+								appName: shot.appName,
+								windowId: shot.windowId,
+								widthPoints: shot.widthPoints,
+								heightPoints: shot.heightPoints,
+								scaleFactor: shot.scaleFactor,
+								captureMethod: shot.captureMethod,
+							},
+						};
+					}
+					case "run_script": {
+						const source = String(params.script ?? "");
+						const out = await runDesktopScript({
+							source,
+							driver: linuxBackgroundDriver,
+							lease: fgLeaseManager,
+							allowedApps: params.allowed_apps,
+							foreground: Boolean(params.foreground),
+							timeoutMs: params.timeout_ms,
+							assertSafe: async (app, method) => {
+								if (this.emergencyStop.isHalted()) {
+									throw new BackgroundDriverError("EMERGENCY_STOP", "Desktop automation halted by emergency stop.");
+								}
+								if (app && method !== "axSnapshot" && method !== "windowScreenshot") {
+									const check = await this.policyStore.checkAction(app, method, { signal });
+									if (!check.allowed) {
+										throw new BackgroundDriverError(
+											"APP_POLICY_DENIED",
+											check.reason ?? `Blocked by policy for "${app}".`,
+										);
+									}
+								}
+							},
+							fgCallbacks: params.foreground
+								? {
+										click: async (x, y) =>
+											fgLeaseManager.withAtomicRestore({ restore: params.restore_focus !== false }, async ctx => {
+												await ctx.assertNoTakeover();
+												return executeLiveAction("click_at", { ...params, action: "click_at", x, y, fast: true } as DesktopControlParams, this.session, signal, onUpdate);
+											}),
+										typeText: async text =>
+											fgLeaseManager.withAtomicRestore({ restore: params.restore_focus !== false }, async ctx => {
+												await ctx.assertNoTakeover();
+												return executeLiveAction("type_text", { ...params, action: "type_text", text, fast: true } as DesktopControlParams, this.session, signal, onUpdate);
+											}),
+										keyCombo: async keys =>
+											fgLeaseManager.withAtomicRestore({ restore: params.restore_focus !== false }, async ctx => {
+												await ctx.assertNoTakeover();
+												return executeLiveAction("press_key", { ...params, action: "press_key", key: keys, fast: true } as DesktopControlParams, this.session, signal, onUpdate);
+											}),
+										scroll: async dy =>
+											fgLeaseManager.withAtomicRestore({ restore: params.restore_focus !== false }, async ctx => {
+												await ctx.assertNoTakeover();
+												return executeLiveAction("scroll", { ...params, action: "scroll", direction: dy < 0 ? "up" : "down", amount: Math.abs(dy), fast: true } as DesktopControlParams, this.session, signal, onUpdate);
+											}),
+									}
+								: undefined,
+						});
+						const content: AgentToolResult["content"] = [
+							{
+								type: "text",
+								text: out.ok
+									? `Script completed (${out.stats.mutatingOps} mutating, ${out.stats.readOps} reads, ${out.stats.screenshots} shots, ${out.stats.elapsedMs}ms). Result: ${JSON.stringify(out.result ?? null)}`
+									: `Script stopped (${out.errorCode}): ${out.errorMessage}`,
+							},
+						];
+						for (const shot of out.screenshots.slice(-4)) {
+							content.push({ type: "image", data: shot.base64Png, mimeType: "image/png" });
+						}
+						return {
+							content,
+							details: {
+								ok: out.ok,
+								result: out.result,
+								errorCode: out.errorCode,
+								errorMessage: out.errorMessage,
+								ledger: out.ledger,
+								stats: out.stats,
+							},
+						};
+					}
+					case "fg_stage": {
+						if (params.stage_action === "exit") {
+							const res = await fgLeaseManager.exitStageMode();
+							return { content: [{ type: "text", text: res.message }], details: res };
+						}
+						const appQ = (params.target_app || params.app || params.window || "").trim();
+						const res = await fgLeaseManager.enterStageMode(appQ);
+						return { content: [{ type: "text", text: res.message }], details: res };
+					}
+					case "release_foreground": {
+						const res = await fgLeaseManager.exitStageMode();
+						linuxBackgroundDriver.clearBaselines();
+						return {
+							content: [{ type: "text", text: `Released foreground stage & reset AX baselines. ${res.message}` }],
+							details: res,
+						};
+					}
+				}
+			} catch (err: any) {
+				const code = err instanceof BackgroundDriverError ? err.code : "ACTION_FAILED";
+				const fallback = err instanceof BackgroundDriverError ? err.fallback : "NONE";
+				return {
+					content: [{ type: "text", text: err?.message ?? String(err) }],
+					details: { action: params.action, error: code, fallback },
+				};
+			}
+		}
+
 		if (
 			params.ref ||
 			params.action === "snapshot" ||
@@ -7149,7 +7441,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						content: [
 							{
 								type: "text",
-								text: "Refused: delivery='background' requires a semantic accessibility 'ref' (from snapshot/find_element) so the physical cursor and focus are not stolen.",
+								text: "Refused: delivery='background' requires a semantic accessibility 'ref' (from ax_snapshot/snapshot/find_element) so the physical cursor and focus are not stolen.",
 							},
 						],
 						details: { error: "background_route_unavailable" },
@@ -7175,6 +7467,42 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 							content: [{ type: "text", text: `Refused (${consumed.reason}): ${consumed.message}` }],
 							details: { error: consumed.reason, captureId: params.capture_id },
 						};
+					}
+				}
+				const isForegroundInput =
+					params.action === "click" ||
+					params.action === "click_at" ||
+					params.action === "left_click" ||
+					params.action === "right_click" ||
+					params.action === "middle_click" ||
+					params.action === "double_click" ||
+					params.action === "triple_click" ||
+					params.action === "type" ||
+					params.action === "type_text" ||
+					params.action === "press" ||
+					params.action === "press_key" ||
+					params.action === "key" ||
+					params.action === "hotkey" ||
+					params.action === "scroll" ||
+					params.action === "scroll_at";
+				const shouldRestoreFocus =
+					isForegroundInput && (params.restore_focus === true || (params.restore_focus !== false && Boolean(scopedApp)));
+				if (shouldRestoreFocus) {
+					try {
+						const leased = await fgLeaseManager.withAtomicRestore({ restore: true }, async ctx => {
+							await ctx.assertNoTakeover();
+							return executeLiveAction(params.action, params, this.session, signal, onUpdate);
+						});
+						return leased.value;
+					} catch (err: any) {
+						if (err?.code === "USER_TAKEOVER") {
+							linuxBackgroundDriver.clearBaselines();
+							return {
+								content: [{ type: "text", text: err.message }],
+								details: { action: params.action, error: "USER_TAKEOVER" },
+							};
+						}
+						throw err;
 					}
 				}
 				return executeLiveAction(params.action, params, this.session, signal, onUpdate);
@@ -8974,68 +9302,104 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 					};
 				}
 				const el = resolved.element;
+				const markAppHint = (params.target_app || params.app || "").trim();
+				const tryBgFirst = params.delivery === "background" || (params.background_first !== false && Boolean(markAppHint));
+				if (tryBgFirst && markAppHint) {
+					const bgRes = await linuxBackgroundDriver.tryBackgroundAtPoint(
+						markAppHint,
+						el.centerX,
+						el.centerY,
+						params.action === "type_mark" ? "type" : "click",
+						typeof params.text === "string" ? params.text : undefined,
+					);
+					if (bgRes.ok) {
+						return {
+							content: [
+								{
+									type: "text",
+									text:
+										params.action === "type_mark"
+											? `Typed into [${markId}] "${el.label}" via zero-steal ${bgRes.method} (cursor & focus untouched).`
+											: `Clicked [${markId}] "${el.label}" via zero-steal ${bgRes.method} (cursor & focus untouched).`,
+								},
+							],
+							details: { action: params.action, mark_id: markId, label: el.label, delivery: "background", method: bgRes.method },
+						};
+					}
+					if (params.delivery === "background") {
+						return {
+							content: [{ type: "text", text: `Background-only ${params.action} refused (${bgRes.code}): ${bgRes.message}` }],
+							details: { action: params.action, mark_id: markId, error: bgRes.code },
+						};
+					}
+				}
 				const clickAction = params.double_click
 					? "double_click"
 					: params.button === "right"
 						? "right_click"
 						: "click_at";
-				const clickRes = await executeLiveAction(
-					clickAction,
-					{
-						...params,
-						action: clickAction,
-						x: el.centerX,
-						y: el.centerY,
-						fast: true,
-					} as DesktopControlParams,
-					this.session,
-					signal,
-					onUpdate,
-				);
-				const clickErr =
-					clickRes.details && typeof clickRes.details === "object" && "error" in clickRes.details && clickRes.details.error
-						? String(clickRes.details.error)
-						: null;
-				if (clickErr && clickErr !== "none") {
-					return {
-						content: [{ type: "text", text: `Failed to click [${markId}] "${el.label}": ${clickErr}` }],
-						details: { action: params.action, mark_id: markId, error: clickErr },
-					};
-				}
-				if (params.action === "type_mark" && typeof params.text === "string" && params.text.length > 0) {
-					await Bun.sleep(80);
-					const typeRes = await executeLiveAction(
-						"type_text",
+				const markLease = await fgLeaseManager.withAtomicRestore({ restore: params.restore_focus !== false }, async ctx => {
+					await ctx.assertNoTakeover();
+					const clickRes = await executeLiveAction(
+						clickAction,
 						{
 							...params,
-							action: "type_text",
-							text: params.text,
-							press_enter: Boolean(params.press_enter),
+							action: clickAction,
+							x: el.centerX,
+							y: el.centerY,
 							fast: true,
 						} as DesktopControlParams,
 						this.session,
 						signal,
 						onUpdate,
 					);
-					const typeErr =
-						typeRes.details && typeof typeRes.details === "object" && "error" in typeRes.details && typeRes.details.error
-							? String(typeRes.details.error)
+					const clickErr =
+						clickRes.details && typeof clickRes.details === "object" && "error" in clickRes.details && clickRes.details.error
+							? String(clickRes.details.error)
 							: null;
-					if (typeErr && typeErr !== "none") {
+					if (clickErr && clickErr !== "none") {
 						return {
-							content: [{ type: "text", text: `Clicked [${markId}] "${el.label}" but typing failed: ${typeErr}` }],
-							details: { action: params.action, mark_id: markId, error: typeErr },
+							content: [{ type: "text" as const, text: `Failed to click [${markId}] "${el.label}": ${clickErr}` }],
+							details: { action: params.action, mark_id: markId, error: clickErr },
 						};
 					}
-				}
+					if (params.action === "type_mark" && typeof params.text === "string" && params.text.length > 0) {
+						await Bun.sleep(80);
+						const typeRes = await executeLiveAction(
+							"type_text",
+							{
+								...params,
+								action: "type_text",
+								text: params.text,
+								press_enter: Boolean(params.press_enter),
+								fast: true,
+							} as DesktopControlParams,
+							this.session,
+							signal,
+							onUpdate,
+						);
+						const typeErr =
+							typeRes.details && typeof typeRes.details === "object" && "error" in typeRes.details && typeRes.details.error
+								? String(typeRes.details.error)
+								: null;
+						if (typeErr && typeErr !== "none") {
+							return {
+								content: [{ type: "text" as const, text: `Clicked [${markId}] "${el.label}" but typing failed: ${typeErr}` }],
+								details: { action: params.action, mark_id: markId, error: typeErr },
+							};
+						}
+					}
+					return null;
+				});
+				if (markLease.value) return markLease.value;
 				return {
 					content: [
 						{
 							type: "text",
 							text:
 								params.action === "type_mark"
-									? `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY}) and typed "${params.text ?? ""}"${params.press_enter ? " + Enter" : ""}.`
-									: `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY}).`,
+									? `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY}) and typed "${params.text ?? ""}"${params.press_enter ? " + Enter" : ""}${markLease.restore.restoredPointer ? " (cursor & focus restored)" : ""}.`
+									: `Clicked [${markId}] "${el.label}" at (${el.centerX}, ${el.centerY})${markLease.restore.restoredPointer ? " (cursor & focus restored)" : ""}.`,
 						},
 					],
 					details: {
@@ -9044,6 +9408,7 @@ export class DesktopControlTool implements AgentTool<typeof desktopControlSchema
 						label: el.label,
 						x: el.centerX,
 						y: el.centerY,
+						restore: markLease.restore,
 					},
 				};
 			}

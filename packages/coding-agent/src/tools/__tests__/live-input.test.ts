@@ -34,7 +34,7 @@ import {
 
 describe("pointer aiming (hyprMoveCursor)", () => {
 	test("hyprctl dispatch movecursor args are exact, rounded", () => {
-		expect(hyprMoveCursor(123.6, 87.2)).toEqual(["hyprctl", "dispatch", "movecursor", "124", "87"]);
+		expect(hyprMoveCursor(123.6, 87.2)).toEqual(["hyprctl", "dispatch", "hl.dsp.cursor.move({ x = 124, y = 87 })"]);
 	});
 });
 
@@ -177,21 +177,21 @@ describe("backend resolution", () => {
 	const noDaemon = { ydotool: true, ydotoold: false, xdotool: true, wtype: true };
 	const minimal = { ydotool: false, ydotoold: false, xdotool: false, wtype: true };
 
-	test("ydotool with daemon wins everywhere", () => {
+	test("ydotool wins for pointer and wtype wins for keyboard when present", () => {
 		expect(resolveBackend(full, false, "pointer")).toBe("ydotool");
 		expect(resolveBackend(full, true, "pointer")).toBe("ydotool");
-		expect(resolveBackend(full, false, "keyboard")).toBe("ydotool");
+		expect(resolveBackend(full, false, "keyboard")).toBe("wtype");
 	});
 
-	test("ydotool without daemon reports no-daemon", () => {
-		expect(resolveBackend(noDaemon, false, "pointer")).toBe("no-daemon");
+	test("ydotool without daemon falls back to xdotool when present", () => {
+		expect(resolveBackend(noDaemon, false, "pointer")).toBe("xdotool");
+		expect(resolveBackend({ ydotool: true, ydotoold: false, xdotool: false, wtype: false }, false, "pointer")).toBe("no-daemon");
 	});
 
-	test("XWayland window falls back to xdotool when ydotool is absent", () => {
+	test("xdotool handles pointer fallback when ydotool is absent", () => {
 		const probe = { ydotool: false, ydotoold: false, xdotool: true, wtype: true };
 		expect(resolveBackend(probe, true, "pointer")).toBe("xdotool");
-		// native Wayland window cannot use xdotool for pointer
-		expect(resolveBackend(probe, false, "pointer")).toBe("none");
+		expect(resolveBackend(probe, false, "pointer")).toBe("xdotool");
 	});
 
 	test("wtype covers keyboard/type when nothing else is present", () => {
@@ -206,14 +206,14 @@ describe("backend fallback chain", () => {
 	const noDaemon = { ydotool: true, ydotoold: false, xdotool: true, wtype: true };
 	const minimal = { ydotool: false, ydotoold: false, xdotool: false, wtype: true };
 
-	test("ydotool first, then xdotool (XWayland only) then wtype for keyboard kinds", () => {
-		expect(resolveBackendChain(full, false, "keyboard")).toEqual(["ydotool", "wtype"]);
-		expect(resolveBackendChain(full, true, "type")).toEqual(["ydotool", "xdotool", "wtype"]);
+	test("ydotool first, then wtype, then xdotool for keyboard kinds", () => {
+		expect(resolveBackendChain(full, false, "keyboard")).toEqual(["ydotool", "wtype", "xdotool"]);
+		expect(resolveBackendChain(full, true, "type")).toEqual(["ydotool", "wtype", "xdotool"]);
 	});
 
-	test("no-daemon chain skips ydotool and falls through to the others", () => {
-		expect(resolveBackendChain(noDaemon, true, "type")).toEqual(["xdotool", "wtype"]);
-		expect(resolveBackendChain(noDaemon, false, "type")).toEqual(["wtype"]);
+	test("no-daemon chain skips ydotool and falls through to wtype then xdotool", () => {
+		expect(resolveBackendChain(noDaemon, true, "type")).toEqual(["wtype", "xdotool"]);
+		expect(resolveBackendChain(noDaemon, false, "type")).toEqual(["wtype", "xdotool"]);
 	});
 
 	test("pointer chain is ydotool / xdotool(XWayland) only — wtype can't point", () => {

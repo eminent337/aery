@@ -107,6 +107,49 @@ export function encodeMimeMessage(input: GmailComposeInput): string {
 	return encodeBase64Url(`${headers.join("\r\n")}\r\n\r\n${input.body}`);
 }
 
+function extractAddress(raw: string | undefined): string {
+	if (!raw) return "";
+	const match = raw.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+	return match ? match[0].toLowerCase() : "";
+}
+
+/**
+ * Resolve the safest recipient address for a Gmail reply. Respects `explicitTo`
+ * first; otherwise uses `messageFrom` when it isn't the user's own account, or
+ * falls back to the first non-self recipient in `messageTo`. Throws rather than
+ * replying exclusively to yourself.
+ */
+export function resolveGmailReplyRecipient(options: {
+	explicitTo?: string;
+	messageFrom?: string;
+	messageTo?: string;
+	selfEmail?: string;
+}): string {
+	if (options.explicitTo?.trim()) {
+		return options.explicitTo.trim();
+	}
+	const selfAddr = extractAddress(options.selfEmail);
+	const fromRaw = options.messageFrom?.trim() ?? "";
+	const fromAddr = extractAddress(fromRaw);
+	if (fromRaw && (!selfAddr || fromAddr !== selfAddr)) {
+		return fromRaw;
+	}
+	const toCandidates = (options.messageTo ?? "")
+		.split(",")
+		.map(s => s.trim())
+		.filter(Boolean);
+	const externalTo = toCandidates.find(c => {
+		const addr = extractAddress(c);
+		return Boolean(addr) && addr !== selfAddr;
+	});
+	if (externalTo) {
+		return externalTo;
+	}
+	throw new Error(
+		`Refusing to send Gmail reply addressed only to your own account (${selfAddr || fromRaw}). Pass 'to' explicitly to specify the recipient.`,
+	);
+}
+
 export function buildGmailOAuthUrl(options: {
 	clientId: string;
 	redirectUri?: string;
@@ -717,27 +760,36 @@ export class GmailClient {
 	async replyMessage(options: {
 		messageId: string;
 		body: string;
+		to?: string;
 		replyAll?: boolean;
 		attachments?: string[];
 		draftOnly?: boolean;
-	}): Promise<{ id: string; mode: "sent" | "draft" }> {
+	}): Promise<{ id: string; mode: "sent" | "draft"; to: string }> {
 		const browser = this.#getBrowserClient();
 		if (browser) return browser.replyMessage(options);
-		// REST API fallback: read original message and send/draft with threadId & In-Reply-To
+		// REST API fallback: read original message and send/draft with threadId & safe recipient resolution
 		const orig = await this.readMessage(options.messageId);
+		const creds = this.#store.load(this.#account);
+		const selfEmail = creds?.email || creds?.browserEmail || creds?.imapEmail;
+		const recipient = resolveGmailReplyRecipient({
+			explicitTo: options.to,
+			messageFrom: orig.from,
+			messageTo: orig.to,
+			selfEmail,
+		});
 		const subject = /^re:/i.test(orig.subject) ? orig.subject : `Re: ${orig.subject}`;
 		const compose: GmailComposeInput = {
-			to: orig.from,
+			to: recipient,
 			subject,
 			body: options.body,
 			threadId: orig.threadId,
 		};
 		if (options.draftOnly) {
 			const res = await this.createDraft(compose);
-			return { id: res.id, mode: "draft" };
+			return { id: res.id, mode: "draft", to: recipient };
 		}
 		const res = await this.sendMessage(compose);
-		return { id: res.id, mode: "sent" };
+		return { id: res.id, mode: "sent", to: recipient };
 	}
 
 	async forwardMessage(options: {
@@ -781,7 +833,17 @@ export class GmailClient {
 		} else if (action === "unstar") {
 			await this.modifyLabels(messageId, { removeLabelIds: ["STARRED"] });
 		} else if (action === "trash") {
-			await this.modifyLabels(messageId, { addLabelIds: ["TRASH"] });
+			const draftsList = await this.#request<{
+				drafts?: Array<{ id: string; message?: { id?: string; threadId?: string } }>;
+			}>("/drafts?maxResults=100").catch(() => ({ drafts: [] }));
+			const draftMatch = (draftsList.drafts ?? []).find(
+				d => d.id === messageId || d.message?.id === messageId || d.message?.threadId === messageId,
+			);
+			if (draftMatch) {
+				await this.#request<void>(`/drafts/${encodeURIComponent(draftMatch.id)}`, { method: "DELETE" });
+				return;
+			}
+			await this.#request<void>(`/messages/${encodeURIComponent(messageId)}/trash`, { method: "POST" });
 		}
 	}
 
