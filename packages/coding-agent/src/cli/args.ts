@@ -1,12 +1,28 @@
 /**
  * CLI argument parsing and help display
  */
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { Effort } from "@aryee337/aery-ai";
 import { APP_NAME, logger } from "@aryee337/aery-utils";
 import { parseEffort } from "../thinking";
 import { type ApprovalMode, normalizeApprovalMode, VALID_APPROVAL_MODES } from "../tools/approval";
 import { BUILTIN_TOOL_NAMES, BUILTIN_TOOL_NAME_SET } from "../tools/builtin-manifest";
 export { getExtraHelpText, printHelp } from "./help-text";
+
+const BUILTIN_BOT_HANDLES = new Set(["mailbot", "geobot", "jobbot", "socialbot"]);
+const BOT_MENTION_ARG_RE = /^@([a-zA-Z][a-zA-Z0-9_-]{1,31})(?:\s+[\s\S]*)?$/;
+
+function isBotMentionArg(arg: string): boolean {
+	if (!arg.startsWith("@")) return false;
+	if (fs.existsSync(arg.slice(1))) return false;
+	const match = BOT_MENTION_ARG_RE.exec(arg);
+	if (!match) return false;
+	const handle = match[1].toLowerCase();
+	if (BUILTIN_BOT_HANDLES.has(handle)) return true;
+	return fs.existsSync(path.join(os.homedir(), ".aery", "bots", handle, "BOT.md"));
+}
 
 const VALID_THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 
@@ -294,7 +310,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				result.listModels = true;
 			}
 		} else if (arg.startsWith("@")) {
-			result.fileArgs.push(arg.slice(1)); // Remove @ prefix
+			if (isBotMentionArg(arg)) {
+				result.messages.push(arg);
+			} else {
+				result.fileArgs.push(arg.slice(1)); // Remove @ prefix
+			}
 		} else if (!arg.startsWith("-")) {
 			result.messages.push(arg);
 		}

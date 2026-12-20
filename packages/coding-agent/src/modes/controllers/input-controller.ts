@@ -413,6 +413,21 @@ export class InputController {
 				return;
 			}
 
+			// Handle leading @bot mentions (zero-token fast commands or scoped bot turns)
+			if (commandExpandedText.trimStart().startsWith("@")) {
+				const { routeBotMessage } = await import("../../bots");
+				const botDispatch = await routeBotMessage(commandExpandedText, { channel: "tui" });
+				if (botDispatch.matched) {
+					if (botDispatch.handledDirectly) {
+						this.ctx.editor.addToHistory(text);
+						this.ctx.editor.setText("");
+						this.ctx.showStatus(botDispatch.response);
+						return;
+					}
+					text = botDispatch.prompt;
+				}
+			}
+
 			// Handle bash command (! for normal, !! for excluded from context)
 			if (text.startsWith("!")) {
 				const isExcluded = text.startsWith("!!");

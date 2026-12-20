@@ -32,7 +32,8 @@ export const DEFAULT_ESSENTIAL_TOOL_NAMES: readonly string[] = [
 	"browser",
 	"desktop_control",
 	"search_tool_bm25",
-	"call_mcp_tool"
+	"call_mcp_tool",
+	"bot"
 ] as const;
 
 /** All built-in tool names matching BUILTIN_TOOLS keys in registry.ts. */
@@ -63,6 +64,7 @@ export const BUILTIN_TOOL_NAMES: readonly string[] = [
 	"procedure_skills",
 	"personal_apps",
 	"gmail",
+	"bot",
 	"linkedin",
 	"run_workflow",
 	"whatsapp",
@@ -1286,6 +1288,29 @@ export const DISCOVERABLE_BUILTIN_SPECS: Record<string, DiscoverableBuiltinSpec>
 			"replyTo",
 			"timeoutMs",
 			"to"
+		]
+	},
+	"bot": {
+		"name": "bot",
+		"label": "Bot",
+		"summary": "Coordinate persistent Aery bots (@mailbot, @geobot, @jobbot, @socialbot, custom): delegate scoped bot turns, dashboard, create/pause/resume, memory, approvals, and bot-to-bot handoffs",
+		"schemaKeys": [
+			"action",
+			"handle",
+			"from_handle",
+			"task",
+			"wait",
+			"model",
+			"key",
+			"value",
+			"action_type",
+			"summary",
+			"payload",
+			"artifacts",
+			"approval_id",
+			"handoff_id",
+			"content",
+			"channel"
 		]
 	}
 };

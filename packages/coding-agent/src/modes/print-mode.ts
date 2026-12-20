@@ -11,6 +11,29 @@ import type { AgentSession } from "../session/agent-session";
 import { isSilentAbort } from "../session/messages";
 import { initializeExtensions } from "./runtime-init";
 
+async function resolvePrintModeMessage(
+	raw: string,
+): Promise<{ directOutput?: string; prompt?: string }> {
+	const trimmed = raw.trim();
+	if (trimmed === "/bot" || trimmed.startsWith("/bot ")) {
+		const { executeBotCliCommand } = await import("../slash-commands/bot-command");
+		const res = await executeBotCliCommand(trimmed.slice(4).trim(), { channel: "tui" });
+		return res.followUpPrompt
+			? { directOutput: res.text, prompt: res.followUpPrompt }
+			: { directOutput: res.text };
+	}
+	if (trimmed.startsWith("@")) {
+		const { routeBotMessage } = await import("../bots");
+		const dispatched = await routeBotMessage(trimmed, { channel: "tui" });
+		if (dispatched.matched) {
+			return dispatched.handledDirectly
+				? { directOutput: dispatched.response }
+				: { prompt: dispatched.prompt };
+		}
+	}
+	return { prompt: raw };
+}
+
 /**
  * Options for print mode.
  */
@@ -59,18 +82,43 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		}
 	});
 
-	// Send initial message with attachments
+	// Send initial message with attachments (routing /bot and @bot handles first)
+	let ranAnyPrompt = false;
 	if (initialMessage !== undefined) {
-		await logger.time("print:prompt:initial", () => session.prompt(initialMessage, { images: initialImages }));
+		const resolved = await resolvePrintModeMessage(initialMessage);
+		if (resolved.directOutput !== undefined) {
+			if (mode === "json") {
+				process.stdout.write(`${JSON.stringify({ type: "bot_direct_response", text: resolved.directOutput })}\n`);
+			} else {
+				process.stdout.write(`${resolved.directOutput}\n`);
+			}
+		}
+		if (resolved.prompt !== undefined) {
+			ranAnyPrompt = true;
+			await logger.time("print:prompt:initial", () =>
+				session.prompt(resolved.prompt!, { images: initialImages }),
+			);
+		}
 	}
 
 	// Send remaining messages
 	for (const message of messages) {
-		await logger.time("print:prompt:next", () => session.prompt(message));
+		const resolved = await resolvePrintModeMessage(message);
+		if (resolved.directOutput !== undefined) {
+			if (mode === "json") {
+				process.stdout.write(`${JSON.stringify({ type: "bot_direct_response", text: resolved.directOutput })}\n`);
+			} else {
+				process.stdout.write(`${resolved.directOutput}\n`);
+			}
+		}
+		if (resolved.prompt !== undefined) {
+			ranAnyPrompt = true;
+			await logger.time("print:prompt:next", () => session.prompt(resolved.prompt!));
+		}
 	}
 
 	// In text mode, output final response
-	if (mode === "text") {
+	if (mode === "text" && ranAnyPrompt) {
 		const state = session.state;
 		const lastMessage = state.messages[state.messages.length - 1];
 

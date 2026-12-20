@@ -294,6 +294,37 @@ export async function startSlackConnector(options: ConnectSlackOptions, log: (ms
 			return;
 		}
 
+		if (trimmedText === "/bot" || trimmedText.startsWith("/bot ")) {
+			try {
+				const { executeBotCliCommand } = await import("../slash-commands/bot-command.js");
+				const botRes = await executeBotCliCommand(trimmedText.slice(4).trim(), { channel: "slack" });
+				await thread.post(botRes.text);
+				if (botRes.followUpPrompt) {
+					await client.prompt(botRes.followUpPrompt);
+				}
+			} catch (err) {
+				await thread.post(`Error running /bot command: ${err}`);
+			}
+			return;
+		}
+
+		if (trimmedText.startsWith("@")) {
+			try {
+				const { routeBotMessage } = await import("../bots/index.js");
+				const dispatched = await routeBotMessage(trimmedText, { channel: "slack" });
+				if (dispatched.matched) {
+					if (dispatched.handledDirectly) {
+						await thread.post(dispatched.response);
+					} else {
+						await client.prompt(dispatched.prompt);
+					}
+					return;
+				}
+			} catch (err) {
+				log(`Error routing bot mention: ${err}`);
+			}
+		}
+
 		try {
 			await client.prompt(msg.text);
 		} catch (err) {

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { BUILTIN_SLASH_COMMAND_DEFS, BUILTIN_SLASH_COMMANDS_INTERNAL } from "../builtin-registry";
+import {
+	ALL_BUILTIN_SLASH_COMMAND_DEFS,
+	BUILTIN_SLASH_COMMAND_DEFS,
+	BUILTIN_SLASH_COMMANDS_INTERNAL,
+} from "../builtin-registry";
 
 describe("Slash Commands: /compact & /boost (ported from agy)", () => {
 	it("registers /compact in builtin command registry and metadata defs", () => {
@@ -14,7 +18,7 @@ describe("Slash Commands: /compact & /boost (ported from agy)", () => {
 	});
 
 	it("registers /boost in builtin command registry with subcommands", () => {
-		const boostDef = BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "boost");
+		const boostDef = ALL_BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "boost");
 		expect(boostDef).toBeDefined();
 		expect(boostDef?.description).toContain("Boost reasoning depth");
 		expect(boostDef?.subcommands?.map(s => s.name)).toEqual(["on", "off", "status"]);
@@ -93,7 +97,7 @@ describe("Slash Commands: /compact & /boost (ported from agy)", () => {
 	it("registers all 9 official agy slash commands in builtin registry", () => {
 		const agyCommands = ["goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost"];
 		for (const cmd of agyCommands) {
-			const def = BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === cmd);
+			const def = ALL_BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === cmd);
 			expect(def).toBeDefined();
 			const spec = BUILTIN_SLASH_COMMANDS_INTERNAL.find(c => c.name === cmd);
 			expect(spec).toBeDefined();

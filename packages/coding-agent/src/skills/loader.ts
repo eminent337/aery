@@ -1,11 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@aryee337/aery-utils";
+import { logger, parseFrontmatter } from "@aryee337/aery-utils";
 import type { Skill } from "../extensibility/skills";
 
-export async function loadAerySkills(): Promise<Skill[]> {
-	const skillsDir = path.join(os.homedir(), ".aery", "skills");
+export async function loadAerySkills(skillsDir = path.join(os.homedir(), ".aery", "skills")): Promise<Skill[]> {
 	const skills: Skill[] = [];
 
 	try {
@@ -35,17 +34,23 @@ export async function loadAerySkills(): Promise<Skill[]> {
 			const jsonPath = path.join(skillDir, "skill.json");
 
 			try {
+				let name = entry.name;
 				let description = "";
 				let filePath = "";
 
-				// Try SKILL.md first
+				// Try SKILL.md first (YAML frontmatter supporting multiline/quoted descriptions)
 				try {
 					const mdContent = await fs.readFile(mdPath, "utf8");
 					filePath = mdPath;
-					// Basic frontmatter parsing for description if any
-					const descriptionMatch = mdContent.match(/^description:\s*(.*)/im);
-					if (descriptionMatch) {
-						description = descriptionMatch[1].trim();
+					const { frontmatter } = parseFrontmatter(mdContent, {
+						location: mdPath,
+						level: "warn",
+					});
+					if (typeof frontmatter.name === "string" && frontmatter.name.trim()) {
+						name = frontmatter.name.trim();
+					}
+					if (typeof frontmatter.description === "string" && frontmatter.description.trim()) {
+						description = frontmatter.description.replace(/\s+/g, " ").trim();
 					}
 				} catch (e: any) {
 					if (e.code !== "ENOENT") throw e;
@@ -53,15 +58,18 @@ export async function loadAerySkills(): Promise<Skill[]> {
 					// Fallback to skill.json
 					const jsonContent = await fs.readFile(jsonPath, "utf8");
 					filePath = jsonPath;
-					const parsed = JSON.parse(jsonContent);
-					if (parsed.description) {
-						description = parsed.description;
+					const parsed = JSON.parse(jsonContent) as { name?: unknown; description?: unknown };
+					if (typeof parsed.name === "string" && parsed.name.trim()) {
+						name = parsed.name.trim();
+					}
+					if (typeof parsed.description === "string" && parsed.description.trim()) {
+						description = parsed.description.trim();
 					}
 				}
 
 				if (filePath) {
 					skills.push({
-						name: entry.name,
+						name,
 						description,
 						filePath,
 						baseDir: skillDir,

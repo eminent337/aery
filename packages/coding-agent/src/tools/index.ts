@@ -130,4 +130,5 @@ export * from "./browser";
 export * from "./colab";
 export * from "./whatsapp";
 export * from "./gmail";
+export * from "./bot";
 export * from "./render-widget";

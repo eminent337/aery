@@ -286,6 +286,7 @@ export const BUILTIN_TOOLS: Record<string, ToolFactory> = {
 	ai_swarm_watch: async () => new (await import("./ai-autonomous-tools")).SwarmWatchTool(),
 	render_widget: async s => new (await import("./render-widget")).RenderWidgetTool(s),
 	colab: async s => new (await import("./colab")).ColabTool(s),
+	bot: async s => new (await import("./bot")).BotTool(s),
 	call_mcp_tool: s => new CallMcpTool(s),
 	list_resources: async s => new (await import("./mcp-lazy")).ListMcpResourcesTool(s),
 	read_resource: async s => new (await import("./mcp-lazy")).ReadMcpResourceTool(s),

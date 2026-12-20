@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BUILTIN_SLASH_COMMAND_DEFS, BUILTIN_SLASH_COMMANDS_INTERNAL } from "../builtin-registry";
+import { ALL_BUILTIN_SLASH_COMMAND_DEFS, BUILTIN_SLASH_COMMANDS_INTERNAL } from "../builtin-registry";
 
 describe("Signature Slash Commands: /grill-me, /learn, /teamwork (ported from agy)", () => {
 	let tempDir: string;
@@ -18,7 +18,7 @@ describe("Signature Slash Commands: /grill-me, /learn, /teamwork (ported from ag
 	});
 
 	it("registers /grill-me in builtin command registry and emits probe prompt", async () => {
-		const def = BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "grill-me");
+		const def = ALL_BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "grill-me");
 		expect(def).toBeDefined();
 
 		const spec = BUILTIN_SLASH_COMMANDS_INTERNAL.find(c => c.name === "grill-me")!;
@@ -40,7 +40,7 @@ describe("Signature Slash Commands: /grill-me, /learn, /teamwork (ported from ag
 	});
 
 	it("registers /learn and persists rule file to .agents/rules/", async () => {
-		const def = BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "learn");
+		const def = ALL_BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "learn");
 		expect(def).toBeDefined();
 
 		const spec = BUILTIN_SLASH_COMMANDS_INTERNAL.find(c => c.name === "learn")!;
@@ -68,7 +68,7 @@ describe("Signature Slash Commands: /grill-me, /learn, /teamwork (ported from ag
 	});
 
 	it("registers /teamwork and generates multi-agent delegation prompt", async () => {
-		const def = BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "teamwork");
+		const def = ALL_BUILTIN_SLASH_COMMAND_DEFS.find(c => c.name === "teamwork");
 		expect(def).toBeDefined();
 
 		const spec = BUILTIN_SLASH_COMMANDS_INTERNAL.find(c => c.name === "teamwork")!;

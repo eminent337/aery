@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { auditSkills, formatSkillAuditReport } from "../skills/audit";
 import { installedEndorsedSkillNames, renderEndorsedSkills } from "../skills/endorsed-catalog";
 import { getSkillHubClient } from "../skills/hub";
 import { commandConsumed } from "./helpers/parse";
@@ -72,6 +73,11 @@ async function runSkillCommand(
 	installedSkills: readonly { name: string }[] = [],
 ): Promise<void> {
 	const [subcommand, ...restArgs] = userArgs;
+	if (subcommand === "audit") {
+		const report = auditSkills({ cwd });
+		await io.writeln(formatSkillAuditReport(report));
+		return;
+	}
 	if (subcommand === "endorsed" || subcommand === "catalog" || subcommand === "recommended") {
 		const installed = new Set(installedSkills.map(skill => skill.name));
 		await io.writeln(renderEndorsedSkills(installedEndorsedSkillNames(installed)));
@@ -181,6 +187,7 @@ export const skillCommand: SlashCommandSpec = {
 		{ name: "install", description: "Install a skill" },
 		{ name: "uninstall", description: "Uninstall an installed skill" },
 		{ name: "list", description: "List discovered skills" },
+		{ name: "audit", description: "Audit installed skills for frontmatter, size, scripts, and duplicates" },
 		{ name: "endorsed", description: "Show the endorsed skills catalog with install status" },
 	],
 	handle: async (command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> => {
