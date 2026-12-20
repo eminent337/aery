@@ -56,6 +56,26 @@ describe("Aery Bots Core (@mailbot, @geobot, custom)", () => {
 		expect(socialbot).toBeDefined();
 		expect(socialbot?.skills).toContain("motion-studio");
 		expect(socialbot?.skills).toContain("video-watch");
+
+		const jobbot = registry.get("jobbot");
+		expect(jobbot).toBeDefined();
+		expect(jobbot?.skills).toContain("scholarship-job-scout");
+		expect(jobbot?.skills).toContain("gmail-outreach-triage");
+		expect(jobbot?.tools).toContain("bash");
+		expect(jobbot?.commands.some(c => c.name === "deadlines")).toBe(true);
+	});
+
+	it("injects scholarship-job-scout playbook into @jobbot routed prompts", async () => {
+		const routed = await routeBotMessage("@jobbot scan InSAR PhD openings", {
+			channel: "tui",
+			registry,
+		});
+		expect(routed.matched).toBe(true);
+		if (routed.matched && !routed.handledDirectly) {
+			expect(routed.prompt).toContain('<skill name="scholarship-job-scout">');
+		} else {
+			throw new Error("Expected LLM-routed prompt for @jobbot");
+		}
 	});
 
 	it("injects motion-studio and video-watch playbooks into @socialbot routed prompts", async () => {
