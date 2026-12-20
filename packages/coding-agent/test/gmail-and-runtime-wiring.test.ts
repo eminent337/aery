@@ -966,11 +966,15 @@ describe("Gmail connector, tool, and runtime wiring", () => {
 								resolvedValue = val;
 							},
 						);
-						// Simulate bracketed paste of the secret + Ctrl+R mask toggle + Enter
+						// Simulate bracketed paste of the secret (masked by default) + Ctrl+R reveal/re-mask + Enter
 						comp.handleInput(`\x1b[200~${rawSecret}\x1b[201~`);
-						const visibleFrame = comp.render(80).join("\n");
-						expect(visibleFrame).toContain(rawSecret);
-						comp.handleInput("\x12"); // Ctrl+R hides secret
+						const initialFrame = comp.render(80).join("\n");
+						expect(initialFrame).toContain("••••");
+						expect(initialFrame).not.toContain(rawSecret);
+						comp.handleInput("\x12"); // Ctrl+R reveals secret
+						const revealedFrame = comp.render(80).join("\n");
+						expect(revealedFrame).toContain(rawSecret);
+						comp.handleInput("\x12"); // Ctrl+R masks secret again
 						renderedDuringInput = comp.render(80).join("\n");
 						comp.handleInput("\r");
 						return resolvedValue;

@@ -83,7 +83,7 @@ async function promptMaskedSecretInTerminal(
 			(tui, uiTheme, _kb, done) => {
 				let buffer = "";
 				let showError = "";
-				let hideSecret = false;
+				let hideSecret = !options.ephemeral;
 
 				return {
 					render(width: number): string[] {
@@ -410,7 +410,7 @@ export class VaultTool implements AgentTool<typeof VaultParamsSchema> {
 	readonly summary = "Store, retrieve, and manage encrypted user vault secrets and credentials";
 	readonly description =
 		"Zero-LLM encrypted Vault for website logins, API keys, tokens, and secrets. " +
-		"Use `request_secret` to pop up a masked terminal prompt where the user pastes an API key/token/OTP without exposing it to the AI, then `run_with_secrets` to execute commands with those secrets injected as env vars and auto-redacted from output. " +
+		"Whenever a tool, skill, or CLI needs a missing API key or token (e.g. GEMINI_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, STRIPE_API_KEY), check `vault(action='list', kind='secret')` first, proactively prompt with `request_secret` (opens a masked `••••` terminal modal without exposing the secret to the AI), then execute with `run_with_secrets` (injects env vars in-memory and auto-redacts output — never write plaintext `.env` files). " +
 		"Use `request_login` for username/email + password login forms — it opens a masked in-terminal modal directly in Aery (passing `fields` like ['email','password'] to match what the page asks for) and saves encrypted to Vault, paired with `browser(action='vault_fill')`. " +
 		"If a login page offers multiple auth options (e.g. password + Continue with Google/SSO/Magic Link), ask the user which method they want first; use `browser(action='human_login')` for SSO/OAuth/Passkeys and `list`/`status` to inspect metadata.";
 	readonly parameters = VaultParamsSchema;
