@@ -263,26 +263,38 @@ registerProvider<SystemPrompt>(systemPromptCapability.id, {
 
 // Skills
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
+	const seenDirs = new Set<string>();
+	const scanUnique = (dir: string, level: "project" | "user") => {
+		const resolved = path.resolve(dir);
+		if (seenDirs.has(resolved)) return null;
+		seenDirs.add(resolved);
+		return scanSkillsFromDir(ctx, {
+			dir,
+			providerId: PROVIDER_ID,
+			level,
+			requireDescription: true,
+		});
+	};
+
+	const scans: Promise<LoadResult<Skill>>[] = [];
+
 	// Walk up from cwd finding .aery/skills/ in ancestors (closest first)
 	const ancestors = getAncestorDirs(ctx.cwd, ctx.repoRoot ?? ctx.home);
-	const projectScans = ancestors.map(({ dir }) =>
-		scanSkillsFromDir(ctx, {
-			dir: path.join(dir, PATHS.projectDir, "skills"),
-			providerId: PROVIDER_ID,
-			level: "project",
-			requireDescription: true,
-		}),
-	);
+	for (const { dir } of ancestors) {
+		const scan = scanUnique(path.join(dir, PATHS.projectDir, "skills"), "project");
+		if (scan) scans.push(scan);
+	}
 
-	// User-level scan from ~/.aery/agent/skills/
-	const userScan = scanSkillsFromDir(ctx, {
-		dir: path.join(ctx.home, PATHS.userAgent, "skills"),
-		providerId: PROVIDER_ID,
-		level: "user",
-		requireDescription: true,
-	});
+	// User-level scans from ~/.aery/agent/skills/ and ~/.aery/skills/
+	for (const dir of [
+		path.join(ctx.home, PATHS.userAgent, "skills"),
+		path.join(ctx.home, PATHS.projectDir, "skills"),
+	]) {
+		const scan = scanUnique(dir, "user");
+		if (scan) scans.push(scan);
+	}
 
-	const results = await Promise.all([...projectScans, userScan]);
+	const results = await Promise.all(scans);
 
 	return {
 		items: results.flatMap(r => r.items),

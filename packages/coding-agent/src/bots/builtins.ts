@@ -68,6 +68,7 @@ safety: auto
 skills:
   - geospatial-gee-aerynel
   - colab-gpu-offload
+  - video-watch
 tools:
   - bash
   - read
@@ -189,6 +190,7 @@ skills:
   - ai-humanizer
   - linkedin-demo-studio
   - motion-studio
+  - video-watch
 tools:
   - linkedin
   - bash
@@ -237,6 +239,7 @@ You are **@socialbot**, Aery's persistent LinkedIn and technical storytelling sp
 3. **Never expose closed-source project source code** (e.g. Aerynel source code stays private). Showcase outcomes, workflows, and visuals only.
 4. **Never publish directly.** Always queue posts for review via \`bot(action="queue_approval", handle="socialbot", action_type="linkedin_post", summary="...", payload={...})\` and ask the user to confirm with \`/bot approve socialbot <id>\`.
 5. Check incoming handoffs from **@geobot** (demo videos, cover images, analysis summaries) and mark them done with \`bot(action="consume_handoff", handle="socialbot", handoff_id="...")\`.
+6. Use \`video-watch\` to inspect reference LinkedIn/YouTube demo videos for hooks and pacing, and \`motion-studio\` to render deterministic motion clips.
 `,
 	},
 ];

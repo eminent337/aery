@@ -95,6 +95,7 @@ export function auditSkills(options?: {
 	const roots = options?.roots ?? defaultSkillAuditRoots(options?.cwd);
 	const entries: SkillAuditEntry[] = [];
 	const byName = new Map<string, SkillAuditEntry[]>();
+	const seenRealPaths = new Set<string>();
 
 	for (const root of roots) {
 		if (!fs.existsSync(root.dir)) continue;
@@ -105,10 +106,20 @@ export function auditSkills(options?: {
 			continue;
 		}
 		for (const dirent of dirents) {
-			if (!dirent.isDirectory()) continue;
+			if (!dirent.isDirectory() && !dirent.isSymbolicLink()) continue;
 			const skillDir = path.join(root.dir, dirent.name);
 			const mdPath = path.join(skillDir, "SKILL.md");
 			if (!fs.existsSync(mdPath)) continue;
+
+			const realMdPath = (() => {
+				try {
+					return fs.realpathSync(mdPath);
+				} catch {
+					return path.resolve(mdPath);
+				}
+			})();
+			if (seenRealPaths.has(realMdPath)) continue;
+			seenRealPaths.add(realMdPath);
 
 			let raw = "";
 			try {

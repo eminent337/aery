@@ -49,7 +49,27 @@ describe("Aery Bots Core (@mailbot, @geobot, custom)", () => {
 		expect(geobot?.safety).toBe("auto");
 		expect(geobot?.tools).toContain("colab");
 		expect(geobot?.tools).toContain("call_mcp_tool");
+		expect(geobot?.skills).toContain("video-watch");
 		expect(geobot?.commands.some(c => c.name === "bridge")).toBe(true);
+
+		const socialbot = registry.get("socialbot");
+		expect(socialbot).toBeDefined();
+		expect(socialbot?.skills).toContain("motion-studio");
+		expect(socialbot?.skills).toContain("video-watch");
+	});
+
+	it("injects motion-studio and video-watch playbooks into @socialbot routed prompts", async () => {
+		const routed = await routeBotMessage("@socialbot review this demo", {
+			channel: "tui",
+			registry,
+		});
+		expect(routed.matched).toBe(true);
+		if (routed.matched && !routed.handledDirectly) {
+			expect(routed.prompt).toContain('<skill name="motion-studio">');
+			expect(routed.prompt).toContain('<skill name="video-watch">');
+		} else {
+			throw new Error("Expected LLM-routed prompt for @socialbot");
+		}
 	});
 
 	it("creates, overrides, reloads, and deletes user bots in BOT.md", () => {

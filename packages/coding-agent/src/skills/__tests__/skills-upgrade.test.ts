@@ -101,6 +101,53 @@ describe("Aery Skills Upgrade (YAML loader, audit, snippet resolver, and Bot ski
 		expect(formatted).toContain("huge-skill");
 	});
 
+	it("auditSkills deduplicates symlinks to the same skill directory while still flagging real duplicate copies", () => {
+		const rootA = path.join(tempDir, "root-a");
+		const rootB = path.join(tempDir, "root-b");
+		fs.mkdirSync(rootA, { recursive: true });
+		fs.mkdirSync(rootB, { recursive: true });
+
+		const sharedSkillDir = path.join(rootA, "shared-skill");
+		fs.mkdirSync(sharedSkillDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(sharedSkillDir, "SKILL.md"),
+			`---\nname: shared-skill\ndescription: Shared via symlink\n---\n` + "line\n".repeat(40),
+			"utf8",
+		);
+		fs.symlinkSync(sharedSkillDir, path.join(rootB, "shared-skill"));
+
+		const copyA = path.join(rootA, "copied-skill");
+		const copyB = path.join(rootB, "copied-skill");
+		fs.mkdirSync(copyA, { recursive: true });
+		fs.mkdirSync(copyB, { recursive: true });
+		fs.writeFileSync(
+			path.join(copyA, "SKILL.md"),
+			`---\nname: copied-skill\ndescription: Real copy A\n---\n` + "line\n".repeat(40),
+			"utf8",
+		);
+		fs.writeFileSync(
+			path.join(copyB, "SKILL.md"),
+			`---\nname: copied-skill\ndescription: Real copy B\n---\n` + "line\n".repeat(40),
+			"utf8",
+		);
+
+		const report = auditSkills({
+			roots: [
+				{ source: "project", dir: rootA },
+				{ source: "aery", dir: rootB },
+			],
+		});
+
+		const sharedEntries = report.entries.filter(e => e.name === "shared-skill");
+		expect(sharedEntries).toHaveLength(1);
+		expect(sharedEntries[0]?.findings).toHaveLength(0);
+
+		const copiedEntries = report.entries.filter(e => e.name === "copied-skill");
+		expect(copiedEntries).toHaveLength(2);
+		expect(report.duplicates).toHaveLength(1);
+		expect(report.duplicates[0]?.name).toBe("copied-skill");
+	});
+
 	it("loadSkillPromptSnippet strips frontmatter and truncates cleanly", () => {
 		const dir = path.join(tempDir, "search-skills");
 		const skillDir = path.join(dir, "sample-skill");
