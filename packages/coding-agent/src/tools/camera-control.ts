@@ -20,6 +20,24 @@ import * as z from "zod/v4";
 import { captureScreenFrame } from "../voice/screen-vision";
 import type { ToolSession } from "./index";
 import { ocrFrame } from "./screen-ocr";
+import {
+	buildWatchContactSheet,
+	computeRgbThumb,
+	formatFilmstripTimestamp,
+	rgbThumbMeanDiff,
+	trimWordOverlap,
+	WATCH_FILMSTRIP_MAX_FRAMES,
+	watchShouldCaptureVisualChange,
+} from "./watch-vision";
+
+export {
+	buildWatchContactSheet,
+	computeRgbThumb,
+	rgbThumbMeanDiff,
+	trimWordOverlap,
+	WATCH_FILMSTRIP_MAX_FRAMES,
+	watchShouldCaptureVisualChange,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -51,10 +69,11 @@ const cameraControlSchema = z.object({
 			"watch_stop",
 			"watch_status",
 			"watch_transcript",
+			"watch_filmstrip",
 			"watch_clear",
 		])
 		.describe(
-			"Actions: 'capture' (frame + face detection), 'identify' (detect + WHO is in frame via enrolled face profiles), 'enroll_face' (register the person currently in frame under 'name'), 'list_profiles' (enrolled people), 'record' (webcam video mp4), 'record_screen' (screen video mp4, Hyprland/wf-recorder), 'watch_start'/'watch_stop'/'watch_status' (live-watch loop: screen OCR reads on change at a throttled cadence + camera face snapshots while you work — watch_status returns the latest on-screen text), 'watch_transcript' (append mode: return the accumulated OCR transcript for summarize/narrate — pair watch_start with append:true), 'watch_clear' (wipe the transcript), 'list_devices'.",
+			"Actions: 'capture' (frame + face detection), 'identify' (detect + WHO is in frame via enrolled face profiles), 'enroll_face' (register the person currently in frame under 'name'), 'list_profiles' (enrolled people), 'record' (webcam video mp4), 'record_screen' (screen video mp4, Hyprland/wf-recorder), 'watch_start'/'watch_stop'/'watch_status' (live-watch loop: screen OCR reads on change at a throttled cadence + camera face snapshots while you work — watch_status returns the latest on-screen text), 'watch_transcript' (append mode: return the accumulated OCR transcript for summarize/narrate — pair watch_start with append:true), 'watch_filmstrip' (return a single HH:MM:SS-labeled PNG contact sheet of up to 12 recent distinct screen changes — maps, charts, diagrams, UI states — in 1 image read), 'watch_clear' (wipe the transcript and visual filmstrip), 'list_devices'.",
 		),
 	name: z.string().optional().describe("Identity name for 'enroll_face' (e.g. the user's name)."),
 	append: z
@@ -197,24 +216,34 @@ function normalizeWatchLine(line: string): string {
 }
 
 /** Newly-visible lines in `next` relative to `previous` (exact normalized-line
- *  match). The append mode streams only these deltas as hidden steers — scrolling
- *  a book re-reads most of the same page, so the delta is the new content. */
+ *  match plus rolling word-overlap trim on continuation lines). The append mode
+ *  streams only these deltas as hidden steers — scrolling a book or reading
+ *  live captions re-reads most of the same text, so the delta is new content. */
 export function watchLineDelta(previous: string | undefined, next: string): string {
-	const seen = new Set(
-		(previous ?? "")
-			.split(/\r?\n/)
-			.map(normalizeWatchLine)
-			.filter(line => line.length >= 3),
-	);
-	return next
+	const prevLines = (previous ?? "")
+		.split(/\r?\n/)
+		.map(normalizeWatchLine)
+		.filter(line => line.length >= 3);
+	const seen = new Set(prevLines);
+	const lastPrevLine = prevLines[prevLines.length - 1];
+	const kept = next
 		.split(/\r?\n/)
 		.map(line => line.trim())
 		.filter(line => line.length >= 3)
 		.filter(line => {
 			const norm = normalizeWatchLine(line);
 			return !seen.has(norm);
-		})
-		.join("\n");
+		});
+	if (kept.length === 0) return "";
+	if (lastPrevLine) {
+		const trimmedFirst = trimWordOverlap(lastPrevLine, kept[0]!);
+		if (trimmedFirst.length >= 3) {
+			kept[0] = trimmedFirst;
+		} else {
+			kept.shift();
+		}
+	}
+	return kept.join("\n");
 }
 
 export class CameraWatchLoop {
@@ -225,6 +254,9 @@ export class CameraWatchLoop {
 	static #startedAt: number | undefined;
 	static #lastOcrAt = 0;
 	static #lastDigest: string | undefined;
+	static #lastThumb: Uint8Array | undefined;
+	static #filmstrip: Array<{ at: number; path: string; ocrLen: number }> = [];
+	static #filmstripSeq = 0;
 	static #ocrSwept = 0;
 	static #steerCount = 0;
 	/** Bumped on every start; in-flight async captures from a previous session
@@ -271,6 +303,8 @@ export class CameraWatchLoop {
 		CameraWatchLoop.#steerCount = 0;
 		CameraWatchLoop.#lastOcrAt = 0;
 		CameraWatchLoop.#lastDigest = undefined;
+		CameraWatchLoop.#lastThumb = undefined;
+		CameraWatchLoop.#clearFilmstrip();
 		CameraWatchLoop.#appendMode = append;
 		CameraWatchLoop.#lastReadText = undefined;
 		CameraWatchLoop.#appendStreamChars = 0;
@@ -309,18 +343,128 @@ export class CameraWatchLoop {
 		return watchDiffFloor(a, b);
 	}
 
-	static async #maybeOcr(keepPath: string, digest: string): Promise<string | undefined> {
+	static #clearFilmstrip(): void {
+		for (const entry of CameraWatchLoop.#filmstrip) {
+			try {
+				fs.rmSync(entry.path, { force: true });
+			} catch {}
+		}
+		CameraWatchLoop.#filmstrip = [];
+	}
+
+	/** Copy a distinct visual frame into the bounded filmstrip ring (oldest evicted & unlinked). */
+	static recordVisualFrame(imagePath: string, at = Date.now(), ocrLen = 0): boolean {
+		try {
+			if (!fs.existsSync(imagePath)) return false;
+			const dir = path.join(os.tmpdir(), "aerys-watch-filmstrip");
+			fs.mkdirSync(dir, { recursive: true });
+			CameraWatchLoop.#filmstripSeq++;
+			const dest = path.join(dir, `frame-${at}-${CameraWatchLoop.#filmstripSeq}.jpg`);
+			fs.copyFileSync(imagePath, dest);
+			CameraWatchLoop.#filmstrip.push({ at, path: dest, ocrLen });
+			while (CameraWatchLoop.#filmstrip.length > WATCH_FILMSTRIP_MAX_FRAMES) {
+				const oldest = CameraWatchLoop.#filmstrip.shift();
+				if (oldest) {
+					try {
+						fs.rmSync(oldest.path, { force: true });
+					} catch {}
+				}
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Number of visual filmstrip frames currently buffered (test hook). */
+	static get filmstripCount(): number {
+		return CameraWatchLoop.#filmstrip.length;
+	}
+
+	/** Build an HH:MM:SS-labeled PNG contact sheet from buffered distinct screen changes. */
+	static async buildFilmstrip(): Promise<AgentToolResult> {
+		if (CameraWatchLoop.#filmstrip.length === 0) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Filmstrip is empty. Start a live watch ('watch_start') so distinct screen changes are buffered, then call 'watch_filmstrip'.",
+					},
+				],
+			};
+		}
+		const frames = CameraWatchLoop.#filmstrip.slice();
+		const outPath = path.join(os.tmpdir(), `aerys-watch-filmstrip-${Date.now()}.png`);
+		try {
+			const result = await buildWatchContactSheet(frames, outPath);
+			if (!result.ok || !result.path) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Failed to build watch filmstrip: ${result.error ?? "unknown error"}`,
+						},
+					],
+				};
+			}
+			const pngBase64 = fs.readFileSync(result.path).toString("base64");
+			const timestamps = frames.map(f => formatFilmstripTimestamp(f.at));
+			const range =
+				timestamps.length > 1 ? `${timestamps[0]} – ${timestamps[timestamps.length - 1]}` : timestamps[0];
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Watch filmstrip — ${result.count} distinct screen change(s) tiled into ${result.cols}×${result.rows} contact sheet (${range}).`,
+					},
+					{
+						type: "image",
+						data: pngBase64,
+						mimeType: "image/png",
+					},
+				],
+				details: {
+					count: result.count,
+					cols: result.cols,
+					rows: result.rows,
+					timestamps,
+				},
+			};
+		} finally {
+			try {
+				fs.rmSync(outPath, { force: true });
+			} catch {}
+		}
+	}
+
+	static async #maybeOcr(
+		keepPath: string,
+		digest: string,
+		thumb: Uint8Array | null,
+	): Promise<{ triggered: boolean; ocrText?: string }> {
 		const now = Date.now();
-		if (!watchShouldOcr(CameraWatchLoop.#lastOcrAt, now, CameraWatchLoop.#lastDigest, digest)) {
-			return undefined;
+		if (
+			!watchShouldCaptureVisualChange(
+				CameraWatchLoop.#lastOcrAt,
+				now,
+				CameraWatchLoop.#lastThumb,
+				thumb,
+				CameraWatchLoop.#lastDigest,
+				digest,
+				watchDiffFloor,
+				{ minIntervalMs: WATCH_OCR_MIN_INTERVAL_MS, fallbackDiffThreshold: WATCH_OCR_DIFF_THRESHOLD },
+			)
+		) {
+			return { triggered: false };
 		}
 		CameraWatchLoop.#lastOcrAt = now;
 		CameraWatchLoop.#lastDigest = digest;
+		CameraWatchLoop.#lastThumb = thumb ?? undefined;
 		try {
 			const ocr = await ocrFrame(keepPath, { lang: "eng" });
-			return ocr.text || undefined;
+			return { triggered: true, ocrText: ocr.text || undefined };
 		} catch {
-			return undefined;
+			return { triggered: true, ocrText: undefined };
 		}
 	}
 
@@ -409,8 +553,12 @@ export class CameraWatchLoop {
 					// constructed keepPath was never written by screen-vision.
 					const ocrPath = v.filePath ?? keepPath;
 					const digest = CameraWatchLoop.#digestOf(Buffer.from(v.image.data, "base64"));
+					const thumb = await computeRgbThumb(ocrPath);
 					const at = Date.now();
-					const ocrText = await CameraWatchLoop.#maybeOcr(ocrPath, digest);
+					const { triggered, ocrText } = await CameraWatchLoop.#maybeOcr(ocrPath, digest, thumb);
+					if (triggered && generation === CameraWatchLoop.#generation) {
+						CameraWatchLoop.recordVisualFrame(ocrPath, at, ocrText?.length ?? 0);
+					}
 					if (v.filePath) {
 						try {
 							fs.rmSync(v.filePath, { force: true });
@@ -502,7 +650,10 @@ export class CameraWatchLoop {
 		if (prev && prev.text.includes(trimmed)) {
 			return false;
 		}
-		CameraWatchLoop.#transcript.push({ at: Date.now(), text: trimmed, ...(source ? { source } : {}) });
+		// Trim rolling word-overlap prefix from live captions / scrolling text.
+		const deduped = prev ? trimWordOverlap(prev.text, trimmed) : trimmed;
+		if (deduped.length < 3) return false;
+		CameraWatchLoop.#transcript.push({ at: Date.now(), text: deduped, ...(source ? { source } : {}) });
 		let total = CameraWatchLoop.#transcript.reduce((n, e) => n + e.text.length + 1, 0);
 		while (total > WATCH_TRANSCRIPT_MAX_CHARS && CameraWatchLoop.#transcript.length > 1) {
 			const oldest = CameraWatchLoop.#transcript.shift();
@@ -547,6 +698,7 @@ export class CameraWatchLoop {
 		}
 		if (action === "watch_stop") {
 			const frames = CameraWatchLoop.#frames.length;
+			const filmstripFrames = CameraWatchLoop.#filmstrip.length;
 			const entries = CameraWatchLoop.#transcript.length;
 			const chars = CameraWatchLoop.#transcript.reduce((n, e) => n + e.text.length, 0);
 			CameraWatchLoop.stop();
@@ -554,7 +706,7 @@ export class CameraWatchLoop {
 				content: [
 					{
 						type: "text",
-						text: `Live watch stopped (${frames} frame(s), transcript: ${entries} reading(s) / ${chars} chars — read via 'watch_transcript').`,
+						text: `Live watch stopped (${frames} frame(s), filmstrip: ${filmstripFrames} frame(s) — view via 'watch_filmstrip', transcript: ${entries} reading(s) / ${chars} chars — read via 'watch_transcript').`,
 					},
 				],
 			};
@@ -595,13 +747,21 @@ export class CameraWatchLoop {
 		}
 		if (action === "watch_clear") {
 			const had = CameraWatchLoop.#transcript.length;
+			const hadFilmstrip = CameraWatchLoop.#filmstrip.length;
 			CameraWatchLoop.#transcript = [];
+			CameraWatchLoop.#clearFilmstrip();
+			CameraWatchLoop.#lastThumb = undefined;
 			CameraWatchLoop.#lastReadText = undefined;
 			CameraWatchLoop.#appendStreamChars = 0;
 			CameraWatchLoop.#appendStreamOverflow = false;
 			CameraWatchLoop.#appendStreamDropped = 0;
 			return {
-				content: [{ type: "text", text: `Transcript cleared (${had} reading(s) discarded).` }],
+				content: [
+					{
+						type: "text",
+						text: `Transcript cleared (${had} reading(s), ${hadFilmstrip} filmstrip frame(s) discarded).`,
+					},
+				],
 			};
 		}
 		// watch_status
@@ -626,7 +786,8 @@ export class CameraWatchLoop {
 					: "";
 		const lines = [
 			`Live watch running for ${secs}s${lanePart} — ${screens} screen frame(s), ${ocrFrames.length} OCR read(s)` +
-				` (swept ${CameraWatchLoop.#ocrSwept}), camera: ${lastCam ? `${lastCam.faces} face(s) [${who}]` : "none yet"}.`,
+				` (swept ${CameraWatchLoop.#ocrSwept}), filmstrip: ${CameraWatchLoop.#filmstrip.length} visual frame(s)` +
+				` (view via 'watch_filmstrip'), camera: ${lastCam ? `${lastCam.faces} face(s) [${who}]` : "none yet"}.`,
 		];
 		if (lastOcr?.ocr) {
 			// Full latest reading rides in details.lastOcr AND inline here — the
@@ -645,6 +806,7 @@ export class CameraWatchLoop {
 				screenFrames: live.filter(f => f.kind === "screen").length,
 				ocrFrames: live.filter(f => f.kind === "screen" && f.ocr).length,
 				ocrSwept: CameraWatchLoop.#ocrSwept,
+				filmstripFrames: CameraWatchLoop.#filmstrip.length,
 				cameraFrames: live.filter(f => f.kind === "camera" && (f.faces ?? 0) > 0).length,
 				lastCamera: lastCam ? { faces: lastCam.faces, note: lastCam.note } : undefined,
 				lastOcr: lastOcr?.ocr,
@@ -709,6 +871,9 @@ export class CameraControlTool implements AgentTool<typeof cameraControlSchema> 
 		}
 		if (action === "record_screen") {
 			return this.#recordScreen(params);
+		}
+		if (action === "watch_filmstrip") {
+			return CameraWatchLoop.buildFilmstrip();
 		}
 		// watch actions — the loop steers via the session's hidden steer sink.
 		CameraWatchLoop.attachSession(this.#session);

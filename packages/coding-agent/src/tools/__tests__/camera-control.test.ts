@@ -1,5 +1,20 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, test } from "bun:test";
-import { CameraWatchLoop, watchDiffFloor, watchDigestOf, watchLineDelta, watchShouldOcr } from "../camera-control";
+import {
+	CameraWatchLoop,
+	computeRgbThumb,
+	rgbThumbMeanDiff,
+	trimWordOverlap,
+	WATCH_FILMSTRIP_MAX_FRAMES,
+	watchDiffFloor,
+	watchDigestOf,
+	watchLineDelta,
+	watchShouldCaptureVisualChange,
+	watchShouldOcr,
+} from "../camera-control";
 
 // Throttle + change-gating contract for the watch-loop screen lane.
 // watchShouldOcr(lastOcrAt, now, lastDigest, digest) is the pure decision
@@ -137,5 +152,108 @@ describe("watch append line deltas", () => {
 	});
 	test("short noise tokens are pruned from the delta", () => {
 		expect(watchLineDelta("an", "x\nabc\nde\n")).toBe("abc");
+	});
+});
+
+describe("watch-vision upgrades (RGB delta gate, rolling word overlap, visual filmstrip)", () => {
+	test("perceptual 16x16 RGB gate ignores tiny cursor noise and fires on real visual change", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-watch-rgb-"));
+		try {
+			const baseJpg = path.join(dir, "base.jpg");
+			const cursorJpg = path.join(dir, "cursor.jpg");
+			const changedJpg = path.join(dir, "changed.jpg");
+
+			execFileSync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#404040:s=320x180:d=1", "-frames:v", "1", baseJpg]);
+			// Tiny 2x2 white cursor pixel on identical 320x180 gray frame.
+			execFileSync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#404040:s=320x180:d=1", "-vf", "drawbox=x=10:y=10:w=2:h=2:color=white:t=fill", "-frames:v", "1", cursorJpg]);
+			// Distinct bright frame.
+			execFileSync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=#d0e8ff:s=320x180:d=1", "-frames:v", "1", changedJpg]);
+
+			const tBase = await computeRgbThumb(baseJpg);
+			const tCursor = await computeRgbThumb(cursorJpg);
+			const tChanged = await computeRgbThumb(changedJpg);
+			expect(tBase).not.toBeNull();
+			expect(tCursor).not.toBeNull();
+			expect(tChanged).not.toBeNull();
+
+			expect(rgbThumbMeanDiff(tBase, tCursor)).toBeLessThanOrEqual(2.0);
+			expect(rgbThumbMeanDiff(tBase, tChanged)).toBeGreaterThan(2.0);
+
+			// Even with wildly differing JPEG byte digests, RGB gate keeps tiny cursor noise quiet.
+			expect(
+				watchShouldCaptureVisualChange(STALE, NOW, tBase, tCursor, "00000000", "ffffffff", watchDiffFloor),
+			).toBe(false);
+			// Real change triggers when stale and respects throttle when recent.
+			expect(
+				watchShouldCaptureVisualChange(STALE, NOW, tBase, tChanged, "00000000", "00000000", watchDiffFloor),
+			).toBe(true);
+			expect(
+				watchShouldCaptureVisualChange(RECENT, NOW, tBase, tChanged, "00000000", "ffffffff", watchDiffFloor),
+			).toBe(false);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("trimWordOverlap and transcript dedupe strip rolling caption overlaps", () => {
+		expect(
+			trimWordOverlap(
+				"the scholarship deadline is January",
+				"deadline is January fifteenth for international students",
+			),
+		).toBe("fifteenth for international students");
+		expect(trimWordOverlap("completely different words", "brand new sentence")).toBe("brand new sentence");
+		expect(watchLineDelta("the scholarship deadline is January", "deadline is January fifteenth now")).toBe(
+			"fifteenth now",
+		);
+
+		CameraWatchLoop.handle("watch_clear");
+		expect(CameraWatchLoop.recordExternalOcr("the scholarship deadline is January", "watch")).toBe(true);
+		expect(
+			CameraWatchLoop.recordExternalOcr("deadline is January fifteenth for international students", "watch"),
+		).toBe(true);
+		const res = CameraWatchLoop.handle("watch_transcript");
+		const text = (res.content[0] as { text: string }).text;
+		expect(text).toContain("fifteenth for international students");
+		expect(text).not.toContain("deadline is January fifteenth");
+		CameraWatchLoop.handle("watch_clear");
+	});
+
+	test("watch_filmstrip tiles buffered distinct screen changes into a labeled PNG and caps at 12", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aery-watch-strip-"));
+		try {
+			CameraWatchLoop.handle("watch_clear");
+			const empty = await CameraWatchLoop.buildFilmstrip();
+			expect((empty.content[0] as { text: string }).text).toMatch(/Filmstrip is empty/);
+
+			const colors = ["#1e3a5f", "#2f6f4e", "#7a3b2e"];
+			const jpgs: string[] = [];
+			for (let i = 0; i < colors.length; i++) {
+				const out = path.join(dir, `f${i}.jpg`);
+				execFileSync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", `color=c=${colors[i]}:s=320x180:d=1`, "-frames:v", "1", out]);
+				jpgs.push(out);
+				expect(CameraWatchLoop.recordVisualFrame(out, NOW + i * 5000, 120)).toBe(true);
+			}
+
+			const strip = await CameraWatchLoop.buildFilmstrip();
+			expect(strip.details).toMatchObject({ count: 3, cols: 3, rows: 1 });
+			const img = strip.content.find(c => c.type === "image") as { type: "image"; data: string; mimeType: string } | undefined;
+			expect(img).toBeDefined();
+			expect(img?.mimeType).toBe("image/png");
+			const raw = Buffer.from(img!.data, "base64");
+			expect(raw.subarray(0, 4).toString("hex")).toBe("89504e47");
+
+			// Ring buffer caps at WATCH_FILMSTRIP_MAX_FRAMES (12) and watch_clear cleans up.
+			for (let i = 0; i < WATCH_FILMSTRIP_MAX_FRAMES + 2; i++) {
+				CameraWatchLoop.recordVisualFrame(jpgs[i % jpgs.length]!, NOW + 20_000 + i * 1000, 0);
+			}
+			expect(CameraWatchLoop.filmstripCount).toBe(WATCH_FILMSTRIP_MAX_FRAMES);
+
+			CameraWatchLoop.handle("watch_clear");
+			expect(CameraWatchLoop.filmstripCount).toBe(0);
+		} finally {
+			CameraWatchLoop.handle("watch_clear");
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
